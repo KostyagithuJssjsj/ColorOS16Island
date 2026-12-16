@@ -59,17 +59,55 @@ class ColorOSIslandModule : XposedModule() {
         }.getOrNull()
 
         if (app != null) {
-            bootOnce(app, loader)
-        } else {
+            safeBoot(app, loader)
+            return
+        }
+
+        // Хукаем Application#attach(Context) — гарантированно срабатывает на Android 17 SystemUIGoogle
+        val appCls = runCatching { loader.loadClass(Application::class.java.name) }.getOrNull()
+        if (appCls != null) {
             runCatching {
-                val appCls = loader.loadClass(Application::class.java.name)
-                val onCreate = appCls.getDeclaredMethod("onCreate")
-                hook(onCreate).intercept { chain ->
+                val attach = appCls.getDeclaredMethod("attach", Context::class.java)
+                attach.isAccessible = true
+                hook(attach).intercept { chain ->
                     val res = chain.proceed()
-                    (chain.thisObject as? Application)?.let { bootOnce(it, loader) }
+                    (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
                     res
                 }
+                Log.i(TAG, "Armed on Application#attach")
+            }.onFailure { Log.e(TAG, "Application#attach hook failed", it) }
+
+            runCatching {
+                val onCreate = appCls.getDeclaredMethod("onCreate")
+                onCreate.isAccessible = true
+                hook(onCreate).intercept { chain ->
+                    val res = chain.proceed()
+                    (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
+                    res
+                }
+                Log.i(TAG, "Armed on Application#onCreate")
             }.onFailure { Log.e(TAG, "Application#onCreate hook failed", it) }
+        }
+
+        // Резервный хук на сам SystemUIApplication#onCreate
+        runCatching {
+            val sysAppCls = loader.loadClass("com.android.systemui.SystemUIApplication")
+            val onCreate = sysAppCls.getDeclaredMethod("onCreate")
+            onCreate.isAccessible = true
+            hook(onCreate).intercept { chain ->
+                val res = chain.proceed()
+                (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
+                res
+            }
+            Log.i(TAG, "Armed on SystemUIApplication#onCreate")
+        }
+    }
+
+    private fun safeBoot(app: Application, loader: ClassLoader) {
+        try {
+            bootOnce(app, loader)
+        } catch (t: Throwable) {
+            Log.e(TAG, "bootOnce crashed", t)
         }
     }
 
