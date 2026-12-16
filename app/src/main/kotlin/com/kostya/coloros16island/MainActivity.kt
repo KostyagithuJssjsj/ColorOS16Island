@@ -60,7 +60,7 @@ class MainActivity : Activity() {
             typeface = fontBold
         })
         root.addView(TextView(this).apply {
-            text = "ColorOS 16 Port v2.2 · Android 17 (tapas)"
+            text = "ColorOS 16 Global v3.0 · Live Activities (tapas)"
             textSize = 13.5f
             setTextColor(textSub)
             typeface = fontMed
@@ -70,34 +70,49 @@ class MainActivity : Activity() {
         val swCard = makeCard()
         addSwitch(swCard, "Включить Fluid Cloud", cfg.enabled) { putGlobal(FluidConfig.KEY_ENABLED, if (it) 1 else 0) }
         addSwitch(swCard, "Скрывать системные баннеры", cfg.hideHeadsUp) { putGlobal(FluidConfig.KEY_HIDE_HEADSUP, if (it) 1 else 0) }
-        addSwitch(swCard, "Уведомления", cfg.showNotif) { putGlobal(FluidConfig.KEY_NOTIF, if (it) 1 else 0) }
+        addSwitch(swCard, "Звонки (Сотовые и VoIP)", cfg.showCalls) { putGlobal(FluidConfig.KEY_CALLS, if (it) 1 else 0) }
+        addSwitch(swCard, "Таймер и секундомер", cfg.showTimers) { putGlobal(FluidConfig.KEY_TIMERS, if (it) 1 else 0) }
+        addSwitch(swCard, "Запись экрана и диктофон", cfg.showRecording) { putGlobal(FluidConfig.KEY_RECORDING, if (it) 1 else 0) }
+        addSwitch(swCard, "Навигация и загрузки", cfg.showLiveExtras) { putGlobal(FluidConfig.KEY_LIVE_EXTRAS, if (it) 1 else 0) }
         addSwitch(swCard, "Медиаплеер", cfg.showMedia) { putGlobal(FluidConfig.KEY_MEDIA, if (it) 1 else 0) }
+        addSwitch(swCard, "Уведомления", cfg.showNotif) { putGlobal(FluidConfig.KEY_NOTIF, if (it) 1 else 0) }
         addSwitch(swCard, "Зарядка SuperVOOC", cfg.showCharging) { putGlobal(FluidConfig.KEY_CHARGING, if (it) 1 else 0) }
         addSwitch(swCard, "Режимы звука", cfg.showRinger) { putGlobal(FluidConfig.KEY_RINGER, if (it) 1 else 0) }
+        addSwitch(swCard, "Bluetooth наушники", cfg.showBluetooth) { putGlobal(FluidConfig.KEY_BLUETOOTH, if (it) 1 else 0) }
+        addSwitch(swCard, "Фонарик (быстрое выкл.)", cfg.showTorch) { putGlobal(FluidConfig.KEY_TORCH, if (it) 1 else 0) }
         root.addView(swCard)
 
         root.addView(makeSection("БЫСТРАЯ ПРОВЕРКА"))
         val testCard = makeCard()
-        val r1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        r1.addView(makeChip("💬 Уведомление") { sendTest("notif") })
-        r1.addView(makeChip("♪ Плеер") { sendTest("media") })
-        testCard.addView(r1)
 
-        val r2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, 0)
-        }
-        r2.addView(makeChip("⚡ Зарядка") { sendTest("charge") })
-        r2.addView(makeChip("🔔 Звук") { sendTest("ringer") })
-        testCard.addView(r2)
-
-        val r3 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, 0)
-        }
-        r3.addView(makeChip("Скрыть Остров") { sendTest("clear") })
-        r3.addView(makeChip("↻ SystemUI (Root)") { restartSystemUiRoot() })
-        testCard.addView(r3)
+        testCard.addView(makeRow(
+            makeChip("📞 Звонок") { sendTest("call") },
+            makeChip("⏱ Таймер") { sendTest("timer") }
+        ))
+        testCard.addView(makeRow(
+            makeChip("⏲ Секундомер") { sendTest("stopwatch") },
+            makeChip("⏺ Запись") { sendTest("record") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
+            makeChip("💬 Уведомление") { sendTest("notif") },
+            makeChip("♪ Плеер") { sendTest("media") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
+            makeChip("⚡ Зарядка") { sendTest("charge") },
+            makeChip("🎧 Bluetooth") { sendTest("bt") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
+            makeChip("🔔 Звук") { sendTest("ringer") },
+            makeChip("Скрыть Остров") { sendTest("clear") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
+            makeChip("↻ Перезапустить SystemUI (Root)") { restartSystemUiRoot() },
+            topPad = true
+        ))
         root.addView(testCard)
 
         root.addView(makeSection("ПОСАДКА ВОКРУГ КАМЕРЫ"))
@@ -150,6 +165,12 @@ class MainActivity : Activity() {
         setContentView(scroll)
     }
 
+    private fun makeRow(vararg views: TextView, topPad: Boolean = false) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        if (topPad) setPadding(0, dp(8), 0, 0)
+        for (v in views) addView(v)
+    }
+
     private fun makeCard() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         background = pill(cardCol, 20f)
@@ -172,14 +193,14 @@ class MainActivity : Activity() {
             setTextColor(textMain)
             typeface = fontMed
             isChecked = checked
-            setPadding(0, dp(10), 0, dp(10))
+            setPadding(0, dp(9), 0, dp(9))
             setOnCheckedChangeListener { _, isChecked -> onChanged(isChecked) }
         })
     }
 
     private fun makeChip(label: String, onClick: () -> Unit) = TextView(this).apply {
         text = label
-        textSize = 14f
+        textSize = 13.5f
         setTextColor(textMain)
         typeface = fontMed
         gravity = Gravity.CENTER

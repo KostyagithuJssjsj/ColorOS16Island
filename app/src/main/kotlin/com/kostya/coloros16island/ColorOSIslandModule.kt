@@ -1,8 +1,14 @@
 package com.kostya.coloros16island
 
+import android.annotation.SuppressLint
 import android.app.Application
 import android.app.Notification
 import android.app.PendingIntent
+import android.app.Person
+import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
+import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -13,6 +19,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
@@ -26,6 +33,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.service.notification.StatusBarNotification
+import android.telephony.TelephonyManager
 import android.util.Log
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
@@ -40,6 +48,12 @@ class ColorOSIslandModule : XposedModule() {
         private const val SYSTEMUI_PKG = "com.android.systemui"
         private const val HEADSUP_TTL_MS = 15_000L
         private const val MAX_MEDIA_ART_CACHE = 8
+        private const val ACTION_INTERNAL_RINGER = "android.media.INTERNAL_RINGER_MODE_CHANGED_ACTION"
+        private const val CATEGORY_STOPWATCH_STR = "stopwatch"
+        private const val EXTRA_CALL_PERSON_STR = "android.callPerson"
+        private const val KEY_TORCH = "torch_active"
+        private const val KEY_CALL_FALLBACK = "call_telephony_fallback"
+        private val TIME_PATTERN = Regex("\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b")
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -52,6 +66,7 @@ class ColorOSIslandModule : XposedModule() {
     private val takenNotifKeys = LinkedHashMap<String, Long>(256, 0.75f, true)
     private val recentNotifs = HashMap<String, Long>()
     private val notifMediaArtByPkg = LinkedHashMap<String, Bitmap>(16, 0.75f, true)
+    private val activeCallNotifKeys = HashSet<String>()
     private val chargingRefreshTasks = ArrayList<Runnable>()
 
     private var activeMediaController: MediaController? = null
@@ -60,11 +75,17 @@ class ColorOSIslandModule : XposedModule() {
     private var mediaTicker: Runnable? = null
     private var lastArtUri: String? = null
     private var cachedUriArt: Bitmap? = null
+
     private var lastRingerMode = -1
+    private var lastBatteryPlugged = -1
+    private var lastBtToastMs = 0L
+    private var lastBtAddr: String? = null
+    private var torchCameraId: String? = null
+    private var telephonyFallbackTask: Runnable? = null
 
     override fun onPackageLoaded(param: PackageLoadedParam) {
         if (param.packageName != SYSTEMUI_PKG || !param.isFirstPackage) return
-        Log.i(TAG, "ColorOS16Island loaded in $SYSTEMUI_PKG")
+        Log.i(TAG, "ColorOS16Island v3.0 loaded in $SYSTEMUI_PKG")
 
         val loader = param.defaultClassLoader
         val app = runCatching {
@@ -87,7 +108,6 @@ class ColorOSIslandModule : XposedModule() {
                     (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
                     res
                 }
-                Log.i(TAG, "Armed on Application#attach")
             }.onFailure { Log.e(TAG, "Application#attach hook failed", it) }
 
             runCatching {
@@ -98,7 +118,6 @@ class ColorOSIslandModule : XposedModule() {
                     (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
                     res
                 }
-                Log.i(TAG, "Armed on Application#onCreate")
             }.onFailure { Log.e(TAG, "Application#onCreate hook failed", it) }
         }
 
@@ -111,7 +130,6 @@ class ColorOSIslandModule : XposedModule() {
                 (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
                 res
             }
-            Log.i(TAG, "Armed on SystemUIApplication#onCreate")
         }
     }
 
@@ -136,6 +154,9 @@ class ColorOSIslandModule : XposedModule() {
 
         mgr.onStartPendingIntentViaSystemUI = { pi ->
             startPendingIntentViaActivityStarter(pi)
+        }
+        mgr.onCustomAction = { actionId, ev ->
+            handleCustomAction(app, actionId, ev)
         }
         mgr.view.onMediaPlayPause = {
             val ctrl = activeMediaController
@@ -171,10 +192,46 @@ class ColorOSIslandModule : XposedModule() {
             .onFailure { Log.e(TAG, "installNativeMediaSessionWatcher failed", it) }
         runCatching { installFullscreenHook(loader) }
             .onFailure { Log.e(TAG, "installFullscreenHook failed", it) }
+        runCatching { installTorchWatcher(app) }
+            .onFailure { Log.w(TAG, "installTorchWatcher failed: ${it.message}") }
         runCatching { registerReceivers(app) }
             .onFailure { Log.e(TAG, "registerReceivers failed", it) }
 
-        Log.i(TAG, "FluidCloud16 v2.2 booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx})")
+        Log.i(TAG, "FluidCloud16 v3.0 booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx})")
+    }
+
+    private fun handleCustomAction(ctx: Context, actionId: String, ev: FluidEvent) {
+        when (actionId) {
+            "torch_off" -> {
+                val camId = torchCameraId
+                val cm = ctx.getSystemService(CameraManager::class.java)
+                if (cm != null && camId != null) {
+                    runCatching { cm.setTorchMode(camId, false) }
+                        .onFailure { Log.w(TAG, "setTorchMode(false) failed: ${it.message}") }
+                }
+                windowMgr?.removeByKey(KEY_TORCH)
+            }
+            "demo_dismiss" -> {
+                windowMgr?.removeByKey(ev.key)
+            }
+            "demo_toggle_pause" -> {
+                val now = System.currentTimeMillis()
+                val nextPaused = !ev.isPaused
+                val nextBase = if (nextPaused) {
+                    ev.chronometerBaseEpochMs
+                } else {
+                    if (ev.chronometerCountDown) now + 185_000L else now - 42_000L
+                }
+                windowMgr?.upsertLive(
+                    ev.copy(
+                        isPaused = nextPaused,
+                        chronometerEnabled = !nextPaused,
+                        chronometerBaseEpochMs = nextBase,
+                        badge = if (nextPaused) "Пауза" else ""
+                    )
+                )
+            }
+        }
     }
 
     // ── 0. Мост к системному ActivityStarterImpl (запуск поверх локскрина) ───
@@ -213,7 +270,7 @@ class ColorOSIslandModule : XposedModule() {
         }.getOrDefault(false)
     }
 
-    // ── 1. Уведомления + синхронная пометка для HeadsUpSuppressor ────────────
+    // ── 1. Уведомления + Живые активности (Звонки, Таймеры, Секундомер, Запись, Навигация, Загрузки) ──
     private fun installNotificationHooks(loader: ClassLoader) {
         val classes = listOf(
             "com.android.systemui.statusbar.notification.collection.NotifCollection",
@@ -231,7 +288,7 @@ class ColorOSIslandModule : XposedModule() {
                             m.isAccessible = true
                             hook(m).intercept { chain ->
                                 val sbn = chain.args.firstOrNull { it is StatusBarNotification } as? StatusBarNotification
-                                if (sbn != null && isEligibleIslandNotif(sbn)) {
+                                if (sbn != null && shouldMarkTakenSync(sbn)) {
                                     markNotifTaken(sbn.key)
                                 }
                                 val res = chain.proceed()
@@ -259,13 +316,124 @@ class ColorOSIslandModule : XposedModule() {
         Log.i(TAG, "Notif hooks attached: post=$postCount, remove=$remCount")
     }
 
-    private fun isEligibleIslandNotif(sbn: StatusBarNotification): Boolean {
+    private fun shouldMarkTakenSync(sbn: StatusBarNotification): Boolean {
+        val cfg = FluidConfig.current
+        if (!cfg.enabled) return false
+        val n = sbn.notification ?: return false
+        if (isCallNotification(sbn, n)) {
+            return cfg.showCalls && extractActions(n).isNotEmpty()
+        }
+        return isEligibleTransientNotif(sbn)
+    }
+
+    private fun isOngoingNotif(n: Notification): Boolean =
+        (n.flags and Notification.FLAG_ONGOING_EVENT) != 0 ||
+            (n.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0
+
+    private fun isCallNotification(sbn: StatusBarNotification, n: Notification): Boolean {
+        val extras = n.extras
+        val template = extras?.getString(Notification.EXTRA_TEMPLATE) ?: ""
+        if (n.category == Notification.CATEGORY_CALL) return true
+        if (template.contains("CallStyle", ignoreCase = true)) return true
+        if (extras != null && extras.containsKey(EXTRA_CALL_PERSON_STR)) return true
+
+        val pkg = sbn.packageName.lowercase(Locale.ROOT)
+        val isDialerPkg = pkg.contains("dialer") || pkg.contains("incallui") ||
+            pkg.contains("server.telecom") || pkg == "com.android.phone"
+        if (isDialerPkg && isOngoingNotif(n)) {
+            val txt = "${extras?.getCharSequence(Notification.EXTRA_TITLE) ?: ""} ${extras?.getCharSequence(Notification.EXTRA_TEXT) ?: ""}"
+                .lowercase(Locale.ROOT)
+            if (!txt.contains("голосовая почта") && !txt.contains("voicemail") && !txt.contains("пропущен")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isRecordingNotification(sbn: StatusBarNotification, n: Notification): Boolean {
+        val extras = n.extras
+        val pkg = sbn.packageName.lowercase(Locale.ROOT)
+        val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+        val body = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+        val combined = "$title $body ${sbn.tag ?: ""} ${n.channelId ?: ""}".lowercase(Locale.ROOT)
+
+        if (sbn.packageName == SYSTEMUI_PKG) {
+            return combined.contains("screenrecord") ||
+                combined.contains("screen_record") ||
+                combined.contains("запись экрана") ||
+                combined.contains("screen record") ||
+                combined.contains("screen_recording") ||
+                combined.contains("идёт запись") ||
+                combined.contains("идет запись")
+        }
+        if (!isOngoingNotif(n)) return false
+        val isRecPkg = pkg.contains("soundrecorder") || pkg.contains("voicerecorder") ||
+            pkg.contains("screenrecorder") || pkg.endsWith(".recorder") || pkg.contains("audiorecorder")
+        if (isRecPkg) return true
+
+        return combined.contains("запись экрана") ||
+            combined.contains("screen recording") ||
+            combined.contains("voice recording") ||
+            combined.contains("запись голоса") ||
+            combined.contains("запись аудио")
+    }
+
+    private fun isTimerOrStopwatchNotification(sbn: StatusBarNotification, n: Notification): Boolean {
+        val extras = n.extras ?: return false
+        val pkg = sbn.packageName.lowercase(Locale.ROOT)
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+        val body = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+        val sub = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString() ?: ""
+        val combined = "$title $body $sub ${sbn.tag ?: ""} ${n.channelId ?: ""}".lowercase(Locale.ROOT)
+
+        val showChrono = extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false)
+        val countDown = extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN, false)
+        val isClockPkg = pkg.contains("deskclock") || pkg.contains(".clock") ||
+            pkg.endsWith("clock") || pkg.contains("timer") || pkg.contains("stopwatch") || pkg.contains("chronometer")
+
+        // Отсеиваем обычные напоминания о будущем будильнике (например «Будильник в 07:00»)
+        val mentionsTimerOrSw = combined.contains("таймер") || combined.contains("timer") ||
+            combined.contains("секундомер") || combined.contains("stopwatch")
+        val isUpcomingAlarm = (combined.contains("будильник") || combined.contains("alarm")) &&
+            !mentionsTimerOrSw && !showChrono && !countDown
+        if (isUpcomingAlarm) return false
+
+        if (n.category == CATEGORY_STOPWATCH_STR) return true
+        if (countDown) return true
+        if (showChrono && isOngoingNotif(n)) return true
+        if (isClockPkg && (isOngoingNotif(n) || mentionsTimerOrSw || TIME_PATTERN.containsMatchIn("$title $body"))) {
+            return true
+        }
+        return false
+    }
+
+    private fun isNavigationNotification(sbn: StatusBarNotification, n: Notification): Boolean {
+        if (!isOngoingNotif(n)) return false
+        if (n.category == Notification.CATEGORY_NAVIGATION) return true
+        val pkg = sbn.packageName.lowercase(Locale.ROOT)
+        return pkg == "com.google.android.apps.maps" ||
+            pkg.contains("yandexnavi") ||
+            pkg.contains("yandexmaps") ||
+            pkg.contains("dgismobile") ||
+            pkg.contains("waze") ||
+            pkg.contains("osmand")
+    }
+
+    private fun isProgressNotification(sbn: StatusBarNotification, n: Notification): Boolean {
+        if (!isOngoingNotif(n)) return false
+        if (sbn.packageName == "android" || sbn.packageName == SYSTEMUI_PKG) return false
+        val extras = n.extras ?: return false
+        val max = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
+        val indet = extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
+        return max > 0 && !indet
+    }
+
+    private fun isEligibleTransientNotif(sbn: StatusBarNotification): Boolean {
         val cfg = FluidConfig.current
         if (!cfg.enabled || !cfg.showNotif) return false
         val n = sbn.notification ?: return false
         if (n.extras?.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java) != null) return false
-        if ((n.flags and Notification.FLAG_ONGOING_EVENT) != 0) return false
-        if ((n.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0) return false
+        if (isOngoingNotif(n)) return false
         if ((n.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return false
         if (sbn.packageName == "android" || sbn.packageName == SYSTEMUI_PKG) return false
         val cat = n.category
@@ -276,6 +444,35 @@ class ColorOSIslandModule : XposedModule() {
         return true
     }
 
+    private fun extractActions(n: Notification, maxCount: Int = 3): List<FluidAction> {
+        val raw = n.actions ?: return emptyList()
+        val out = ArrayList<FluidAction>(maxCount)
+        for (a in raw) {
+            if (out.size >= maxCount) break
+            val pi = a.actionIntent ?: continue
+            // Пропускаем кнопки, требующие клавиатурного RemoteInput
+            if (a.remoteInputs?.isNotEmpty() == true) continue
+            val label = a.title?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            out.add(FluidAction(label = label, intent = pi, style = classifyActionStyle(label)))
+        }
+        return out
+    }
+
+    private fun classifyActionStyle(label: String): Int {
+        val l = label.lowercase(Locale.ROOT)
+        return when {
+            l.contains("ответ") || l.contains("принят") || l.contains("answer") || l.contains("accept") ||
+                l.contains("старт") || l.contains("продолж") || l.contains("возобнов") ||
+                l == "start" || l.contains("resume") -> 1
+            l.contains("сброс") || l.contains("отклон") || l.contains("заверш") || l.contains("полож") ||
+                l.contains("стоп") || l.contains("останов") || l.contains("отмен") || l.contains("выкл") ||
+                l.contains("decline") || l.contains("reject") || l.contains("hang") ||
+                l.contains("end") || l.contains("stop") || l.contains("cancel") || l.contains("dismiss") -> 2
+            l.contains("пауз") || l.contains("pause") -> 3
+            else -> 0
+        }
+    }
+
     private fun putMediaArtCache(pkg: String, bmp: Bitmap) {
         notifMediaArtByPkg[pkg] = bmp
         while (notifMediaArtByPkg.size > MAX_MEDIA_ART_CACHE) {
@@ -284,12 +481,21 @@ class ColorOSIslandModule : XposedModule() {
         }
     }
 
+    private fun loadNotifIcon(ctx: Context, sbn: StatusBarNotification, n: Notification): Drawable? = runCatching {
+        val personIcon = n.extras?.getParcelable(EXTRA_CALL_PERSON_STR, Person::class.java)
+            ?.icon?.loadDrawable(ctx)
+        personIcon
+            ?: n.getLargeIcon()?.loadDrawable(ctx)
+            ?: ctx.packageManager.getApplicationIcon(sbn.packageName)
+    }.getOrNull()
+
     private fun handleNotificationPosted(sbn: StatusBarNotification) {
         val cfg = FluidConfig.current
         if (!cfg.enabled) return
         val n = sbn.notification ?: return
         val ctx = sysCtx ?: return
 
+        // 1. Медиа-сессия
         val mediaToken = n.extras?.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java)
         if (mediaToken != null) {
             runCatching {
@@ -310,7 +516,43 @@ class ColorOSIslandModule : XposedModule() {
             return
         }
 
-        if (!isEligibleIslandNotif(sbn)) return
+        // 2. Звонки (сотовые + Telegram/WhatsApp/Discord/Viber VoIP)
+        if (isCallNotification(sbn, n)) {
+            if (!cfg.showCalls) return
+            publishCallNotification(ctx, sbn, n)
+            return
+        }
+
+        // 3. Запись экрана (SystemUI) и Диктофон
+        if (isRecordingNotification(sbn, n)) {
+            if (!cfg.showRecording) return
+            publishRecordingNotification(ctx, sbn, n)
+            return
+        }
+
+        // 4. Таймер и Секундомер (Google Clock / AOSP / MIUI / сторонние)
+        if (isTimerOrStopwatchNotification(sbn, n)) {
+            if (!cfg.showTimers) return
+            publishTimerNotification(ctx, sbn, n)
+            return
+        }
+
+        // 5. Навигация (Google Maps, Яндекс Навигатор/Карты, 2GIS)
+        if (isNavigationNotification(sbn, n)) {
+            if (!cfg.showLiveExtras) return
+            publishNavigationNotification(ctx, sbn, n)
+            return
+        }
+
+        // 6. Загрузки и прогресс
+        if (isProgressNotification(sbn, n)) {
+            if (!cfg.showLiveExtras) return
+            publishProgressNotification(ctx, sbn, n)
+            return
+        }
+
+        // 7. Обычные уведомления
+        if (!isEligibleTransientNotif(sbn)) return
 
         val now = SystemClock.elapsedRealtime()
         val prev = recentNotifs[sbn.key]
@@ -330,10 +572,8 @@ class ColorOSIslandModule : XposedModule() {
         val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.takeIf { it.isNotBlank() }
             ?: if (body.isNotBlank()) appLabel(ctx, sbn.packageName) else return
 
-        val iconDrawable = runCatching {
-            n.getLargeIcon()?.loadDrawable(ctx)
-                ?: ctx.packageManager.getApplicationIcon(sbn.packageName)
-        }.getOrNull()
+        val iconDrawable = loadNotifIcon(ctx, sbn, n)
+        val actions = extractActions(n, maxCount = 2)
 
         markNotifTaken(sbn.key)
         windowMgr?.showTransient(
@@ -345,7 +585,191 @@ class ColorOSIslandModule : XposedModule() {
                 packageName = sbn.packageName,
                 icon = iconDrawable,
                 openIntent = n.contentIntent,
-                ttlMs = 4800L
+                ttlMs = 4800L,
+                actions = actions
+            )
+        )
+    }
+
+    private fun publishCallNotification(ctx: Context, sbn: StatusBarNotification, n: Notification) {
+        activeCallNotifKeys.add(sbn.key)
+        cancelTelephonyFallback()
+        windowMgr?.removeByKey(KEY_CALL_FALLBACK)
+
+        val extras = n.extras
+        val personName = extras?.getParcelable(EXTRA_CALL_PERSON_STR, Person::class.java)
+            ?.name?.toString()?.takeIf { it.isNotBlank() }
+        val title = personName
+            ?: extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.takeIf { it.isNotBlank() }
+            ?: appLabel(ctx, sbn.packageName)
+        val body = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
+        val actions = extractActions(n, maxCount = 3)
+        val showChrono = extras?.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false) == true
+
+        val lowerBody = body.lowercase(Locale.ROOT)
+        val hasAnswerBtn = actions.any { it.style == 1 }
+        val isIncoming = hasAnswerBtn ||
+            (n.fullScreenIntent != null && !showChrono) ||
+            (!showChrono && (lowerBody.contains("входящ") || lowerBody.contains("incoming")))
+
+        val baseMs = when {
+            isIncoming -> 0L
+            n.`when` > 0L -> n.`when`
+            else -> System.currentTimeMillis()
+        }
+
+        if (actions.isNotEmpty()) markNotifTaken(sbn.key)
+
+        windowMgr?.upsertLive(
+            FluidEvent(
+                key = sbn.key,
+                type = FluidType.CALL,
+                title = title,
+                subtitle = body.ifBlank { if (isIncoming) "Входящий вызов" else "Активный вызов" },
+                packageName = sbn.packageName,
+                accentColor = ColorOSAssets.COLOR_CALL_GREEN,
+                icon = loadNotifIcon(ctx, sbn, n),
+                openIntent = n.contentIntent ?: n.fullScreenIntent,
+                persistent = true,
+                chronometerEnabled = !isIncoming,
+                chronometerCountDown = false,
+                chronometerBaseEpochMs = baseMs,
+                isIncomingCall = isIncoming,
+                actions = actions
+            )
+        )
+    }
+
+    private fun publishRecordingNotification(ctx: Context, sbn: StatusBarNotification, n: Notification) {
+        val extras = n.extras
+        val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.takeIf { it.isNotBlank() }
+            ?: if (sbn.packageName == SYSTEMUI_PKG) "Запись экрана" else "Диктофон"
+        val body = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
+        val lower = "$title $body".lowercase(Locale.ROOT)
+        val isPaused = lower.contains("пауз") || lower.contains("paused")
+        val showChrono = extras?.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false) == true
+        val timeBadge = TIME_PATTERN.find("$title $body")?.value ?: ""
+        val baseMs = n.`when`.takeIf { it > 0L } ?: System.currentTimeMillis()
+
+        windowMgr?.upsertLive(
+            FluidEvent(
+                key = sbn.key,
+                type = FluidType.RECORDING,
+                title = title,
+                subtitle = body.ifBlank { if (isPaused) "На паузе" else "Идёт запись" },
+                badge = timeBadge,
+                packageName = sbn.packageName,
+                accentColor = ColorOSAssets.COLOR_RECORD_RED,
+                icon = if (sbn.packageName == SYSTEMUI_PKG) null else loadNotifIcon(ctx, sbn, n),
+                openIntent = n.contentIntent,
+                persistent = true,
+                chronometerEnabled = !isPaused && (showChrono || timeBadge.isEmpty()),
+                chronometerCountDown = false,
+                chronometerBaseEpochMs = baseMs,
+                isPaused = isPaused,
+                actions = extractActions(n, maxCount = 2)
+            )
+        )
+    }
+
+    private fun publishTimerNotification(ctx: Context, sbn: StatusBarNotification, n: Notification) {
+        val extras = n.extras
+        val rawTitle = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: ""
+        val rawBody = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
+        val rawSub = extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim() ?: ""
+        val combined = "$rawTitle $rawBody $rawSub ${sbn.tag ?: ""} ${n.channelId ?: ""}".lowercase(Locale.ROOT)
+
+        val showChrono = extras?.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false) == true
+        val countDown = extras?.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN, false) == true
+        val isStopwatch = !countDown && (
+            n.category == CATEGORY_STOPWATCH_STR ||
+                combined.contains("секундомер") ||
+                combined.contains("stopwatch") ||
+                (!combined.contains("таймер") && !combined.contains("timer") && showChrono && n.`when` <= System.currentTimeMillis() + 1500L)
+            )
+
+        val isPaused = combined.contains("пауз") || combined.contains("paused") || (!showChrono && !countDown)
+        val extractedTime = TIME_PATTERN.find("$rawTitle $rawBody")?.value ?: ""
+        val label = when {
+            rawTitle.isNotBlank() && !TIME_PATTERN.matches(rawTitle) -> rawTitle
+            rawBody.isNotBlank() && !TIME_PATTERN.matches(rawBody) -> rawBody
+            isStopwatch -> "Секундомер"
+            else -> "Таймер"
+        }
+
+        val accent = if (isStopwatch) ColorOSAssets.COLOR_STOPWATCH_CYAN else ColorOSAssets.COLOR_TIMER_ORANGE
+        val baseMs = n.`when`.takeIf { it > 0L } ?: System.currentTimeMillis()
+
+        windowMgr?.upsertLive(
+            FluidEvent(
+                key = sbn.key,
+                type = FluidType.TIMER,
+                title = label,
+                subtitle = if (isPaused) "На паузе" else if (isStopwatch) "Секундомер" else "Таймер",
+                badge = extractedTime,
+                packageName = sbn.packageName,
+                accentColor = accent,
+                icon = loadNotifIcon(ctx, sbn, n),
+                openIntent = n.contentIntent,
+                persistent = true,
+                chronometerEnabled = (showChrono || countDown) && !isPaused,
+                chronometerCountDown = countDown || (!isStopwatch && baseMs > System.currentTimeMillis() + 1000L),
+                chronometerBaseEpochMs = baseMs,
+                isStopwatch = isStopwatch,
+                isPaused = isPaused,
+                actions = extractActions(n, maxCount = 3)
+            )
+        )
+    }
+
+    private fun publishNavigationNotification(ctx: Context, sbn: StatusBarNotification, n: Notification) {
+        val extras = n.extras
+        val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.takeIf { it.isNotBlank() }
+            ?: appLabel(ctx, sbn.packageName)
+        val body = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
+        val sub = extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim() ?: ""
+
+        windowMgr?.upsertLive(
+            FluidEvent(
+                key = sbn.key,
+                type = FluidType.NAVIGATION,
+                title = title,
+                subtitle = body.ifBlank { sub },
+                badge = sub.ifBlank { title }.take(14),
+                packageName = sbn.packageName,
+                accentColor = ColorOSAssets.COLOR_NAVI_BLUE,
+                icon = loadNotifIcon(ctx, sbn, n),
+                openIntent = n.contentIntent,
+                persistent = true,
+                actions = extractActions(n, maxCount = 2)
+            )
+        )
+    }
+
+    private fun publishProgressNotification(ctx: Context, sbn: StatusBarNotification, n: Notification) {
+        val extras = n.extras ?: return
+        val max = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0).coerceAtLeast(1)
+        val cur = extras.getInt(Notification.EXTRA_PROGRESS, 0).coerceIn(0, max)
+        val pct = ((cur * 100f) / max).toInt().coerceIn(0, 100)
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.takeIf { it.isNotBlank() }
+            ?: appLabel(ctx, sbn.packageName)
+        val body = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: "Загрузка $pct%"
+
+        windowMgr?.upsertLive(
+            FluidEvent(
+                key = sbn.key,
+                type = FluidType.PROGRESS,
+                title = title,
+                subtitle = body,
+                badge = "$pct%",
+                packageName = sbn.packageName,
+                accentColor = ColorOSAssets.COLOR_RING_ACCENT,
+                icon = loadNotifIcon(ctx, sbn, n),
+                openIntent = n.contentIntent,
+                persistent = true,
+                progress = cur,
+                progressMax = max,
+                actions = extractActions(n, maxCount = 2)
             )
         )
     }
@@ -353,6 +777,7 @@ class ColorOSIslandModule : XposedModule() {
     private fun handleNotificationRemoved(sbn: StatusBarNotification) {
         synchronized(takenNotifKeys) { takenNotifKeys.remove(sbn.key) }
         recentNotifs.remove(sbn.key)
+        activeCallNotifKeys.remove(sbn.key)
         windowMgr?.removeByKey(sbn.key)
         if (activeMediaController?.packageName == sbn.packageName) {
             val st = activeMediaController?.playbackState?.state
@@ -700,7 +1125,44 @@ class ColorOSIslandModule : XposedModule() {
         }
     }
 
-    // ── 5. Зарядка SuperVOOC (точный ток в мкА + отмена таймеров) и звук ─────
+    // ── 5. Нативный Фонарик (CameraManager.TorchCallback) ────────────────────
+    private fun installTorchWatcher(ctx: Context) {
+        val cm = ctx.getSystemService(CameraManager::class.java) ?: return
+        cm.registerTorchCallback(object : CameraManager.TorchCallback() {
+            override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+                if (enabled) {
+                    torchCameraId = cameraId
+                    if (!FluidConfig.current.enabled || !FluidConfig.current.showTorch) return
+                    windowMgr?.upsertLive(
+                        FluidEvent(
+                            key = KEY_TORCH,
+                            type = FluidType.TORCH,
+                            title = "Фонарик",
+                            subtitle = "Включён · нажмите чтобы выключить",
+                            badge = "Вкл",
+                            accentColor = ColorOSAssets.COLOR_TORCH_AMBER,
+                            persistent = true,
+                            actions = listOf(
+                                FluidAction(
+                                    label = "Выключить фонарик",
+                                    style = 3,
+                                    customActionId = "torch_off"
+                                )
+                            )
+                        )
+                    )
+                } else {
+                    if (torchCameraId == cameraId || torchCameraId == null) {
+                        windowMgr?.removeByKey(KEY_TORCH)
+                    }
+                }
+            }
+        }, main)
+        Log.i(TAG, "TorchCallback attached")
+    }
+
+    // ── 6. Зарядка SuperVOOC, Звук, Bluetooth, Резервный детектор звонков ────
+    @SuppressLint("MissingPermission")
     private fun registerReceivers(ctx: Context) {
         val am = ctx.getSystemService(AudioManager::class.java)
         lastRingerMode = am?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
@@ -708,25 +1170,49 @@ class ColorOSIslandModule : XposedModule() {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 when (intent?.action) {
-                    Intent.ACTION_POWER_CONNECTED -> {
-                        cancelChargingRefreshes()
-                        showChargingCapsule(ctx)
-                        for (delay in listOf(900L, 2000L, 3200L)) {
-                            val r = Runnable { refreshChargingWattsIfVisible(ctx) }
-                            chargingRefreshTasks.add(r)
-                            main.postDelayed(r, delay)
+                    Intent.ACTION_BATTERY_CHANGED -> {
+                        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+                        val prev = lastBatteryPlugged
+                        lastBatteryPlugged = plugged
+                        if (prev == 0 && plugged != 0) {
+                            triggerChargingFlow(ctx, intent)
+                        } else if (prev > 0 && plugged == 0) {
+                            cancelChargingRefreshes()
+                            windowMgr?.removeByKey("charging")
+                        } else if (plugged != 0) {
+                            refreshChargingWattsIfVisible(ctx, intent)
                         }
                     }
+                    Intent.ACTION_POWER_CONNECTED -> {
+                        lastBatteryPlugged = 1
+                        triggerChargingFlow(ctx, null)
+                    }
                     Intent.ACTION_POWER_DISCONNECTED -> {
+                        lastBatteryPlugged = 0
                         cancelChargingRefreshes()
                         windowMgr?.removeByKey("charging")
                     }
-                    AudioManager.RINGER_MODE_CHANGED_ACTION -> {
+                    AudioManager.RINGER_MODE_CHANGED_ACTION, ACTION_INTERNAL_RINGER -> {
                         if (!FluidConfig.current.enabled || !FluidConfig.current.showRinger) return
                         val mode = intent.getIntExtra(AudioManager.EXTRA_RINGER_MODE, lastRingerMode)
                         if (mode == lastRingerMode) return
                         lastRingerMode = mode
                         showRingerCapsule(mode)
+                    }
+                    BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                        val dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                        if (dev != null) showBluetoothCapsule(dev)
+                    }
+                    BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
+                    BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
+                        val st = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+                        if (st == BluetoothProfile.STATE_CONNECTED) {
+                            val dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                            if (dev != null) showBluetoothCapsule(dev)
+                        }
+                    }
+                    TelephonyManager.ACTION_PHONE_STATE_CHANGED -> {
+                        handleTelephonyStateChange(intent)
                     }
                     ColorOSAssets.ACTION_RELOAD -> {
                         val cfg = FluidConfig.reload(ctx)
@@ -741,9 +1227,15 @@ class ColorOSIslandModule : XposedModule() {
         }
 
         val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_BATTERY_CHANGED)
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_POWER_DISCONNECTED)
             addAction(AudioManager.RINGER_MODE_CHANGED_ACTION)
+            addAction(ACTION_INTERNAL_RINGER)
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(TelephonyManager.ACTION_PHONE_STATE_CHANGED)
             addAction(ColorOSAssets.ACTION_RELOAD)
             addAction(ColorOSAssets.ACTION_TEST)
         }
@@ -754,23 +1246,110 @@ class ColorOSIslandModule : XposedModule() {
         }
     }
 
+    private fun cancelTelephonyFallback() {
+        telephonyFallbackTask?.let { main.removeCallbacks(it) }
+        telephonyFallbackTask = null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleTelephonyStateChange(intent: Intent) {
+        if (!FluidConfig.current.enabled || !FluidConfig.current.showCalls) return
+        val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
+        when (state) {
+            TelephonyManager.EXTRA_STATE_IDLE -> {
+                cancelTelephonyFallback()
+                windowMgr?.removeByKey(KEY_CALL_FALLBACK)
+            }
+            TelephonyManager.EXTRA_STATE_RINGING, TelephonyManager.EXTRA_STATE_OFFHOOK -> {
+                val incoming = (state == TelephonyManager.EXTRA_STATE_RINGING)
+                val num = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)?.takeIf { it.isNotBlank() }
+                cancelTelephonyFallback()
+                val task = Runnable {
+                    // Запускаем резервную карточку звонка только если звонилка сама не прислала Call-уведомление
+                    if (activeCallNotifKeys.isEmpty()) {
+                        windowMgr?.upsertLive(
+                            FluidEvent(
+                                key = KEY_CALL_FALLBACK,
+                                type = FluidType.CALL,
+                                title = num ?: if (incoming) "Входящий звонок" else "Телефонный звонок",
+                                subtitle = if (incoming) "Входящий вызов" else "Активный вызов",
+                                packageName = "com.google.android.dialer",
+                                accentColor = ColorOSAssets.COLOR_CALL_GREEN,
+                                persistent = true,
+                                chronometerEnabled = !incoming,
+                                chronometerBaseEpochMs = if (incoming) 0L else System.currentTimeMillis(),
+                                isIncomingCall = incoming
+                            )
+                        )
+                    }
+                }
+                telephonyFallbackTask = task
+                main.postDelayed(task, 350L)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun showBluetoothCapsule(device: BluetoothDevice) {
+        if (!FluidConfig.current.enabled || !FluidConfig.current.showBluetooth) return
+        val now = SystemClock.elapsedRealtime()
+        val addr = runCatching { device.address }.getOrNull()
+        if (addr != null && addr == lastBtAddr && now - lastBtToastMs < 4000L) return
+        lastBtAddr = addr
+        lastBtToastMs = now
+
+        val name = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Bluetooth"
+        val batPct = runCatching {
+            val m = BluetoothDevice::class.java.getMethod("getBatteryLevel")
+            (m.invoke(device) as? Int)?.takeIf { it in 0..100 } ?: -1
+        }.getOrDefault(-1)
+
+        windowMgr?.showTransient(
+            FluidEvent(
+                key = "bluetooth_connect",
+                type = FluidType.BLUETOOTH,
+                title = name,
+                subtitle = if (batPct >= 0) "Подключено · Заряд $batPct%" else "Устройство подключено",
+                badge = if (batPct >= 0) "$batPct%" else "BT",
+                accentColor = ColorOSAssets.COLOR_BT_BLUE,
+                batteryPct = batPct.coerceAtLeast(0),
+                ttlMs = 4200L
+            )
+        )
+    }
+
+    private fun triggerChargingFlow(ctx: Context, batteryIntent: Intent?) {
+        cancelChargingRefreshes()
+        showChargingCapsule(ctx, batteryIntent)
+        for (delay in listOf(900L, 2000L, 3200L)) {
+            val r = Runnable { refreshChargingWattsIfVisible(ctx, null) }
+            chargingRefreshTasks.add(r)
+            main.postDelayed(r, delay)
+        }
+    }
+
     private fun cancelChargingRefreshes() {
         chargingRefreshTasks.forEach { main.removeCallbacks(it) }
         chargingRefreshTasks.clear()
     }
 
-    private fun buildChargingEvent(ctx: Context): FluidEvent {
+    private fun buildChargingEvent(ctx: Context, batteryIntent: Intent?): FluidEvent {
         val bm = ctx.getSystemService(BatteryManager::class.java)
-        val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.coerceIn(1, 100) ?: 50
-        val curUa = abs(bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: 0L).toDouble()
-        val sticky = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val sticky = batteryIntent ?: ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val pctFromSticky = if (level >= 0 && scale > 0) (level * 100 / scale) else -1
+        val pct = (if (pctFromSticky in 1..100) pctFromSticky else bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 50)
+            .coerceIn(1, 100)
+
+        val rawCur = abs(bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: 0L).toDouble()
         val voltMv = (sticky?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 4000) ?: 4000).toDouble()
 
-        // На Android HAL (и tapas SM6225) CURRENT_NOW всегда в микроамперах (uA)
-        val curA = curUa / 1_000_000.0
+        // Автоопределение мкА vs мА (разные ядра SM6225 / tapas отдают либо uA, либо mA)
+        val curA = if (rawCur > 25_000.0) rawCur / 1_000_000.0 else rawCur / 1_000.0
         val voltV = if (voltMv > 100.0) voltMv / 1000.0 else voltMv
         val watts = curA * voltV
-        val wattsLabel = if (watts in 0.8..250.0) String.format(Locale.US, "%.1fW", watts) else "VOOC"
+        val wattsLabel = if (watts in 1.0..250.0) String.format(Locale.US, "%.1fW", watts) else "VOOC"
 
         return FluidEvent(
             key = "charging",
@@ -783,15 +1362,15 @@ class ColorOSIslandModule : XposedModule() {
         )
     }
 
-    private fun showChargingCapsule(ctx: Context) {
+    private fun showChargingCapsule(ctx: Context, batteryIntent: Intent? = null) {
         if (!FluidConfig.current.enabled || !FluidConfig.current.showCharging) return
-        windowMgr?.showTransient(buildChargingEvent(ctx))
+        windowMgr?.showTransient(buildChargingEvent(ctx, batteryIntent))
     }
 
-    private fun refreshChargingWattsIfVisible(ctx: Context) {
+    private fun refreshChargingWattsIfVisible(ctx: Context, batteryIntent: Intent?) {
         val cur = windowMgr?.view?.currentEvent() ?: return
         if (cur.key == "charging" && windowMgr?.view?.currentMode() != FluidMode.HIDDEN) {
-            windowMgr?.view?.updateInPlace(buildChargingEvent(ctx))
+            windowMgr?.view?.updateInPlace(buildChargingEvent(ctx, batteryIntent))
         }
     }
 
@@ -814,10 +1393,11 @@ class ColorOSIslandModule : XposedModule() {
     }
 
     private fun handleTestBroadcast(ctx: Context, kind: String) {
+        val now = System.currentTimeMillis()
         when (kind) {
             "media" -> {
                 val ev = FluidEvent(
-                    key = "media_demo",
+                    key = "media_active",
                     type = FluidType.MEDIA,
                     title = "Midnight City",
                     subtitle = "M83",
@@ -830,6 +1410,100 @@ class ColorOSIslandModule : XposedModule() {
                 )
                 currentMediaEvent = ev
                 windowMgr?.updateMedia(ev)
+            }
+            "call" -> {
+                windowMgr?.upsertLive(
+                    FluidEvent(
+                        key = "demo_call",
+                        type = FluidType.CALL,
+                        title = "Алексей",
+                        subtitle = "Активный вызов · 4G HD",
+                        packageName = ColorOSAssets.MODULE_PKG,
+                        accentColor = ColorOSAssets.COLOR_CALL_GREEN,
+                        persistent = true,
+                        chronometerEnabled = true,
+                        chronometerBaseEpochMs = now - 37_000L,
+                        isIncomingCall = false,
+                        actions = listOf(
+                            FluidAction("Микрофон", style = 0, customActionId = "demo_toggle_pause"),
+                            FluidAction("Завершить", style = 2, customActionId = "demo_dismiss")
+                        )
+                    )
+                )
+            }
+            "timer" -> {
+                windowMgr?.upsertLive(
+                    FluidEvent(
+                        key = "demo_timer",
+                        type = FluidType.TIMER,
+                        title = "Таймер",
+                        subtitle = "Обратный отсчёт",
+                        packageName = ColorOSAssets.MODULE_PKG,
+                        accentColor = ColorOSAssets.COLOR_TIMER_ORANGE,
+                        persistent = true,
+                        chronometerEnabled = true,
+                        chronometerCountDown = true,
+                        chronometerBaseEpochMs = now + 185_000L,
+                        isStopwatch = false,
+                        actions = listOf(
+                            FluidAction("Пауза", style = 3, customActionId = "demo_toggle_pause"),
+                            FluidAction("Стоп", style = 2, customActionId = "demo_dismiss")
+                        )
+                    )
+                )
+            }
+            "stopwatch" -> {
+                windowMgr?.upsertLive(
+                    FluidEvent(
+                        key = "demo_stopwatch",
+                        type = FluidType.TIMER,
+                        title = "Секундомер",
+                        subtitle = "Идёт отсчёт",
+                        packageName = ColorOSAssets.MODULE_PKG,
+                        accentColor = ColorOSAssets.COLOR_STOPWATCH_CYAN,
+                        persistent = true,
+                        chronometerEnabled = true,
+                        chronometerCountDown = false,
+                        chronometerBaseEpochMs = now - 42_000L,
+                        isStopwatch = true,
+                        actions = listOf(
+                            FluidAction("Пауза", style = 3, customActionId = "demo_toggle_pause"),
+                            FluidAction("Сброс", style = 2, customActionId = "demo_dismiss")
+                        )
+                    )
+                )
+            }
+            "record" -> {
+                windowMgr?.upsertLive(
+                    FluidEvent(
+                        key = "demo_record",
+                        type = FluidType.RECORDING,
+                        title = "Запись экрана",
+                        subtitle = "1080p · 60 FPS",
+                        packageName = ColorOSAssets.MODULE_PKG,
+                        accentColor = ColorOSAssets.COLOR_RECORD_RED,
+                        persistent = true,
+                        chronometerEnabled = true,
+                        chronometerBaseEpochMs = now - 14_000L,
+                        actions = listOf(
+                            FluidAction("Остановить запись", style = 2, customActionId = "demo_dismiss")
+                        )
+                    )
+                )
+            }
+            "bt" -> {
+                windowMgr?.showTransient(
+                    FluidEvent(
+                        key = "bluetooth_connect",
+                        type = FluidType.BLUETOOTH,
+                        title = "Buds Pro 2",
+                        subtitle = "Подключено · Заряд 86%",
+                        badge = "86%",
+                        accentColor = ColorOSAssets.COLOR_BT_BLUE,
+                        batteryPct = 86,
+                        ttlMs = 4200L
+                    )
+                )
             }
             "charge" -> showChargingCapsule(ctx)
             "ringer" -> showRingerCapsule(AudioManager.RINGER_MODE_VIBRATE)
@@ -844,7 +1518,7 @@ class ColorOSIslandModule : XposedModule() {
                         key = "test_notif_${System.currentTimeMillis()}",
                         type = FluidType.NOTIFICATION,
                         title = "Telegram",
-                        subtitle = "Тест v2.1: тап раскрывает карточку и открывает приложение!",
+                        subtitle = "Fluid Cloud v3.0: звонки, таймеры, секундомер, запись экрана и фонарик!",
                         packageName = ColorOSAssets.MODULE_PKG,
                         icon = ic,
                         ttlMs = 5000L

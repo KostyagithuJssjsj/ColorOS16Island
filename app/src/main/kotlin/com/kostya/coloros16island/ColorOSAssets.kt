@@ -11,7 +11,7 @@ object ColorOSAssets {
     const val ACTION_TEST = "com.kostya.coloros16island.TEST_EVENT"
     const val ACTION_RELOAD = "com.kostya.coloros16island.RELOAD_CONFIG"
 
-    // Оригинальные цвета из MediaControl.upk (ColorOS 16 Fluid Cloud)
+    // Оригинальные цвета ColorOS 16 Fluid Cloud
     const val COLOR_BG_AMOLED = 0xFF000000.toInt()
     const val COLOR_TEXT_PRIMARY = 0xFFFFFFFF.toInt()
     const val COLOR_TEXT_SECONDARY = 0x8AFFFFFF.toInt()
@@ -19,6 +19,14 @@ object ColorOSAssets {
     const val COLOR_GLASS_RIM = 0x24FFFFFF
     const val COLOR_SUPERVOOC = 0xFF2CE574.toInt()
     const val COLOR_RING_ACCENT = 0xFF38BDF8.toInt()
+    const val COLOR_CALL_GREEN = 0xFF30D158.toInt()
+    const val COLOR_CALL_RED = 0xFFFF453A.toInt()
+    const val COLOR_TIMER_ORANGE = 0xFFFF9F0A.toInt()
+    const val COLOR_STOPWATCH_CYAN = 0xFF32D2FF.toInt()
+    const val COLOR_RECORD_RED = 0xFFFF3B30.toInt()
+    const val COLOR_NAVI_BLUE = 0xFF3B82F6.toInt()
+    const val COLOR_TORCH_AMBER = 0xFFFFD60A.toInt()
+    const val COLOR_BT_BLUE = 0xFF0A84FF.toInt()
 
     @Volatile var sansRegular: Typeface = Typeface.SANS_SERIF
     @Volatile var sansMedium: Typeface = Typeface.create(Typeface.SANS_SERIF, 500, false)
@@ -81,20 +89,32 @@ object ColorOSAssets {
 data class FluidConfig(
     val enabled: Boolean = true,
     val hideHeadsUp: Boolean = true,
+    val showCalls: Boolean = true,
+    val showTimers: Boolean = true,
+    val showRecording: Boolean = true,
+    val showLiveExtras: Boolean = true, // Навигация и загрузки
     val showMedia: Boolean = true,
     val showNotif: Boolean = true,
     val showCharging: Boolean = true,
     val showRinger: Boolean = true,
+    val showBluetooth: Boolean = true,
+    val showTorch: Boolean = true,
     val centerYPx: Int = 52,   // Точный центр выреза камеры tapas (51.75px)
     val pillHeightPx: Int = 74 // Компактная высота капсулы ColorOS 16
 ) {
     companion object {
         const val KEY_ENABLED = "cos16_island_enabled"
         const val KEY_HIDE_HEADSUP = "cos16_island_hide_headsup"
+        const val KEY_CALLS = "cos16_island_calls"
+        const val KEY_TIMERS = "cos16_island_timers"
+        const val KEY_RECORDING = "cos16_island_recording"
+        const val KEY_LIVE_EXTRAS = "cos16_island_live_extras"
         const val KEY_MEDIA = "cos16_island_media"
         const val KEY_NOTIF = "cos16_island_notif"
         const val KEY_CHARGING = "cos16_island_charging"
         const val KEY_RINGER = "cos16_island_ringer"
+        const val KEY_BLUETOOTH = "cos16_island_bluetooth"
+        const val KEY_TORCH = "cos16_island_torch"
         const val KEY_CENTER_Y = "cos16_island_center_y"
         const val KEY_PILL_H = "cos16_island_pill_h"
 
@@ -105,10 +125,16 @@ data class FluidConfig(
             val cfg = FluidConfig(
                 enabled = Settings.Global.getInt(cr, KEY_ENABLED, 1) == 1,
                 hideHeadsUp = Settings.Global.getInt(cr, KEY_HIDE_HEADSUP, 1) == 1,
+                showCalls = Settings.Global.getInt(cr, KEY_CALLS, 1) == 1,
+                showTimers = Settings.Global.getInt(cr, KEY_TIMERS, 1) == 1,
+                showRecording = Settings.Global.getInt(cr, KEY_RECORDING, 1) == 1,
+                showLiveExtras = Settings.Global.getInt(cr, KEY_LIVE_EXTRAS, 1) == 1,
                 showMedia = Settings.Global.getInt(cr, KEY_MEDIA, 1) == 1,
                 showNotif = Settings.Global.getInt(cr, KEY_NOTIF, 1) == 1,
                 showCharging = Settings.Global.getInt(cr, KEY_CHARGING, 1) == 1,
                 showRinger = Settings.Global.getInt(cr, KEY_RINGER, 1) == 1,
+                showBluetooth = Settings.Global.getInt(cr, KEY_BLUETOOTH, 1) == 1,
+                showTorch = Settings.Global.getInt(cr, KEY_TORCH, 1) == 1,
                 centerYPx = Settings.Global.getInt(cr, KEY_CENTER_Y, 52).coerceIn(28, 100),
                 pillHeightPx = Settings.Global.getInt(cr, KEY_PILL_H, 74).coerceIn(60, 96),
             )

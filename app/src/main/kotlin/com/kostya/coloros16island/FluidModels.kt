@@ -4,11 +4,18 @@ import android.app.PendingIntent
 import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
 
-enum class FluidType {
-    MEDIA,
-    NOTIFICATION,
-    CHARGING,
-    RINGER
+enum class FluidType(val priority: Int) {
+    CALL(100),
+    RECORDING(80),
+    TIMER(70),
+    NAVIGATION(60),
+    PROGRESS(50),
+    MEDIA(40),
+    TORCH(20),
+    NOTIFICATION(10),
+    CHARGING(10),
+    RINGER(10),
+    BLUETOOTH(10)
 }
 
 enum class FluidMode {
@@ -16,6 +23,14 @@ enum class FluidMode {
     COMPACT,
     EXPANDED
 }
+
+data class FluidAction(
+    val label: String,
+    val intent: PendingIntent? = null,
+    /** 0 = neutral glass, 1 = positive green, 2 = destructive red, 3 = warm amber */
+    val style: Int = 0,
+    val customActionId: String? = null
+)
 
 data class FluidEvent(
     val key: String,
@@ -35,5 +50,17 @@ data class FluidEvent(
     val ringerMode: Int = 2,
     val openIntent: PendingIntent? = null,
     val ttlMs: Long = 4500L,
-    val persistent: Boolean = false
+    val persistent: Boolean = false,
+    // Живые таймеры / секундомеры / звонки / запись
+    val chronometerEnabled: Boolean = false,
+    val chronometerCountDown: Boolean = false,
+    val chronometerBaseEpochMs: Long = 0L,
+    val isIncomingCall: Boolean = false,
+    val isStopwatch: Boolean = false,
+    val isPaused: Boolean = false,
+    // Прогресс (загрузки / Bluetooth батарея)
+    val progress: Int = 0,
+    val progressMax: Int = 0,
+    // Реальные интерактивные кнопки действий в раскрытой карточке
+    val actions: List<FluidAction> = emptyList()
 )
