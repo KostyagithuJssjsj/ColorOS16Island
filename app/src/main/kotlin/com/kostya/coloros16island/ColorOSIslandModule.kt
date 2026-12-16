@@ -1450,11 +1450,46 @@ class ColorOSIslandModule : XposedModule() {
         var hooked = 0
         val primaryClasses = listOf(
             "com.android.systemui.statusbar.phone.PhoneStatusBarView",
-            "com.android.systemui.statusbar.phone.KeyguardStatusBarView"
+            "com.android.systemui.statusbar.phone.KeyguardStatusBarView",
+            "com.android.systemui.qs.QuickStatusBarHeader"
         )
         for (name in primaryClasses) {
             hooked += hookStatusBarViewClass(loader, name, isFallback = false)
         }
+
+        // Захват шапки шторки уведомлений Android 14–17 (ShadeHeaderController / LargeScreenShadeHeaderController)
+        val shadeHeaderControllers = listOf(
+            "com.android.systemui.shade.ShadeHeaderController",
+            "com.android.systemui.shade.LargeScreenShadeHeaderController",
+            "com.android.systemui.statusbar.phone.ShadeHeaderController"
+        )
+        for (ctrlName in shadeHeaderControllers) {
+            hooked += hookViewControllerField(loader, ctrlName)
+        }
+
+        // Резервный поиск шапки прямо внутри дерева NotificationShadeWindowView по ID (split_shade_status_bar и др.)
+        val shadeWinCls = runCatching {
+            loader.loadClass("com.android.systemui.shade.NotificationShadeWindowView")
+        }.getOrNull() ?: runCatching {
+            loader.loadClass("com.android.systemui.statusbar.phone.NotificationShadeWindowView")
+        }.getOrNull()
+        if (shadeWinCls != null) {
+            for (m in shadeWinCls.declaredMethods) {
+                if (m.parameterTypes.isEmpty() && (m.name == "onFinishInflate" || m.name == "onAttachedToWindow")) {
+                    runCatching {
+                        m.isAccessible = true
+                        hook(m).intercept { chain ->
+                            val res = chain.proceed()
+                            val root = chain.thisObject as? View
+                            if (root != null) main.post { scanAndRegisterShadeHeaders(root) }
+                            res
+                        }
+                        hooked++
+                    }
+                }
+            }
+        }
+
         // Резервный контейнер для новых Android 16/17 Compose статус-баров
         hooked += hookStatusBarViewClass(
             loader,
@@ -1484,7 +1519,88 @@ class ColorOSIslandModule : XposedModule() {
                 }
             }
         }
-        Log.i(TAG, "StatusBar hider hooks attached: $hooked")
+        Log.i(TAG, "StatusBar & ShadeHeader hider hooks attached: $hooked")
+    }
+
+    private fun extractControllerView(controller: Any): View? {
+        var c: Class<*>? = controller.javaClass
+        while (c != null) {
+            for (fname in listOf("mView", "header", "mHeader")) {
+                val f = runCatching { c.getDeclaredField(fname) }.getOrNull() ?: continue
+                val v = runCatching {
+                    f.isAccessible = true
+                    f.get(controller) as? View
+                }.getOrNull()
+                if (v != null) return v
+            }
+            c = c.superclass
+        }
+        return null
+    }
+
+    private fun hookViewControllerField(loader: ClassLoader, className: String): Int {
+        val cls = runCatching { loader.loadClass(className) }.getOrNull() ?: return 0
+        var count = 0
+        for (ctor in cls.declaredConstructors) {
+            runCatching {
+                ctor.isAccessible = true
+                hook(ctor).intercept { chain ->
+                    val res = chain.proceed()
+                    val obj = chain.thisObject
+                    if (obj != null) {
+                        main.post {
+                            extractControllerView(obj)?.let { registerStatusBarView(it, isFallback = false) }
+                        }
+                    }
+                    res
+                }
+                count++
+            }
+        }
+        for (m in cls.declaredMethods) {
+            if (m.parameterTypes.isEmpty() && (m.name == "onViewAttached" || m.name == "onInit" || m.name == "updateVisibility")) {
+                runCatching {
+                    m.isAccessible = true
+                    hook(m).intercept { chain ->
+                        val res = chain.proceed()
+                        val obj = chain.thisObject
+                        if (obj != null) {
+                            main.post {
+                                extractControllerView(obj)?.let { registerStatusBarView(it, isFallback = false) }
+                            }
+                        }
+                        res
+                    }
+                    count++
+                }
+            }
+        }
+        return count
+    }
+
+    private fun scanAndRegisterShadeHeaders(root: View) {
+        val res = root.resources ?: return
+        val pkg = root.context?.packageName ?: SYSTEMUI_PKG
+        val candidateIds = listOf(
+            "split_shade_status_bar",
+            "combined_qs_header",
+            "quick_qs_status_icons",
+            "shade_header_system_icons",
+            "header"
+        )
+        for (idName in candidateIds) {
+            val id = runCatching { res.getIdentifier(idName, "id", pkg) }.getOrDefault(0)
+            if (id != 0) {
+                val found = runCatching { root.findViewById<View>(id) }.getOrNull()
+                if (found != null && found !== root) {
+                    // Защита от случайного захвата контейнера с тайлами — берём только узкую шапку (<= 320px или известные ID статус-бара)
+                    val isKnownSb = idName != "header" || found.javaClass.simpleName.contains("Header", ignoreCase = true)
+                    if (isKnownSb) {
+                        registerStatusBarView(found, isFallback = false)
+                    }
+                }
+            }
+        }
     }
 
     private fun hookStatusBarViewClass(loader: ClassLoader, className: String, isFallback: Boolean): Int {

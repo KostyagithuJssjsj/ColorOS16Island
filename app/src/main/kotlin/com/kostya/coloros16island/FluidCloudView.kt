@@ -162,7 +162,7 @@ class FluidCloudView(context: Context) : View(context) {
         }
     }
 
-    // Аудиоспектр в реальном времени (5 полос) + оптоволоконный фейерверк (пул без аллокаций на 120 Гц)
+    // Аудиоспектр в реальном времени (5 полос) + оптоволоконный фейерверк со взрывами на кончиках (без аллокаций на 120 Гц)
     private class FiberRay {
         var active = false
         var age = 0f
@@ -180,6 +180,36 @@ class FluidCloudView(context: Context) : View(context) {
         var tailSpan = 0.44f
         var color = Color.WHITE
         var tipColor = Color.WHITE
+        var strength = 0.7f
+        var willBurst = true
+        var burstDone = false
+    }
+
+    private class TipSpark {
+        var active = false
+        var age = 0f
+        var life = 0.45f
+        var x = 0f
+        var y = 0f
+        var prevX = 0f
+        var prevY = 0f
+        var vx = 0f
+        var vy = 0f
+        var size = 2.2f
+        var color = Color.WHITE
+        var coreColor = Color.WHITE
+        var twinklePhase = 0f
+    }
+
+    private class TipFlash {
+        var active = false
+        var age = 0f
+        var life = 0.24f
+        var x = 0f
+        var y = 0f
+        var maxRadius = 24f
+        var color = Color.WHITE
+        var angleOffset = 0f
     }
 
     private val targetBands = FloatArray(5)
@@ -189,6 +219,8 @@ class FluidCloudView(context: Context) : View(context) {
     private var ambientFiberAccum = 0f
     private var hasActiveFibers = false
     private val fibers = Array(64) { FiberRay() }
+    private val tipSparks = Array(180) { TipSpark() }
+    private val tipFlashes = Array(28) { TipFlash() }
     private val fiberPath = Path()
     private val fiberPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -197,6 +229,13 @@ class FluidCloudView(context: Context) : View(context) {
     }
     private val hsvTmp = FloatArray(3)
     private val rng = Random()
+
+    // Плавная окраска корпуса острова под цвет обложки играющего трека
+    private var curTintR = 56f
+    private var curTintG = 189f
+    private var curTintB = 248f
+    private var curTintMix = 0f
+    private var tintInitialized = false
 
     // Кисти (чистый плоский AMOLED без 3D-теней и цветных рамок)
     private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -281,7 +320,7 @@ class FluidCloudView(context: Context) : View(context) {
 
     fun recommendedWindowHeight(): Int {
         val topBase = (cfg.centerYPx - cfg.pillHeightPx / 2).coerceAtLeast(8)
-        return topBase + 660
+        return topBase + 740
     }
 
     /** Обновление реального FFT-спектра и импульсов удара от AudioSpectrumEngine. */
@@ -374,18 +413,142 @@ class FluidCloudView(context: Context) : View(context) {
             ambientFiberAccum = 0f
         }
 
-        // Обновление всех активных лучей
+        // Плавная интерполяция окраски острова под обложку трека (без резких скачков при смене песни)
+        val tintEv = active ?: renderEvent
+        val wantTint = (tintEv != null && tintEv.type == FluidType.MEDIA)
+        val tintK = 1f - exp(-dt * 9.5f)
+        val tgtMix = if (wantTint) 1f else 0f
+        curTintMix += (tgtMix - curTintMix) * tintK
+        if (wantTint && tintEv != null) {
+            val acc = tintEv.accentColor
+            val tr = Color.red(acc).toFloat()
+            val tg = Color.green(acc).toFloat()
+            val tb = Color.blue(acc).toFloat()
+            if (!tintInitialized) {
+                curTintR = tr
+                curTintG = tg
+                curTintB = tb
+                tintInitialized = true
+            } else {
+                curTintR += (tr - curTintR) * tintK
+                curTintG += (tg - curTintG) * tintK
+                curTintB += (tb - curTintB) * tintK
+            }
+        }
+
+        // Обновление всех активных лучей + взрыв огоньков на кончике при достижении пика полёта
         var anyAlive = false
         for (ray in fibers) {
             if (!ray.active) continue
             ray.age += dt
+            val u = (ray.age / ray.life).coerceIn(0f, 1f)
+            if (ray.willBurst && !ray.burstDone && u >= 0.68f) {
+                ray.burstDone = true
+                val invH = 1f - u
+                val sHead = 1f - invH * invH * invH
+                val hx = ray.ox + ray.dirX * ray.reach * sHead + ray.perpX * ray.curl * sHead * sHead
+                val hy = ray.oy + ray.dirY * ray.reach * sHead + (ray.perpY * ray.curl + ray.droop) * sHead * sHead
+                spawnTipExplosion(hx, hy, ray.dirX, ray.dirY, ray.color, ray.strength)
+            }
             if (ray.age >= ray.life) {
                 ray.active = false
             } else {
                 anyAlive = true
             }
         }
+
+        // Обновление взорвавшихся искр-огоньков (реалистичное торможение в воздухе + лёгкая гравитация)
+        val drag = exp(-dt * 4.3f)
+        for (sp in tipSparks) {
+            if (!sp.active) continue
+            sp.age += dt
+            if (sp.age >= sp.life) {
+                sp.active = false
+                continue
+            }
+            sp.prevX = sp.x
+            sp.prevY = sp.y
+            sp.vx *= drag
+            sp.vy = sp.vy * drag + 145f * dt
+            sp.x += sp.vx * dt
+            sp.y += sp.vy * dt
+            anyAlive = true
+        }
+
+        // Обновление вспышек-звёздочек в точке разрыва кончика
+        for (fl in tipFlashes) {
+            if (!fl.active) continue
+            fl.age += dt
+            if (fl.age >= fl.life) {
+                fl.active = false
+            } else {
+                anyAlive = true
+            }
+        }
+
         hasActiveFibers = anyAlive
+    }
+
+    private fun spawnTipExplosion(
+        x: Float,
+        y: Float,
+        dirX: Float,
+        dirY: Float,
+        baseColor: Int,
+        strength: Float
+    ) {
+        // 1. Вспышка-звёздочка в точке взрыва кончика
+        var flashSlot: TipFlash? = null
+        var oldestFlash = tipFlashes[0]
+        for (f in tipFlashes) {
+            if (!f.active) {
+                flashSlot = f
+                break
+            }
+            if (f.age / f.life > oldestFlash.age / oldestFlash.life) oldestFlash = f
+        }
+        val fl = flashSlot ?: oldestFlash
+        fl.active = true
+        fl.age = 0f
+        fl.life = 0.20f + rng.nextFloat() * 0.10f
+        fl.x = x
+        fl.y = y
+        fl.maxRadius = (18f + rng.nextFloat() * 14f) * (0.75f + 0.45f * strength)
+        fl.color = baseColor
+        fl.angleOffset = rng.nextFloat() * (PI.toFloat() * 0.5f)
+
+        // 2. Радиальный салют из 7–12 мелких искрящихся огоньков вокруг кончика
+        val sparkCount = (7 + (strength * 5f).toInt()).coerceIn(7, 12)
+        val angleStep = (PI * 2.0) / sparkCount
+        val baseOffset = rng.nextDouble() * PI * 2.0
+        for (i in 0 until sparkCount) {
+            var spSlot: TipSpark? = null
+            var oldestSp = tipSparks[0]
+            for (s in tipSparks) {
+                if (!s.active) {
+                    spSlot = s
+                    break
+                }
+                if (s.age / s.life > oldestSp.age / oldestSp.life) oldestSp = s
+            }
+            val sp = spSlot ?: oldestSp
+            val ang = baseOffset + i * angleStep + (rng.nextDouble() - 0.5) * angleStep * 0.55
+            val speed = (95f + rng.nextFloat() * 155f) * (0.72f + 0.48f * strength)
+            val c = if (rng.nextFloat() < 0.35f) pickOpticalColor(baseColor, isSpark = true) else baseColor
+            sp.active = true
+            sp.age = 0f
+            sp.life = 0.30f + rng.nextFloat() * 0.26f
+            sp.x = x
+            sp.y = y
+            sp.prevX = x
+            sp.prevY = y
+            sp.vx = cos(ang).toFloat() * speed + dirX * 26f
+            sp.vy = sin(ang).toFloat() * speed + dirY * 26f
+            sp.size = 1.6f + rng.nextFloat() * 1.6f
+            sp.color = c
+            sp.coreColor = blendColor(c, Color.WHITE, 0.78f)
+            sp.twinklePhase = rng.nextFloat() * 6.28f
+        }
     }
 
     private fun pickOpticalColor(accent: Int, isSpark: Boolean): Int {
@@ -491,7 +654,7 @@ class FluidCloudView(context: Context) : View(context) {
         val col = pickOpticalColor(accent, isSpark)
         ray.active = true
         ray.age = 0f
-        ray.life = if (isSpark) (0.30f + rng.nextFloat() * 0.22f) else (0.48f + rng.nextFloat() * 0.36f)
+        ray.life = if (isSpark) (0.30f + rng.nextFloat() * 0.20f) else (0.46f + rng.nextFloat() * 0.30f)
         ray.ox = ox
         ray.oy = oy
         ray.dirX = dx
@@ -499,25 +662,29 @@ class FluidCloudView(context: Context) : View(context) {
         ray.perpX = -dy
         ray.perpY = dx
         ray.reach = baseReach * scale
-        ray.curl = (rng.nextFloat() - 0.5f) * (if (isSpark) 26f else 54f) * scale
-        ray.droop = (16f + rng.nextFloat() * 32f) * scale
-        ray.width = if (isSpark) (0.95f + rng.nextFloat() * 0.45f) else (1.15f + rng.nextFloat() * 0.75f)
-        ray.tailSpan = if (isSpark) (0.34f + rng.nextFloat() * 0.16f) else (0.42f + rng.nextFloat() * 0.22f)
+        ray.curl = (rng.nextFloat() - 0.5f) * (if (isSpark) 24f else 50f) * scale
+        ray.droop = (14f + rng.nextFloat() * 28f) * scale
+        ray.width = if (isSpark) (0.95f + rng.nextFloat() * 0.42f) else (1.10f + rng.nextFloat() * 0.68f)
+        ray.tailSpan = if (isSpark) (0.34f + rng.nextFloat() * 0.16f) else (0.40f + rng.nextFloat() * 0.20f)
         ray.color = col
-        ray.tipColor = blendColor(col, Color.WHITE, 0.72f)
+        ray.tipColor = blendColor(col, Color.WHITE, 0.78f)
+        ray.strength = strength.coerceIn(0.3f, 1f)
+        ray.willBurst = !isSpark || rng.nextFloat() < 0.55f
+        ray.burstDone = false
         hasActiveFibers = true
     }
 
     private fun drawFiberFireworks(canvas: Canvas, masterAlpha: Float) {
         if (!hasActiveFibers || masterAlpha <= 0.01f) return
+
+        // 1. Тонкие оптоволоконные нити
         for (ray in fibers) {
             if (!ray.active) continue
             val u = (ray.age / ray.life).coerceIn(0f, 1f)
 
-            // Огибающая яркости: мгновенная вспышка -> долгое оптоволоконное свечение -> плавное угасание фейерверка
             val fadeIn = (u / 0.10f).coerceIn(0f, 1f)
-            val fadeOut = if (u > 0.52f) {
-                val f = (1f - (u - 0.52f) / 0.48f).coerceIn(0f, 1f)
+            val fadeOut = if (u > 0.56f) {
+                val f = (1f - (u - 0.56f) / 0.44f).coerceIn(0f, 1f)
                 f * f
             } else 1f
             val env = fadeIn * fadeOut * masterAlpha
@@ -546,26 +713,88 @@ class FluidCloudView(context: Context) : View(context) {
             fiberPath.moveTo(tailX, tailY)
             fiberPath.quadTo(ctrlX, ctrlY, headX, headY)
 
-            // 1. Мягкий оптический ореол вокруг тонкой нити (без BlurMaskFilter — чистые 120 Гц)
+            // Мягкий оптический ореол вокруг тонкой нити
             fiberPaint.color = ray.color
-            fiberPaint.alpha = (env * 58f).toInt().coerceIn(0, 255)
-            fiberPaint.strokeWidth = ray.width * 3.1f
+            fiberPaint.alpha = (env * 56f).toInt().coerceIn(0, 255)
+            fiberPaint.strokeWidth = ray.width * 3.0f
             canvas.drawPath(fiberPath, fiberPaint)
 
-            // 2. Тончайшее светящееся ядро оптоволокна
-            fiberPaint.color = blendColor(ray.color, Color.WHITE, 0.48f)
-            fiberPaint.alpha = (env * 230f).toInt().coerceIn(0, 255)
+            // Тончайшее светящееся ядро оптоволокна
+            fiberPaint.color = blendColor(ray.color, Color.WHITE, 0.50f)
+            fiberPaint.alpha = (env * 235f).toInt().coerceIn(0, 255)
             fiberPaint.strokeWidth = ray.width
             canvas.drawPath(fiberPath, fiberPaint)
 
-            // 3. Яркая стеклянная точка-искра на самом кончике оптоволокна
-            fillPaint.color = ray.color
-            fillPaint.alpha = (env * 92f).toInt().coerceIn(0, 255)
-            canvas.drawCircle(headX, headY, ray.width * 2.25f, fillPaint)
+            // Светящаяся точка на кончике до разрыва
+            if (!ray.burstDone) {
+                fillPaint.color = ray.color
+                fillPaint.alpha = (env * 105f).toInt().coerceIn(0, 255)
+                canvas.drawCircle(headX, headY, ray.width * 2.5f, fillPaint)
 
-            fillPaint.color = ray.tipColor
-            fillPaint.alpha = (env * 250f).toInt().coerceIn(0, 255)
-            canvas.drawCircle(headX, headY, ray.width * 0.95f, fillPaint)
+                fillPaint.color = ray.tipColor
+                fillPaint.alpha = (env * 255f).toInt().coerceIn(0, 255)
+                canvas.drawCircle(headX, headY, ray.width * 1.05f, fillPaint)
+            }
+        }
+
+        // 2. Вспышки-звёздочки в момент взрыва кончика
+        for (fl in tipFlashes) {
+            if (!fl.active) continue
+            val u = (fl.age / fl.life).coerceIn(0f, 1f)
+            val inv = 1f - u
+            val env = inv * inv * masterAlpha
+            if (env <= 0.01f) continue
+
+            val rad = fl.maxRadius * (0.25f + 0.75f * (1f - inv * inv))
+            // Мягкий световой ореол вспышки
+            fillPaint.color = fl.color
+            fillPaint.alpha = (env * 95f).toInt().coerceIn(0, 255)
+            canvas.drawCircle(fl.x, fl.y, rad * 0.65f, fillPaint)
+
+            // 4-лучевая искра-звёздочка
+            val arm = rad * (0.55f + 0.45f * inv)
+            fiberPaint.color = blendColor(fl.color, Color.WHITE, 0.75f)
+            fiberPaint.alpha = (env * 235f).toInt().coerceIn(0, 255)
+            fiberPaint.strokeWidth = 1.5f
+            for (k in 0 until 2) {
+                val a = fl.angleOffset + k * (PI.toFloat() * 0.5f)
+                val cx = cos(a.toDouble()).toFloat() * arm
+                val cy = sin(a.toDouble()).toFloat() * arm
+                canvas.drawLine(fl.x - cx, fl.y - cy, fl.x + cx, fl.y + cy, fiberPaint)
+            }
+
+            // Яркое белое ядро вспышки
+            fillPaint.color = Color.WHITE
+            fillPaint.alpha = (env * 255f).toInt().coerceIn(0, 255)
+            canvas.drawCircle(fl.x, fl.y, 2.4f + 2.2f * inv, fillPaint)
+        }
+
+        // 3. Разлетающиеся мерцающие огоньки-искорки от каждого взрыва
+        for (sp in tipSparks) {
+            if (!sp.active) continue
+            val u = (sp.age / sp.life).coerceIn(0f, 1f)
+            val inv = 1f - u
+            val twinkle = 0.62f + 0.38f * sin((sp.age * 42f + sp.twinklePhase).toDouble()).toFloat()
+            val env = inv * inv * twinkle * masterAlpha
+            if (env <= 0.01f) continue
+
+            // Короткий светящийся шлейф огонька по вектору полёта
+            val tailX = sp.x - sp.vx * 0.028f
+            val tailY = sp.y - sp.vy * 0.028f
+            fiberPaint.color = sp.color
+            fiberPaint.alpha = (env * 165f).toInt().coerceIn(0, 255)
+            fiberPaint.strokeWidth = sp.size * 0.72f
+            canvas.drawLine(tailX, tailY, sp.x, sp.y, fiberPaint)
+
+            // Ореол огонька
+            fillPaint.color = sp.color
+            fillPaint.alpha = (env * 115f).toInt().coerceIn(0, 255)
+            canvas.drawCircle(sp.x, sp.y, sp.size * 1.85f, fillPaint)
+
+            // Яркая раскалённая точка-огонёк
+            fillPaint.color = sp.coreColor
+            fillPaint.alpha = (env * 255f).toInt().coerceIn(0, 255)
+            canvas.drawCircle(sp.x, sp.y, sp.size * 0.78f, fillPaint)
         }
     }
 
@@ -747,6 +976,8 @@ class FluidCloudView(context: Context) : View(context) {
         cfg = next
         if (!next.showMusicFireworks) {
             for (r in fibers) r.active = false
+            for (s in tipSparks) s.active = false
+            for (f in tipFlashes) f.active = false
             hasActiveFibers = false
         }
         refreshFonts()
@@ -1116,16 +1347,60 @@ class FluidCloudView(context: Context) : View(context) {
         // 0. Оптоволоконный фейерверк (рисуется позади AMOLED-корпуса, чтобы тонкие лучи вылетали прямо из края)
         drawFiberFireworks(canvas, chromeA)
 
-        // 1. Жидкая отделяемая капля (ColorOS 16 Fluid Droplet) + чистый плоский AMOLED-корпус
+        // 1. Жидкая отделяемая капля + плоский корпус (для музыки плавно красится под цвет обложки трека!)
         val dropP = spDrop.value.coerceIn(0f, 1.18f)
         val secEv = secondary ?: renderSecondary
         val dropVis = (1f - exp * 2.2f).coerceIn(0f, 1f)
         val drawDroplet = (secEv != null && dropP > 0.01f && dropVis > 0.01f)
 
-        bodyPaint.shader = null
-        bodyPaint.color = ColorOSAssets.COLOR_BG_AMOLED
+        val tintMix = curTintMix.coerceIn(0f, 1f)
+        val trackAccent = Color.rgb(
+            curTintR.toInt().coerceIn(0, 255),
+            curTintG.toInt().coerceIn(0, 255),
+            curTintB.toInt().coerceIn(0, 255)
+        )
+        if (tintMix > 0.02f) {
+            val expStep = (exp * 24f).toInt()
+            val quantAccent = (Color.red(trackAccent) / 6 shl 16) or
+                (Color.green(trackAccent) / 6 shl 8) or
+                (Color.blue(trackAccent) / 6) or
+                ((tintMix * 20f).toInt() shl 24)
+            val needGrad = cachedGrad == null ||
+                cachedGradAccent != quantAccent ||
+                cachedGradExpStep != expStep ||
+                abs(cachedGradLeft - bodyRect.left) > 1.5f ||
+                abs(cachedGradTop - bodyRect.top) > 1.5f ||
+                abs(cachedGradW - bodyRect.width()) > 2f ||
+                abs(cachedGradH - bodyRect.height()) > 2f
+            if (needGrad) {
+                val cStart = blendColor(ColorOSAssets.COLOR_BG_AMOLED, trackAccent, (0.34f + 0.14f * exp) * tintMix)
+                val cMid = blendColor(ColorOSAssets.COLOR_BG_AMOLED, trackAccent, (0.20f + 0.06f * exp) * tintMix)
+                val cEnd = blendColor(ColorOSAssets.COLOR_BG_AMOLED, trackAccent, (0.11f + 0.03f * exp) * tintMix)
+                cachedGrad = LinearGradient(
+                    bodyRect.left,
+                    bodyRect.top,
+                    bodyRect.right,
+                    bodyRect.bottom,
+                    intArrayOf(cStart, cMid, cEnd),
+                    floatArrayOf(0f, 0.48f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                cachedGradAccent = quantAccent
+                cachedGradExpStep = expStep
+                cachedGradLeft = bodyRect.left
+                cachedGradTop = bodyRect.top
+                cachedGradW = bodyRect.width()
+                cachedGradH = bodyRect.height()
+            }
+            bodyPaint.shader = cachedGrad
+            bodyPaint.color = Color.WHITE
+        } else {
+            bodyPaint.shader = null
+            bodyPaint.color = ColorOSAssets.COLOR_BG_AMOLED
+        }
         bodyPaint.alpha = (255f * bodyA).toInt().coerceIn(0, 255)
         canvas.drawRoundRect(bodyRect, rad, rad, bodyPaint)
+        bodyPaint.shader = null
 
         if (drawDroplet && secEv != null) {
             drawLiquidDroplet(canvas, bodyRect, curH, dropP, bodyA * dropVis, a * dropVis, secEv)
@@ -1134,11 +1409,13 @@ class FluidCloudView(context: Context) : View(context) {
             dropletHitRect.setEmpty()
         }
 
-        // 2. Едва заметный плоский 1px контур только на раскрытой карточке (на компактной пилюле и капле — 0)
-        if (exp > 0.05f) {
-            val rimA = (24f * exp * chromeA).toInt().coerceIn(0, 255)
+        // 2. Тонкий плоский 1px контур (на музыкальном острове — мягкий цвет трека, на остальных карточках — едва заметный белый)
+        val rimVis = max(exp, tintMix * 0.85f)
+        if (rimVis > 0.05f) {
+            val rimA = ((if (tintMix > 0.1f) 46f else 24f) * rimVis * chromeA).toInt().coerceIn(0, 255)
             if (rimA > 0) {
-                rimPaint.color = Color.argb(rimA, 255, 255, 255)
+                val rimBase = if (tintMix > 0.1f) blendColor(trackAccent, Color.WHITE, 0.35f) else Color.WHITE
+                rimPaint.color = Color.argb(rimA, Color.red(rimBase), Color.green(rimBase), Color.blue(rimBase))
                 tmpRect.set(bodyRect.left + 0.5f, bodyRect.top + 0.5f, bodyRect.right - 0.5f, bodyRect.bottom - 0.5f)
                 canvas.drawRoundRect(tmpRect, rad, rad, rimPaint)
             }
@@ -1200,7 +1477,11 @@ class FluidCloudView(context: Context) : View(context) {
         }
 
         bodyPaint.shader = null
-        bodyPaint.color = ColorOSAssets.COLOR_BG_AMOLED
+        bodyPaint.color = if (sec.type == FluidType.MEDIA) {
+            blendColor(ColorOSAssets.COLOR_BG_AMOLED, sec.accentColor, 0.30f)
+        } else {
+            ColorOSAssets.COLOR_BG_AMOLED
+        }
         bodyPaint.alpha = (255f * bodyAlpha).toInt().coerceIn(0, 255)
 
         // Жидкий метабол-перешеек при отделении и слиянии капли
@@ -1576,7 +1857,8 @@ class FluidCloudView(context: Context) : View(context) {
                 tmpRect.set(sliderL, sliderY, sliderR, sliderY + 10f)
                 canvas.drawRoundRect(tmpRect, 5f, 5f, fillPaint)
 
-                fillPaint.color = Color.argb(alpha, 255, 255, 255)
+                val sliderTint = blendColor(ev.accentColor, Color.WHITE, 0.38f)
+                fillPaint.color = Color.argb(alpha, Color.red(sliderTint), Color.green(sliderTint), Color.blue(sliderTint))
                 val progW = (sliderR - sliderL) * progress
                 if (progW > 1f) {
                     tmpRect.set(sliderL, sliderY, sliderL + max(10f, progW), sliderY + 10f)

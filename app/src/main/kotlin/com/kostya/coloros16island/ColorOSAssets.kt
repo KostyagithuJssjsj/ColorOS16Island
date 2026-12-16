@@ -45,14 +45,16 @@ object ColorOSAssets {
         }
     }
 
-    /** Извлечение мягкого акцентного цвета из обложки альбома (без сторонних библиотек). */
+    /** Извлечение сочного акцентного цвета из обложки альбома (14×14 сетка, без сторонних библиотек). */
     fun extractAccentColor(bmp: Bitmap?): Int {
         if (bmp == null || bmp.width <= 0 || bmp.height <= 0) return COLOR_RING_ACCENT
         return runCatching {
-            val stepX = (bmp.width / 8).coerceAtLeast(1)
-            val stepY = (bmp.height / 8).coerceAtLeast(1)
+            val stepX = (bmp.width / 14).coerceAtLeast(1)
+            val stepY = (bmp.height / 14).coerceAtLeast(1)
             var bestColor = COLOR_RING_ACCENT
             var bestScore = -1f
+            var fallbackColor = COLOR_RING_ACCENT
+            var fallbackBright = -1f
             val hsv = FloatArray(3)
             var y = stepY / 2
             while (y < bmp.height) {
@@ -61,27 +63,36 @@ object ColorOSAssets {
                     val c = bmp.getPixel(x, y)
                     if (Color.alpha(c) > 180) {
                         Color.colorToHSV(c, hsv)
-                        val score = hsv[1] * 0.7f + hsv[2] * 0.3f
-                        if (hsv[2] > 0.25f && score > bestScore) {
-                            bestScore = score
-                            bestColor = c
+                        val sat = hsv[1]
+                        val valB = hsv[2]
+                        // Предпочитаем насыщенные цвета обложки (игнорируем чисто белые/чёрные поля)
+                        if (sat > 0.18f && valB > 0.22f) {
+                            val score = sat * 0.82f + valB * 0.18f
+                            if (score > bestScore) {
+                                bestScore = score
+                                bestColor = c
+                            }
+                        } else if (valB in 0.20f..0.88f && valB > fallbackBright) {
+                            fallbackBright = valB
+                            fallbackColor = c
                         }
                     }
                     x += stepX
                 }
                 y += stepY
             }
-            Color.colorToHSV(bestColor, hsv)
-            hsv[1] = hsv[1].coerceIn(0.45f, 0.92f)
-            hsv[2] = hsv[2].coerceIn(0.68f, 0.98f)
+            val chosen = if (bestScore > 0f) bestColor else fallbackColor
+            Color.colorToHSV(chosen, hsv)
+            hsv[1] = if (bestScore > 0f) hsv[1].coerceIn(0.52f, 0.96f) else hsv[1].coerceIn(0.18f, 0.45f)
+            hsv[2] = hsv[2].coerceIn(0.72f, 1.0f)
             Color.HSVToColor(hsv)
         }.getOrDefault(COLOR_RING_ACCENT)
     }
 
     fun darkTintFromAccent(accent: Int): Int {
-        val r = (Color.red(accent) * 0.22f).toInt().coerceIn(8, 56)
-        val g = (Color.green(accent) * 0.22f).toInt().coerceIn(8, 56)
-        val b = (Color.blue(accent) * 0.22f).toInt().coerceIn(10, 62)
+        val r = (Color.red(accent) * 0.32f).toInt().coerceIn(10, 88)
+        val g = (Color.green(accent) * 0.32f).toInt().coerceIn(10, 88)
+        val b = (Color.blue(accent) * 0.32f).toInt().coerceIn(12, 92)
         return Color.rgb(r, g, b)
     }
 }
