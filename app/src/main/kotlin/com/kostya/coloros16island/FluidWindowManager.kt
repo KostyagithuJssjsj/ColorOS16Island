@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 
 class FluidWindowManager(private val context: Context) {
@@ -21,8 +22,10 @@ class FluidWindowManager(private val context: Context) {
         private const val TYPE_NAVIGATION_BAR_PANEL = 2024
         private const val TYPE_STATUS_BAR_SUB_PANEL = 2017
         private const val TYPE_STATUS_BAR_ADDITIONAL = 2041
+        private const val PRIVATE_FLAG_NO_MOVE_ANIMATION = 0x00000040
         private const val PRIVATE_FLAG_TRUSTED_OVERLAY = 0x20000000
         private const val BAL_ALLOW_ALWAYS_API36 = 3
+        private const val FULLSCREEN_DEBOUNCE_MS = 90L
     }
 
     private val wm = context.getSystemService(WindowManager::class.java)
@@ -34,12 +37,14 @@ class FluidWindowManager(private val context: Context) {
     private var params: WindowManager.LayoutParams? = null
     private var attached = false
     private var fullscreenHidden = false
+    private var pendingFullscreenTask: Runnable? = null
 
     private var persistentMedia: FluidEvent? = null
     private var transientEvent: FluidEvent? = null
     private var ttlRunnable: Runnable? = null
 
     init {
+        view.visibility = View.INVISIBLE
         view.onRequestWindowBounds = { w, h, watchOutside, touchable ->
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 updateWindowBounds(w, h, watchOutside, touchable)
@@ -131,16 +136,23 @@ class FluidWindowManager(private val context: Context) {
 
     fun setFullscreenHidden(hidden: Boolean) {
         main.post {
-            if (fullscreenHidden == hidden) return@post
-            fullscreenHidden = hidden
-            if (hidden) {
-                cancelTtl()
-                transientEvent = null
-                view.bind(null)
-            } else if (FluidConfig.current.enabled && persistentMedia != null) {
-                ensureAttached()
-                view.bind(persistentMedia, expand = false)
+            pendingFullscreenTask?.let { main.removeCallbacks(it) }
+            val task = Runnable {
+                pendingFullscreenTask = null
+                if (fullscreenHidden == hidden) return@Runnable
+                fullscreenHidden = hidden
+                if (hidden) {
+                    cancelTtl()
+                    transientEvent = null
+                    view.bind(null)
+                } else if (FluidConfig.current.enabled && persistentMedia != null) {
+                    ensureAttached()
+                    view.bind(persistentMedia, expand = false)
+                }
             }
+            pendingFullscreenTask = task
+            // Небольшой дебаунс гасит ложные скачки setTopAppHidesStatusBar при свайпе выхода из приложений
+            main.postDelayed(task, FULLSCREEN_DEBOUNCE_MS)
         }
     }
 
@@ -220,12 +232,12 @@ class FluidWindowManager(private val context: Context) {
         ttlRunnable = null
     }
 
-    private fun applyTrustedOverlayFlag(lp: WindowManager.LayoutParams) {
+    private fun applyWindowPrivateFlags(lp: WindowManager.LayoutParams) {
         runCatching {
             val field = WindowManager.LayoutParams::class.java.getDeclaredField("privateFlags")
             field.isAccessible = true
             val cur = field.getInt(lp)
-            field.setInt(lp, cur or PRIVATE_FLAG_TRUSTED_OVERLAY)
+            field.setInt(lp, cur or PRIVATE_FLAG_TRUSTED_OVERLAY or PRIVATE_FLAG_NO_MOVE_ANIMATION)
         }.onFailure {
             Log.w(TAG, "privateFlags reflection failed: ${it.message}")
         }
@@ -237,18 +249,20 @@ class FluidWindowManager(private val context: Context) {
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
             WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
 
         val lp = WindowManager.LayoutParams(
-            2,
-            2,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            view.recommendedWindowHeight(),
             TYPE_NAVIGATION_BAR_PANEL,
             baseFlags,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            gravity = Gravity.TOP or Gravity.START
             x = 0
             y = 0
+            windowAnimations = 0
             title = "ColorOS16FluidCloud"
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 fitInsetsTypes = 0
@@ -256,13 +270,12 @@ class FluidWindowManager(private val context: Context) {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             }
         }
-        applyTrustedOverlayFlag(lp)
+        applyWindowPrivateFlags(lp)
 
         for (candidateType in intArrayOf(
             TYPE_NAVIGATION_BAR_PANEL,
             TYPE_STATUS_BAR_SUB_PANEL,
-            TYPE_STATUS_BAR_ADDITIONAL
-        ,
+            TYPE_STATUS_BAR_ADDITIONAL,
             2021
         )) {
             lp.type = candidateType
@@ -270,7 +283,7 @@ class FluidWindowManager(private val context: Context) {
                 wm.addView(view, lp)
                 params = lp
                 attached = true
-                Log.i(TAG, "FluidCloud window attached (type=$candidateType)")
+                Log.i(TAG, "FluidCloud window attached (type=$candidateType, hwAccel=true)")
             }
             if (ok.isSuccess) return
             Log.w(TAG, "Attach failed for type=$candidateType:${ok.exceptionOrNull()?.message}")
@@ -284,14 +297,33 @@ class FluidWindowManager(private val context: Context) {
         var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
         if (!touchable) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         if (watchOutside) flags = flags or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
 
-        if (lp.width != w || lp.height != h || lp.flags != flags) {
-            lp.width = w
-            lp.height = h
+        // Когда активен OnComputeInternalInsetsListener (штатный режим SystemUI),
+        // держим окно постоянной ширины MATCH_PARENT и постоянной высоты —
+        // SurfaceFlinger никогда не пересоздаёт буфер и остров НИКОГДА не дёргается влево!
+        val targetW: Int
+        val targetH: Int
+        val targetGravity: Int
+        if (view.isTouchableRegionSupported()) {
+            targetW = WindowManager.LayoutParams.MATCH_PARENT
+            targetH = view.recommendedWindowHeight()
+            targetGravity = Gravity.TOP or Gravity.START
+        } else {
+            targetW = w
+            targetH = h
+            targetGravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        }
+
+        if (lp.width != targetW || lp.height != targetH || lp.flags != flags || lp.gravity != targetGravity) {
+            lp.width = targetW
+            lp.height = targetH
             lp.flags = flags
+            lp.gravity = targetGravity
+            lp.windowAnimations = 0
             runCatching { wm.updateViewLayout(view, lp) }
                 .onFailure { Log.w(TAG, "updateViewLayout failed: ${it.message}") }
         }

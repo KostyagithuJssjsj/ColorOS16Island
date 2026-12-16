@@ -174,7 +174,7 @@ class ColorOSIslandModule : XposedModule() {
         runCatching { registerReceivers(app) }
             .onFailure { Log.e(TAG, "registerReceivers failed", it) }
 
-        Log.i(TAG, "FluidCloud16 v2.1 booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx})")
+        Log.i(TAG, "FluidCloud16 v2.2 booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx})")
     }
 
     // ── 0. Мост к системному ActivityStarterImpl (запуск поверх локскрина) ───

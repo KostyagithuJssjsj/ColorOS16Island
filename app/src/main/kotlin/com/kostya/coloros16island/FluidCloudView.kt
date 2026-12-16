@@ -7,7 +7,9 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Region
 import android.graphics.Shader
 import android.text.Layout
 import android.text.StaticLayout
@@ -18,6 +20,8 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewTreeObserver
+import java.lang.reflect.Proxy
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -27,6 +31,18 @@ class FluidCloudView(context: Context) : View(context) {
 
     companion object {
         private const val TAG = "FluidCloud16"
+
+        private val canUseInternalInsets: Boolean by lazy {
+            runCatching {
+                val listenerCls = Class.forName("android.view.ViewTreeObserver\$OnComputeInternalInsetsListener")
+                val infoCls = Class.forName("android.view.ViewTreeObserver\$InternalInsetsInfo")
+                infoCls.getField("touchableRegion")
+                infoCls.getMethod("setTouchableInsets", Int::class.javaPrimitiveType)
+                infoCls.getField("TOUCHABLE_INSETS_REGION")
+                ViewTreeObserver::class.java.getMethod("addOnComputeInternalInsetsListener", listenerCls)
+                true
+            }.getOrDefault(false)
+        }
     }
 
     var onRequestWindowBounds: ((w: Int, h: Int, watchOutside: Boolean, touchable: Boolean) -> Unit)? = null
@@ -49,16 +65,27 @@ class FluidCloudView(context: Context) : View(context) {
     private var cfg = FluidConfig.current
     private var mode = FluidMode.HIDDEN
     private var active: FluidEvent? = null
+    // Храним последнее событие на время анимации скрытия, чтобы остров плавно втягивался в камеру
+    private var renderEvent: FluidEvent? = null
+    private var hidingFromExpanded = false
+
+    // Динамический регион касаний (без ресайза окна и без рывков влево)
+    private var touchableRegionSupported = canUseInternalInsets
+    private var insetsListenerProxy: Any? = null
+    private var insetsListenerClass: Class<*>? = null
+    private val touchableRect = Rect()
+    private val nextTouchRect = Rect()
+    private val winLoc = IntArray(2)
 
     // Пружины 120 Гц
-    private val spW = SpringFloat(cameraDia, 330f, 0.80f)
-    private val spH = SpringFloat(cameraDia, 330f, 0.80f)
-    private val spTop = SpringFloat(cfg.centerYPx - cameraDia / 2f, 350f, 0.82f)
-    private val spRad = SpringFloat(cameraDia / 2f, 330f, 0.82f)
-    private val spAlpha = SpringFloat(0f, 400f, 0.90f, epsilon = 0.005f)
-    private val spExp = SpringFloat(0f, 310f, 0.82f, epsilon = 0.004f)
-    private val spDragX = SpringFloat(0f, 420f, 0.78f)
-    private val spDragY = SpringFloat(0f, 420f, 0.76f)
+    private val spW = SpringFloat(cameraDia, 340f, 0.80f)
+    private val spH = SpringFloat(cameraDia, 340f, 0.80f)
+    private val spTop = SpringFloat(cfg.centerYPx - cameraDia / 2f, 380f, 0.86f)
+    private val spRad = SpringFloat(cameraDia / 2f, 340f, 0.82f)
+    private val spAlpha = SpringFloat(0f, 440f, 0.94f, epsilon = 0.005f)
+    private val spExp = SpringFloat(0f, 320f, 0.84f, epsilon = 0.004f)
+    private val spDragX = SpringFloat(0f, 460f, 0.82f)
+    private val spDragY = SpringFloat(0f, 460f, 0.80f)
 
     private var animTime = 0f
     private var downX = 0f
@@ -85,6 +112,8 @@ class FluidCloudView(context: Context) : View(context) {
     // Кэши отрисовки (без аллокаций на каждый кадр 120 Гц)
     private var cachedGradAccent = 0
     private var cachedGradExpStep = -1
+    private var cachedGradLeft = 0f
+    private var cachedGradTop = 0f
     private var cachedGradW = 0f
     private var cachedGradH = 0f
     private var cachedGrad: LinearGradient? = null
@@ -132,9 +161,21 @@ class FluidCloudView(context: Context) : View(context) {
         busy = spDragY.step(dt) or busy
         invalidate()
 
-        if (!busy && shrinkOnSettle) {
-            shrinkOnSettle = false
-            syncWindowBounds()
+        if (!busy) {
+            if (mode == FluidMode.HIDDEN) {
+                renderEvent = null
+                hidingFromExpanded = false
+                if (visibility != View.INVISIBLE) {
+                    visibility = View.INVISIBLE
+                }
+                if (shrinkOnSettle) {
+                    shrinkOnSettle = false
+                    syncWindowBounds()
+                }
+            } else if (shrinkOnSettle) {
+                shrinkOnSettle = false
+                syncWindowBounds()
+            }
         }
         val ev = active
         val liveAnim = mode != FluidMode.HIDDEN && ev != null &&
@@ -142,13 +183,133 @@ class FluidCloudView(context: Context) : View(context) {
         busy || liveAnim
     }
 
+    fun isTouchableRegionSupported(): Boolean = touchableRegionSupported
+
+    fun recommendedWindowHeight(): Int {
+        val topBase = (cfg.centerYPx - cfg.pillHeightPx / 2).coerceAtLeast(8)
+        return topBase + 540
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        touchableRegionSupported = installTouchableInsetsListener()
+        updateTouchableRegion(forceLayout = true)
+        syncWindowBounds()
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        driver.stop()
+        removeTouchableInsetsListener()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w != oldw) {
+            cachedGrad = null
+            updateTouchableRegion(forceLayout = false)
+            if (mode != FluidMode.HIDDEN || renderEvent != null) {
+                invalidate()
+            }
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration?) {
         super.onConfigurationChanged(newConfig)
         cachedGrad = null
         cachedNotifLayout = null
+        updateTouchableRegion(forceLayout = true)
+        syncWindowBounds()
         if (mode != FluidMode.HIDDEN) {
-            syncWindowBounds()
-            applyTargets()
+            applyTargets(previousMode = mode)
+        }
+    }
+
+    private fun installTouchableInsetsListener(): Boolean {
+        if (!canUseInternalInsets) return false
+        removeTouchableInsetsListener()
+        return runCatching {
+            val vto = viewTreeObserver
+            val listenerCls = Class.forName("android.view.ViewTreeObserver\$OnComputeInternalInsetsListener")
+            val infoCls = Class.forName("android.view.ViewTreeObserver\$InternalInsetsInfo")
+            val touchableRegionField = infoCls.getField("touchableRegion")
+            val setTouchableInsetsMethod = infoCls.getMethod("setTouchableInsets", Int::class.javaPrimitiveType)
+            val touchableInsetsRegionConst = infoCls.getField("TOUCHABLE_INSETS_REGION").getInt(null)
+
+            val proxy = Proxy.newProxyInstance(
+                listenerCls.classLoader,
+                arrayOf(listenerCls)
+            ) { _, method, args ->
+                if (method.name == "onComputeInternalInsets" && args != null && args.isNotEmpty()) {
+                    val info = args[0]
+                    val region = touchableRegionField.get(info) as? Region
+                    if (region != null) {
+                        if (touchableRect.isEmpty) {
+                            region.setEmpty()
+                        } else {
+                            region.set(touchableRect)
+                        }
+                        setTouchableInsetsMethod.invoke(info, touchableInsetsRegionConst)
+                    }
+                }
+                null
+            }
+
+            val addMethod = ViewTreeObserver::class.java.getMethod("addOnComputeInternalInsetsListener", listenerCls)
+            addMethod.invoke(vto, proxy)
+            insetsListenerProxy = proxy
+            insetsListenerClass = listenerCls
+            Log.i(TAG, "OnComputeInternalInsetsListener active (zero-resize mode)")
+            true
+        }.onFailure {
+            Log.w(TAG, "OnComputeInternalInsetsListener failed, falling back to layout bounds: ${it.message}")
+        }.getOrDefault(false)
+    }
+
+    private fun removeTouchableInsetsListener() {
+        val proxy = insetsListenerProxy ?: return
+        val cls = insetsListenerClass ?: return
+        runCatching {
+            val rm = ViewTreeObserver::class.java.getMethod("removeOnComputeInternalInsetsListener", cls)
+            rm.invoke(viewTreeObserver, proxy)
+        }
+        insetsListenerProxy = null
+        insetsListenerClass = null
+    }
+
+    private fun updateTouchableRegion(forceLayout: Boolean = false) {
+        val centerX = (if (width > 0) width else screenW) / 2f
+        val compactH = cfg.pillHeightPx.toFloat()
+        val topBase = (cfg.centerYPx - compactH / 2f).coerceAtLeast(8f)
+
+        when (mode) {
+            FluidMode.HIDDEN -> nextTouchRect.setEmpty()
+            FluidMode.COMPACT -> {
+                val w = compactWidthFor(active)
+                nextTouchRect.set(
+                    (centerX - w / 2f - 24f).toInt().coerceAtLeast(0),
+                    (topBase - 14f).toInt().coerceAtLeast(0),
+                    (centerX + w / 2f + 24f).toInt().coerceAtMost(screenW),
+                    (topBase + compactH + 30f).toInt()
+                )
+            }
+            FluidMode.EXPANDED -> {
+                val w = screenW - 56f
+                val h = expandedHeightFor(active)
+                nextTouchRect.set(
+                    (centerX - w / 2f - 12f).toInt().coerceAtLeast(0),
+                    (topBase - 12f).toInt().coerceAtLeast(0),
+                    (centerX + w / 2f + 12f).toInt().coerceAtMost(screenW),
+                    (topBase + h + 24f).toInt()
+                )
+            }
+        }
+
+        if (touchableRect != nextTouchRect || forceLayout) {
+            touchableRect.set(nextTouchRect)
+            if (touchableRegionSupported && isAttachedToWindow) {
+                requestLayout()
+            }
         }
     }
 
@@ -157,8 +318,13 @@ class FluidCloudView(context: Context) : View(context) {
         refreshFonts()
         cachedGrad = null
         cachedNotifLayout = null
-        if (mode != FluidMode.HIDDEN) syncWindowBounds()
-        applyTargets()
+        updateTouchableRegion(forceLayout = true)
+        syncWindowBounds()
+        if (mode != FluidMode.HIDDEN) {
+            applyTargets(previousMode = mode)
+        } else {
+            spTop.snapTo(cfg.centerYPx - cameraDia / 2f)
+        }
     }
 
     fun refreshFonts() {
@@ -169,29 +335,76 @@ class FluidCloudView(context: Context) : View(context) {
 
     fun bind(event: FluidEvent?, expand: Boolean = false) {
         refreshFonts()
-        active = event
-        mode = when {
+        val prevMode = mode
+        val nextMode = when {
             event == null -> FluidMode.HIDDEN
             expand -> FluidMode.EXPANDED
             else -> FluidMode.COMPACT
         }
-        if (mode == FluidMode.HIDDEN) {
+
+        if (nextMode == FluidMode.HIDDEN) {
+            if (prevMode == FluidMode.HIDDEN && renderEvent == null && spAlpha.value <= 0.01f) {
+                active = null
+                if (visibility != View.INVISIBLE) visibility = View.INVISIBLE
+                return
+            }
+            hidingFromExpanded = (prevMode == FluidMode.EXPANDED || spExp.value > 0.35f)
+            active = null
+            // renderEvent НЕ очищаем сразу — держим до завершения плавного схлопывания в камеру
+            mode = FluidMode.HIDDEN
+            dragging = false
+            moved = false
+            pressedCtrl = 0
             bodyRect.setEmpty()
             compactHitRect.setEmpty()
-            shrinkOnSettle = true
-            // Сразу снимаем touchable, чтобы исчезающая капсула не перехватывала касания
-            onRequestWindowBounds?.invoke(width.coerceAtLeast(2), height.coerceAtLeast(2), false, false)
-        } else {
-            shrinkOnSettle = false
-            syncWindowBounds()
+            shrinkOnSettle = !touchableRegionSupported
+            updateTouchableRegion()
+            // Сразу снимаем touchable без ресайза окна, чтобы касания мгновенно проходили вниз
+            if (touchableRegionSupported) {
+                onRequestWindowBounds?.invoke(screenW, recommendedWindowHeight(), false, false)
+            } else {
+                onRequestWindowBounds?.invoke(width.coerceAtLeast(2), height.coerceAtLeast(2), false, false)
+            }
+            applyTargets(previousMode = prevMode)
+            return
         }
-        applyTargets()
+
+        val wasFullyHidden = (prevMode == FluidMode.HIDDEN && (renderEvent == null || spAlpha.value <= 0.02f))
+        if (wasFullyHidden) {
+            // Стартуем ровно из центра выреза камеры без рывков
+            spW.snapTo(cameraDia)
+            spH.snapTo(cameraDia)
+            spTop.snapTo(cfg.centerYPx - cameraDia / 2f)
+            spRad.snapTo(cameraDia / 2f)
+            spAlpha.snapTo(0f)
+            spExp.snapTo(0f)
+            spDragX.snapTo(0f)
+            spDragY.snapTo(0f)
+        }
+
+        active = event
+        renderEvent = event
+        hidingFromExpanded = false
+        mode = nextMode
+        shrinkOnSettle = false
+        if (visibility != View.VISIBLE) {
+            visibility = View.VISIBLE
+        }
+        updateTouchableRegion()
+        syncWindowBounds()
+        applyTargets(previousMode = prevMode)
     }
 
     fun updateInPlace(event: FluidEvent) {
         active = event
+        renderEvent = event
         if (mode == FluidMode.COMPACT) {
-            applyTargets()
+            val nextW = compactWidthFor(event)
+            if (abs(spW.target - nextW) > 1f) {
+                spW.target = nextW
+                updateTouchableRegion()
+                syncWindowBounds()
+            }
         }
         driver.wake()
         invalidate()
@@ -202,16 +415,22 @@ class FluidCloudView(context: Context) : View(context) {
         if (ev.type == FluidType.RINGER) return
         val next = if (expand) FluidMode.EXPANDED else FluidMode.COMPACT
         if (mode == next) return
+        val prevMode = mode
         mode = next
+        hidingFromExpanded = false
         Log.i(TAG, "setExpanded($expand) key=${ev.key} type=${ev.type}")
-        if (expand) {
+        updateTouchableRegion()
+        if (touchableRegionSupported) {
+            shrinkOnSettle = false
+            syncWindowBounds()
+        } else if (expand) {
             shrinkOnSettle = false
             syncWindowBounds()
         } else {
             shrinkOnSettle = true
         }
         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-        applyTargets()
+        applyTargets(previousMode = prevMode)
     }
 
     fun currentMode(): FluidMode = mode
@@ -233,6 +452,16 @@ class FluidCloudView(context: Context) : View(context) {
     }
 
     private fun syncWindowBounds() {
+        val maxH = recommendedWindowHeight()
+        if (touchableRegionSupported) {
+            when (mode) {
+                FluidMode.HIDDEN -> onRequestWindowBounds?.invoke(screenW, maxH, false, false)
+                FluidMode.COMPACT -> onRequestWindowBounds?.invoke(screenW, maxH, false, true)
+                FluidMode.EXPANDED -> onRequestWindowBounds?.invoke(screenW, maxH, true, true)
+            }
+            return
+        }
+
         val topBase = (cfg.centerYPx - cfg.pillHeightPx / 2).coerceAtLeast(8)
         when (mode) {
             FluidMode.HIDDEN -> {
@@ -250,20 +479,51 @@ class FluidCloudView(context: Context) : View(context) {
         }
     }
 
-    private fun applyTargets() {
+    private fun applyTargets(previousMode: FluidMode = mode) {
         val compactH = cfg.pillHeightPx.toFloat()
         val compactTop = (cfg.centerYPx - compactH / 2f).coerceAtLeast(8f)
 
         when (mode) {
             FluidMode.HIDDEN -> {
+                // Критически затухающие пружины: остров быстро и бархатно втягивается в камеру без отскока
+                spW.configure(460f, 0.98f)
+                spH.configure(460f, 0.98f)
+                spTop.configure(460f, 0.98f)
+                spRad.configure(460f, 0.98f)
+                spExp.configure(500f, 0.98f)
+                spAlpha.configure(340f, 1.0f)
+                spDragX.configure(520f, 0.95f)
+                spDragY.configure(520f, 0.95f)
+
                 spW.target = cameraDia
                 spH.target = cameraDia
                 spTop.target = cfg.centerYPx - cameraDia / 2f
                 spRad.target = cameraDia / 2f
                 spAlpha.target = 0f
                 spExp.target = 0f
+                spDragX.target = 0f
+                spDragY.target = 0f
             }
             FluidMode.COMPACT -> {
+                if (previousMode == FluidMode.EXPANDED) {
+                    // Чёткое сворачивание из карточки в капсулу
+                    spW.configure(390f, 0.87f)
+                    spH.configure(390f, 0.87f)
+                    spTop.configure(400f, 0.90f)
+                    spRad.configure(390f, 0.88f)
+                    spExp.configure(430f, 0.92f)
+                } else {
+                    // Упругий выезд капсулы из камеры (фирменная физика ColorOS 16)
+                    spW.configure(340f, 0.80f)
+                    spH.configure(340f, 0.80f)
+                    spTop.configure(380f, 0.86f)
+                    spRad.configure(340f, 0.82f)
+                    spExp.configure(360f, 0.86f)
+                }
+                spAlpha.configure(480f, 0.95f)
+                spDragX.configure(460f, 0.80f)
+                spDragY.configure(460f, 0.78f)
+
                 spW.target = compactWidthFor(active)
                 spH.target = compactH
                 spTop.target = compactTop
@@ -272,6 +532,15 @@ class FluidCloudView(context: Context) : View(context) {
                 spExp.target = 0f
             }
             FluidMode.EXPANDED -> {
+                spW.configure(330f, 0.82f)
+                spH.configure(330f, 0.82f)
+                spTop.configure(380f, 0.88f)
+                spRad.configure(330f, 0.84f)
+                spExp.configure(320f, 0.84f)
+                spAlpha.configure(480f, 0.95f)
+                spDragX.configure(460f, 0.80f)
+                spDragY.configure(460f, 0.78f)
+
                 spW.target = (screenW - 56f)
                 spH.target = expandedHeightFor(active)
                 spTop.target = compactTop
@@ -283,33 +552,54 @@ class FluidCloudView(context: Context) : View(context) {
         driver.wake()
     }
 
-    override fun onDetachedFromWindow() {
-        super.onDetachedFromWindow()
-        driver.stop()
-    }
-
     override fun onDraw(canvas: Canvas) {
+        if (width <= 0) return
+        val ev = active ?: renderEvent ?: return
         val a = spAlpha.value.coerceIn(0f, 1f)
-        if (a <= 0.01f) return
-        val ev = active ?: return
 
-        val cx = width / 2f + spDragX.value
         val curW = spW.value.coerceAtLeast(cameraDia)
         val curH = (spH.value + spDragY.value).coerceAtLeast(cameraDia)
+        val sizeDelta = max(curW - cameraDia, curH - cameraDia)
+
+        if (mode == FluidMode.HIDDEN && sizeDelta <= 0.4f && a <= 0.01f) return
+        if (mode != FluidMode.HIDDEN && a <= 0.01f) return
+
+        // AMOLED-растворение: при скрытии капсула остаётся глубоко-чёрной до самого выреза камеры,
+        // затем мягко (C1 smoothstep) сливается с чёрным глазком камеры без серого «призрака»
+        val bodyA = if (mode == FluidMode.HIDDEN) {
+            val t = (sizeDelta / 28f).coerceIn(0f, 1f)
+            t * t * (3f - 2f * t)
+        } else {
+            (a * 1.6f).coerceIn(0f, 1f)
+        }
+        if (bodyA <= 0.005f) return
+
+        val chromeA = min(bodyA, a)
+
+        // Точный центр экрана (и камеры tapas) — даже при fallback-режиме остров не сдвинется влево
+        val cx = if (touchableRegionSupported) {
+            width / 2f + spDragX.value
+        } else {
+            getLocationOnScreen(winLoc)
+            (screenW / 2f - winLoc[0]) + spDragX.value
+        }
+
         val top = spTop.value
         val rad = spRad.value.coerceAtMost(min(curW, curH) / 2f)
         val exp = spExp.value.coerceIn(0f, 1f)
 
         bodyRect.set(cx - curW / 2f, top, cx + curW / 2f, top + curH)
-        compactHitRect.set(
-            bodyRect.left - 18f,
-            (bodyRect.top - 12f).coerceAtLeast(0f),
-            bodyRect.right + 18f,
-            bodyRect.bottom + 28f
-        )
+        if (mode != FluidMode.HIDDEN) {
+            compactHitRect.set(
+                bodyRect.left - 18f,
+                (bodyRect.top - 12f).coerceAtLeast(0f),
+                bodyRect.right + 18f,
+                bodyRect.bottom + 28f
+            )
+        }
 
         // 1. Мягкая тень
-        shadowPaint.alpha = (a * (38f + 92f * exp)).toInt().coerceIn(0, 255)
+        shadowPaint.alpha = (chromeA * (38f + 92f * exp)).toInt().coerceIn(0, 255)
         tmpRect.set(bodyRect.left + 4f, bodyRect.top + 8f, bodyRect.right - 4f, bodyRect.bottom + 14f)
         canvas.drawRoundRect(tmpRect, rad, rad, shadowPaint)
 
@@ -319,7 +609,9 @@ class FluidCloudView(context: Context) : View(context) {
             val bw = bodyRect.width()
             val bh = bodyRect.height()
             if (cachedGrad == null || cachedGradAccent != ev.accentColor ||
-                cachedGradExpStep != expStep || abs(cachedGradW - bw) > 2f || abs(cachedGradH - bh) > 2f
+                cachedGradExpStep != expStep ||
+                abs(cachedGradLeft - bodyRect.left) > 2f || abs(cachedGradTop - bodyRect.top) > 2f ||
+                abs(cachedGradW - bw) > 2f || abs(cachedGradH - bh) > 2f
             ) {
                 val tint = ColorOSAssets.darkTintFromAccent(ev.accentColor)
                 cachedGrad = LinearGradient(
@@ -330,6 +622,8 @@ class FluidCloudView(context: Context) : View(context) {
                 )
                 cachedGradAccent = ev.accentColor
                 cachedGradExpStep = expStep
+                cachedGradLeft = bodyRect.left
+                cachedGradTop = bodyRect.top
                 cachedGradW = bw
                 cachedGradH = bh
             }
@@ -338,15 +632,15 @@ class FluidCloudView(context: Context) : View(context) {
             bodyPaint.shader = null
             bodyPaint.color = ColorOSAssets.COLOR_BG_AMOLED
         }
-        bodyPaint.alpha = (255 * a).toInt()
+        bodyPaint.alpha = (255f * bodyA).toInt().coerceIn(0, 255)
         canvas.drawRoundRect(bodyRect, rad, rad, bodyPaint)
         bodyPaint.shader = null
 
         // 3. Тончайшая стеклянная грань ColorOS 16
         rimPaint.color = if (ev.type == FluidType.CHARGING) {
-            Color.argb((76 * a).toInt(), 44, 229, 116)
+            Color.argb((76f * chromeA).toInt().coerceIn(0, 255), 44, 229, 116)
         } else {
-            Color.argb(((34f + 22f * exp) * a).toInt(), 255, 255, 255)
+            Color.argb(((34f + 22f * exp) * chromeA).toInt().coerceIn(0, 255), 255, 255, 255)
         }
         tmpRect.set(bodyRect.left + 1f, bodyRect.top + 1f, bodyRect.right - 1f, bodyRect.bottom - 1f)
         canvas.drawRoundRect(tmpRect, rad, rad, rimPaint)
@@ -357,10 +651,25 @@ class FluidCloudView(context: Context) : View(context) {
         clipPath.addRoundRect(bodyRect, rad, rad, Path.Direction.CW)
         canvas.clipPath(clipPath)
 
-        val compactA = ((1f - exp * 2.3f).coerceIn(0f, 1f) * a * 255f).toInt()
-        val expandA = (((exp - 0.30f) / 0.70f).coerceIn(0f, 1f) * a * 255f).toInt()
+        val widthFade = ((curW - (cameraDia + 44f)) / 92f).coerceIn(0f, 1f)
+        val compactA = if (hidingFromExpanded) {
+            0
+        } else {
+            ((1f - exp * 2.3f).coerceIn(0f, 1f) * widthFade * a * 255f).toInt().coerceIn(0, 255)
+        }
+        val expandA = (((exp - 0.30f) / 0.70f).coerceIn(0f, 1f) * a * 255f).toInt().coerceIn(0, 255)
 
-        if (compactA > 4) drawCompact(canvas, bodyRect, ev, compactA)
+        if (compactA > 4) {
+            val scale = 0.88f + 0.12f * widthFade
+            if (scale < 0.998f) {
+                canvas.save()
+                canvas.scale(scale, scale, bodyRect.centerX(), bodyRect.centerY())
+                drawCompact(canvas, bodyRect, ev, compactA)
+                canvas.restore()
+            } else {
+                drawCompact(canvas, bodyRect, ev, compactA)
+            }
+        }
         if (expandA > 4) drawExpanded(canvas, bodyRect, ev, expandA)
         canvas.restore()
     }
@@ -721,7 +1030,7 @@ class FluidCloudView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.action == MotionEvent.ACTION_OUTSIDE) {
+        if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
             if (mode == FluidMode.EXPANDED) setExpanded(false)
             return true
         }
@@ -758,7 +1067,7 @@ class FluidCloudView(context: Context) : View(context) {
                     moved = true
                     if (pressedCtrl != 0) { pressedCtrl = 0; invalidate() }
                 }
-                spDragX.target = dx * 0.18f
+                spDragX.target = (dx * 0.16f).coerceIn(-48f, 48f)
                 spDragY.target = if (mode == FluidMode.COMPACT) (dy * 0.30f).coerceIn(-14f, 80f) else (dy * 0.22f).coerceIn(-80f, 30f)
                 driver.wake()
                 return true
