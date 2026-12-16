@@ -407,6 +407,7 @@ class FluidWindowManager(private val context: Context) {
         FluidType.CALL -> cfg.showCalls
         FluidType.TIMER -> cfg.showTimers
         FluidType.RECORDING -> cfg.showRecording
+        FluidType.LIVE_UPDATE, FluidType.HOTSPOT -> cfg.showLiveUpdates
         FluidType.NAVIGATION, FluidType.PROGRESS -> cfg.showLiveExtras
         FluidType.MEDIA -> cfg.showMedia
         FluidType.TORCH -> cfg.showTorch
