@@ -181,12 +181,7 @@ class ColorOSIslandModule : XposedModule() {
         val n = sbn.notification ?: return
 
         // Резервный перехват MediaSession.Token из медиа-уведомлений (если MediaSessionManager недоступен)
-        @Suppress("DEPRECATION")
-        val mediaToken = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            n.extras?.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java)
-        } else {
-            n.extras?.getParcelable(Notification.EXTRA_MEDIA_SESSION)
-        }
+        val mediaToken = n.extras?.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java)
         if (mediaToken != null) {
             if (cfg.showMedia) {
                 val ctx = sysCtx
@@ -406,7 +401,7 @@ class ColorOSIslandModule : XposedModule() {
 
     private fun publishMediaFromController(controller: MediaController) {
         if (!FluidConfig.current.enabled || !FluidConfig.current.showMedia) return
-        val meta = controller.metadata
+        val meta = controller.metadata ?: return
         val pb = controller.playbackState
         val state = pb?.state ?: PlaybackState.STATE_NONE
 
@@ -415,8 +410,8 @@ class ColorOSIslandModule : XposedModule() {
             return
         }
 
-        val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
-            ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)?.takeIf { it.isNotBlank() }
+        val title = meta.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
+            ?: meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)?.takeIf { it.isNotBlank() }
             ?: return
         val artist = meta.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
             ?: meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)?.takeIf { it.isNotBlank() }
