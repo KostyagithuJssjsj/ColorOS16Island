@@ -1,0 +1,119 @@
+package com.kostya.coloros16island
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Typeface
+import android.provider.Settings
+
+object ColorOSAssets {
+    const val MODULE_PKG = "com.kostya.coloros16island"
+    const val ACTION_TEST = "com.kostya.coloros16island.TEST_EVENT"
+    const val ACTION_RELOAD = "com.kostya.coloros16island.RELOAD_CONFIG"
+
+    // Оригинальные цвета из MediaControl.upk (ColorOS 16 Fluid Cloud)
+    const val COLOR_BG_AMOLED = 0xFF000000.toInt()
+    const val COLOR_TEXT_PRIMARY = 0xFFFFFFFF.toInt()
+    const val COLOR_TEXT_SECONDARY = 0x8AFFFFFF.toInt()
+    const val COLOR_SLIDER_TRACK = 0x26FFFFFF
+    const val COLOR_GLASS_RIM = 0x24FFFFFF
+    const val COLOR_SUPERVOOC = 0xFF2CE574.toInt()
+    const val COLOR_RING_ACCENT = 0xFF38BDF8.toInt()
+
+    @Volatile var sansRegular: Typeface = Typeface.SANS_SERIF
+    @Volatile var sansMedium: Typeface = Typeface.create(Typeface.SANS_SERIF, 500, false)
+    @Volatile var sansBold: Typeface = Typeface.create(Typeface.SANS_SERIF, 700, false)
+    @Volatile var chargeFont: Typeface = Typeface.create(Typeface.SANS_SERIF, 700, false)
+
+    fun loadFromModule(sysuiContext: Context) {
+        runCatching {
+            val modCtx = sysuiContext.createPackageContext(MODULE_PKG, Context.CONTEXT_IGNORE_SECURITY)
+            val assets = modCtx.assets
+            val baseSans = Typeface.createFromAsset(assets, "fonts/OPlusSans3_NoGX.ttf")
+            sansRegular = baseSans
+            sansMedium = Typeface.create(baseSans, 500, false)
+            sansBold = Typeface.create(baseSans, 700, false)
+            chargeFont = Typeface.createFromAsset(assets, "fonts/OPPOSans4.0Charge.ttf")
+        }
+    }
+
+    /** Извлечение мягкого акцентного цвета из обложки альбома (без сторонних библиотек). */
+    fun extractAccentColor(bmp: Bitmap?): Int {
+        if (bmp == null || bmp.width <= 0 || bmp.height <= 0) return COLOR_RING_ACCENT
+        return runCatching {
+            val stepX = (bmp.width / 8).coerceAtLeast(1)
+            val stepY = (bmp.height / 8).coerceAtLeast(1)
+            var bestColor = COLOR_RING_ACCENT
+            var bestScore = -1f
+            val hsv = FloatArray(3)
+            var y = stepY / 2
+            while (y < bmp.height) {
+                var x = stepX / 2
+                while (x < bmp.width) {
+                    val c = bmp.getPixel(x, y)
+                    if (Color.alpha(c) > 180) {
+                        Color.colorToHSV(c, hsv)
+                        val score = hsv[1] * 0.7f + hsv[2] * 0.3f
+                        if (hsv[2] > 0.25f && score > bestScore) {
+                            bestScore = score
+                            bestColor = c
+                        }
+                    }
+                    x += stepX
+                }
+                y += stepY
+            }
+            Color.colorToHSV(bestColor, hsv)
+            hsv[1] = hsv[1].coerceIn(0.45f, 0.92f)
+            hsv[2] = hsv[2].coerceIn(0.68f, 0.98f)
+            Color.HSVToColor(hsv)
+        }.getOrDefault(COLOR_RING_ACCENT)
+    }
+
+    fun darkTintFromAccent(accent: Int): Int {
+        val r = (Color.red(accent) * 0.22f).toInt().coerceIn(8, 56)
+        val g = (Color.green(accent) * 0.22f).toInt().coerceIn(8, 56)
+        val b = (Color.blue(accent) * 0.22f).toInt().coerceIn(10, 62)
+        return Color.rgb(r, g, b)
+    }
+}
+
+data class FluidConfig(
+    val enabled: Boolean = true,
+    val hideHeadsUp: Boolean = true,
+    val showMedia: Boolean = true,
+    val showNotif: Boolean = true,
+    val showCharging: Boolean = true,
+    val showRinger: Boolean = true,
+    val centerYPx: Int = 52,   // Точный центр выреза камеры tapas (51.75px)
+    val pillHeightPx: Int = 74 // Компактная высота капсулы ColorOS 16
+) {
+    companion object {
+        const val KEY_ENABLED = "cos16_island_enabled"
+        const val KEY_HIDE_HEADSUP = "cos16_island_hide_headsup"
+        const val KEY_MEDIA = "cos16_island_media"
+        const val KEY_NOTIF = "cos16_island_notif"
+        const val KEY_CHARGING = "cos16_island_charging"
+        const val KEY_RINGER = "cos16_island_ringer"
+        const val KEY_CENTER_Y = "cos16_island_center_y"
+        const val KEY_PILL_H = "cos16_island_pill_h"
+
+        @Volatile var current = FluidConfig()
+
+        fun reload(ctx: Context): FluidConfig {
+            val cr = ctx.contentResolver
+            val cfg = FluidConfig(
+                enabled = Settings.Global.getInt(cr, KEY_ENABLED, 1) == 1,
+                hideHeadsUp = Settings.Global.getInt(cr, KEY_HIDE_HEADSUP, 1) == 1,
+                showMedia = Settings.Global.getInt(cr, KEY_MEDIA, 1) == 1,
+                showNotif = Settings.Global.getInt(cr, KEY_NOTIF, 1) == 1,
+                showCharging = Settings.Global.getInt(cr, KEY_CHARGING, 1) == 1,
+                showRinger = Settings.Global.getInt(cr, KEY_RINGER, 1) == 1,
+                centerYPx = Settings.Global.getInt(cr, KEY_CENTER_Y, 52).coerceIn(28, 100),
+                pillHeightPx = Settings.Global.getInt(cr, KEY_PILL_H, 74).coerceIn(60, 96),
+            )
+            current = cfg
+            return cfg
+        }
+    }
+}
