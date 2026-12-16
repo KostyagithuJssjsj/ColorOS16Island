@@ -213,9 +213,15 @@ class FluidWindowManager(private val context: Context) {
 
         val cur = view.currentEvent()
         if (cur != null && cur.key == target.key && view.currentMode() != FluidMode.HIDDEN) {
+            val wasIncoming = cur.type == FluidType.CALL && cur.isIncomingCall
+            val nowAnswered = target.type == FluidType.CALL && !target.isIncomingCall
             view.updateInPlace(target)
+            // Как только ответили на входящий звонок — автоматически сворачиваем в компактную капсулу
+            if (wasIncoming && nowAnswered && view.currentMode() == FluidMode.EXPANDED) {
+                view.setExpanded(false)
+            }
         } else {
-            val autoExpand = allowExpandIncoming && target.type == FluidType.CALL && target.isIncomingCall
+            val autoExpand = allowExpandIncoming && target.type == FluidType.CALL && target.isIncomingCall && target.actions.isNotEmpty()
             view.bind(target, expand = autoExpand)
         }
     }

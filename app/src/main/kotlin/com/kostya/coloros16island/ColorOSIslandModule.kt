@@ -67,6 +67,8 @@ class ColorOSIslandModule : XposedModule() {
     private val recentNotifs = HashMap<String, Long>()
     private val notifMediaArtByPkg = LinkedHashMap<String, Bitmap>(16, 0.75f, true)
     private val activeCallNotifKeys = HashSet<String>()
+    private val activeRecordingKeysByPkg = HashMap<String, MutableSet<String>>()
+    private val liveStartTimeByKey = HashMap<String, Long>()
     private val chargingRefreshTasks = ArrayList<Runnable>()
 
     private var activeMediaController: MediaController? = null
@@ -197,7 +199,7 @@ class ColorOSIslandModule : XposedModule() {
         runCatching { registerReceivers(app) }
             .onFailure { Log.e(TAG, "registerReceivers failed", it) }
 
-        Log.i(TAG, "FluidCloud16 v3.0 booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx})")
+        Log.i(TAG, "FluidCloud16 v3.1 booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx})")
     }
 
     private fun handleCustomAction(ctx: Context, actionId: String, ev: FluidEvent) {
@@ -350,12 +352,44 @@ class ColorOSIslandModule : XposedModule() {
         return false
     }
 
+    private fun isFinishedRecordingText(combinedLower: String): Boolean =
+        combinedLower.contains("сохранен") ||
+            combinedLower.contains("сохранён") ||
+            combinedLower.contains("saved") ||
+            combinedLower.contains("завершен") ||
+            combinedLower.contains("завершён") ||
+            combinedLower.contains("finished") ||
+            combinedLower.contains("completed") ||
+            combinedLower.contains("поделиться") ||
+            combinedLower.contains("share") ||
+            combinedLower.contains("ошибка") ||
+            combinedLower.contains("error")
+
+    private fun isFinishedRecordingNotification(sbn: StatusBarNotification, n: Notification): Boolean {
+        if (isOngoingNotif(n)) return false
+        val extras = n.extras
+        val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+        val body = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+        val combined = "$title $body ${sbn.tag ?: ""} ${n.channelId ?: ""}".lowercase(Locale.ROOT)
+        val isRecContext = combined.contains("screenrecord") ||
+            combined.contains("screen_record") ||
+            combined.contains("screen_recording") ||
+            combined.contains("видео с экрана") ||
+            combined.contains("запись экрана") ||
+            combined.contains("screen record") ||
+            sbn.packageName.lowercase(Locale.ROOT).contains("recorder")
+        return isRecContext && (isFinishedRecordingText(combined) || sbn.packageName == SYSTEMUI_PKG)
+    }
+
     private fun isRecordingNotification(sbn: StatusBarNotification, n: Notification): Boolean {
+        // Живая запись ВСЕГДА ongoing — завершённые уведомления «Видео сохранено» строго отсекаем!
+        if (!isOngoingNotif(n)) return false
         val extras = n.extras
         val pkg = sbn.packageName.lowercase(Locale.ROOT)
         val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
         val body = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
         val combined = "$title $body ${sbn.tag ?: ""} ${n.channelId ?: ""}".lowercase(Locale.ROOT)
+        if (isFinishedRecordingText(combined)) return false
 
         if (sbn.packageName == SYSTEMUI_PKG) {
             return combined.contains("screenrecord") ||
@@ -366,7 +400,6 @@ class ColorOSIslandModule : XposedModule() {
                 combined.contains("идёт запись") ||
                 combined.contains("идет запись")
         }
-        if (!isOngoingNotif(n)) return false
         val isRecPkg = pkg.contains("soundrecorder") || pkg.contains("voicerecorder") ||
             pkg.contains("screenrecorder") || pkg.endsWith(".recorder") || pkg.contains("audiorecorder")
         if (isRecPkg) return true
@@ -523,7 +556,13 @@ class ColorOSIslandModule : XposedModule() {
             return
         }
 
-        // 3. Запись экрана (SystemUI) и Диктофон
+        // 3. Завершённая запись экрана («Видео с экрана сохранено») — немедленно гасим таймер записи
+        if (isFinishedRecordingNotification(sbn, n)) {
+            clearRecordingsForPackage(sbn.packageName, sbn.key)
+            return
+        }
+
+        // 3b. Живая запись экрана (SystemUI) и Диктофон
         if (isRecordingNotification(sbn, n)) {
             if (!cfg.showRecording) return
             publishRecordingNotification(ctx, sbn, n)
@@ -640,6 +679,18 @@ class ColorOSIslandModule : XposedModule() {
         )
     }
 
+    private fun clearRecordingsForPackage(pkg: String, extraKey: String? = null) {
+        if (extraKey != null) {
+            liveStartTimeByKey.remove(extraKey)
+            windowMgr?.removeByKey(extraKey)
+        }
+        val keys = activeRecordingKeysByPkg.remove(pkg) ?: return
+        for (k in keys) {
+            liveStartTimeByKey.remove(k)
+            windowMgr?.removeByKey(k)
+        }
+    }
+
     private fun publishRecordingNotification(ctx: Context, sbn: StatusBarNotification, n: Notification) {
         val extras = n.extras
         val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.takeIf { it.isNotBlank() }
@@ -649,7 +700,13 @@ class ColorOSIslandModule : XposedModule() {
         val isPaused = lower.contains("пауз") || lower.contains("paused")
         val showChrono = extras?.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false) == true
         val timeBadge = TIME_PATTERN.find("$title $body")?.value ?: ""
-        val baseMs = n.`when`.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val baseMs = if (n.`when` > 0L) {
+            liveStartTimeByKey.getOrPut(sbn.key) { n.`when` }
+        } else {
+            liveStartTimeByKey.getOrPut(sbn.key) { System.currentTimeMillis() }
+        }
+
+        activeRecordingKeysByPkg.getOrPut(sbn.packageName) { HashSet() }.add(sbn.key)
 
         windowMgr?.upsertLive(
             FluidEvent(
@@ -778,6 +835,8 @@ class ColorOSIslandModule : XposedModule() {
         synchronized(takenNotifKeys) { takenNotifKeys.remove(sbn.key) }
         recentNotifs.remove(sbn.key)
         activeCallNotifKeys.remove(sbn.key)
+        liveStartTimeByKey.remove(sbn.key)
+        activeRecordingKeysByPkg[sbn.packageName]?.remove(sbn.key)
         windowMgr?.removeByKey(sbn.key)
         if (activeMediaController?.packageName == sbn.packageName) {
             val st = activeMediaController?.playbackState?.state

@@ -60,7 +60,7 @@ class MainActivity : Activity() {
             typeface = fontBold
         })
         root.addView(TextView(this).apply {
-            text = "ColorOS 16 Global v3.0 · Live Activities (tapas)"
+            text = "ColorOS 16 Global v3.1 · Live Activities (tapas)"
             textSize = 13.5f
             setTextColor(textSub)
             typeface = fontMed
