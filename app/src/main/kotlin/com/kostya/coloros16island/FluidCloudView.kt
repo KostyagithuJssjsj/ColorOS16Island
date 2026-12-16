@@ -30,7 +30,8 @@ class FluidCloudView(context: Context) : View(context) {
     var onOpenEvent: ((FluidEvent) -> Unit)? = null
     var onDismissEvent: ((FluidEvent) -> Unit)? = null
 
-    private val screenW = resources.displayMetrics.widthPixels
+    private val screenW: Int
+        get() = resources.displayMetrics.widthPixels
     private val cameraDia = 48f
     private val cameraHalfClear = 34f // Гарантированный зазор от центра камеры до любого текста
 

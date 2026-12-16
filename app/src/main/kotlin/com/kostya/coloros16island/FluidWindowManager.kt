@@ -1,5 +1,6 @@
 package com.kostya.coloros16island
 
+import android.app.ActivityOptions
 import android.content.Context
 import android.graphics.PixelFormat
 import android.os.Build
@@ -32,8 +33,20 @@ class FluidWindowManager(private val context: Context) {
             main.post { updateWindowBounds(w, h, watchOutside, touchable) }
         }
         view.onOpenEvent = { ev ->
-            runCatching { ev.openIntent?.send() }
-                .onFailure { Log.w(TAG, "openIntent failed: ${it.message}") }
+            runCatching {
+                val pi = ev.openIntent
+                if (pi != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        val opts = ActivityOptions.makeBasic()
+                            .setPendingIntentBackgroundActivityStartMode(
+                                ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                            )
+                        pi.send(context, 0, null, null, null, null, opts.toBundle())
+                    } else {
+                        pi.send()
+                    }
+                }
+            }.onFailure { Log.w(TAG, "openIntent failed: ${it.message}") }
             if (ev.type != FluidType.MEDIA) {
                 dismissTransient()
             } else {

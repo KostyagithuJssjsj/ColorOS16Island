@@ -55,6 +55,7 @@ class ColorOSIslandModule : XposedModule() {
     private var lastArtUri: String? = null
     private var cachedUriArt: Bitmap? = null
     private var lastRingerMode = -1
+    private val chargingRefreshTasks = ArrayList<Runnable>()
 
     override fun onPackageLoaded(param: PackageLoadedParam) {
         if (param.packageName != SYSTEMUI_PKG || !param.isFirstPackage) return
@@ -223,7 +224,10 @@ class ColorOSIslandModule : XposedModule() {
         if (mediaToken != null) {
             runCatching {
                 n.getLargeIcon()?.loadDrawable(ctx)?.let { d ->
-                    drawableToBitmap(d)?.let { bmp -> notifMediaArtByPkg[sbn.packageName] = bmp }
+                    drawableToBitmap(d)?.let { bmp ->
+                        if (notifMediaArtByPkg.size > 16) notifMediaArtByPkg.clear()
+                        notifMediaArtByPkg[sbn.packageName] = bmp
+                    }
                 }
             }
             if (cfg.showMedia) {
@@ -274,6 +278,7 @@ class ColorOSIslandModule : XposedModule() {
     }
 
     private fun handleNotificationRemoved(sbn: StatusBarNotification) {
+        synchronized(takenNotifKeys) { takenNotifKeys.remove(sbn.key) }
         windowMgr?.removeByKey(sbn.key)
         if (activeMediaController?.packageName == sbn.packageName) {
             val st = activeMediaController?.playbackState?.state
@@ -292,8 +297,18 @@ class ColorOSIslandModule : XposedModule() {
         }
     }
 
-    private fun isNotifTaken(key: String?): Boolean =
-        key != null && synchronized(takenNotifKeys) { takenNotifKeys.containsKey(key) }
+    private fun isNotifTaken(key: String?): Boolean {
+        if (key == null) return false
+        return synchronized(takenNotifKeys) {
+            val ts = takenNotifKeys[key] ?: return false
+            if (SystemClock.elapsedRealtime() - ts > 6000L) {
+                takenNotifKeys.remove(key)
+                false
+            } else {
+                true
+            }
+        }
+    }
 
     // ── 2. Подавление дублей Heads-Up (HeadsUpManagerImpl) ───────────────────
     private fun installHeadsUpSuppressor(loader: ClassLoader) {
@@ -537,6 +552,8 @@ class ColorOSIslandModule : XposedModule() {
         detachCurrentControllerCallback()
         activeMediaController = null
         currentMediaEvent = null
+        lastArtUri = null
+        cachedUriArt = null
         windowMgr?.updateMedia(null)
     }
 
@@ -609,13 +626,16 @@ class ColorOSIslandModule : XposedModule() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 when (intent?.action) {
                     Intent.ACTION_POWER_CONNECTED -> {
+                        cancelChargingRefreshes()
                         showChargingCapsule(ctx)
-                        // Контроллер договаривается о быстрой зарядке за 1-3 сек — обновляем ватты на лету
                         for (delay in listOf(900L, 2000L, 3200L)) {
-                            main.postDelayed({ refreshChargingWattsIfVisible(ctx) }, delay)
+                            val r = Runnable { refreshChargingWattsIfVisible(ctx) }
+                            chargingRefreshTasks.add(r)
+                            main.postDelayed(r, delay)
                         }
                     }
                     Intent.ACTION_POWER_DISCONNECTED -> {
+                        cancelChargingRefreshes()
                         windowMgr?.removeByKey("charging")
                     }
                     AudioManager.RINGER_MODE_CHANGED_ACTION -> {
@@ -658,9 +678,9 @@ class ColorOSIslandModule : XposedModule() {
         val sticky = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val voltMv = (sticky?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 4000) ?: 4000).toDouble()
 
-        val curA = if (curUa > 20_000.0) curUa / 1_000_000.0 else curUa / 1_000.0
+        val curA = curUa / 1_000_000.0
         val voltV = if (voltMv > 100.0) voltMv / 1000.0 else voltMv
-        val watts = curA * voltV
+        val watts = (curA * voltV).coerceIn(0.0, 150.0)
         val wattsLabel = if (watts > 0.5) String.format("%.1fW", watts) else "VOOC"
 
         return FluidEvent(
@@ -672,6 +692,11 @@ class ColorOSIslandModule : XposedModule() {
             accentColor = ColorOSAssets.COLOR_SUPERVOOC,
             ttlMs = 4200L
         )
+    }
+
+    private fun cancelChargingRefreshes() {
+        chargingRefreshTasks.forEach { main.removeCallbacks(it) }
+        chargingRefreshTasks.clear()
     }
 
     private fun showChargingCapsule(ctx: Context) {

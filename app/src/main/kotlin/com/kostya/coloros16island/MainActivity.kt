@@ -196,29 +196,35 @@ class MainActivity : Activity() {
 
     private fun putGlobal(key: String, value: Int) {
         val ok = runCatching { Settings.Global.putInt(contentResolver, key, value) }
-        if (ok.isFailure) {
-            // Пробуем автоматически выдать себе WRITE_SECURE_SETTINGS через root
+        if (ok.isSuccess) {
+            sendBroadcast(Intent(ColorOSAssets.ACTION_RELOAD))
+            return
+        }
+        Thread {
             val granted = runCatching {
                 Runtime.getRuntime().exec(
                     arrayOf("su", "-c", "pm grant $packageName android.permission.WRITE_SECURE_SETTINGS")
                 ).waitFor() == 0
             }.getOrDefault(false)
-            if (granted) {
-                runCatching { Settings.Global.putInt(contentResolver, key, value) }
-            } else {
-                Toast.makeText(this, "Выдай Root или WRITE_SECURE_SETTINGS", Toast.LENGTH_SHORT).show()
-                return
+            runOnUiThread {
+                if (granted && runCatching { Settings.Global.putInt(contentResolver, key, value) }.isSuccess) {
+                    sendBroadcast(Intent(ColorOSAssets.ACTION_RELOAD))
+                } else {
+                    Toast.makeText(this, "Выдай Root или WRITE_SECURE_SETTINGS", Toast.LENGTH_SHORT).show()
+                }
             }
-        }
-        sendBroadcast(Intent(ColorOSAssets.ACTION_RELOAD))
+        }.start()
     }
 
     private fun restartSystemUiRoot() {
-        runCatching {
-            Runtime.getRuntime().exec(arrayOf("su", "-c", "kill \$(pidof com.android.systemui)"))
-        }.onFailure {
-            Toast.makeText(this, "Нет доступа Root", Toast.LENGTH_SHORT).show()
-        }
+        Thread {
+            val ok = runCatching {
+                Runtime.getRuntime().exec(arrayOf("su", "-c", "pkill -f com.android.systemui")).waitFor() == 0
+            }.getOrDefault(false)
+            if (!ok) {
+                runOnUiThread { Toast.makeText(this, "Нет доступа Root", Toast.LENGTH_SHORT).show() }
+            }
+        }.start()
     }
 
     private fun sendTest(kind: String) {
