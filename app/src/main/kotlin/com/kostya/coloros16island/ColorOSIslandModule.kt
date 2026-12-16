@@ -259,12 +259,14 @@ class ColorOSIslandModule : XposedModule() {
         val cfg = FluidConfig.current
         val hasCallOrRec = activeCallNotifKeys.isNotEmpty() ||
             activeRecordingKeysByPkg.values.any { it.isNotEmpty() }
+        val cur = currentMediaEvent
         val want = screenOn &&
             cfg.enabled &&
             cfg.showMedia &&
-            currentMediaEvent?.isPlaying == true &&
+            cur?.isPlaying == true &&
             !hasCallOrRec
-        spectrumEngine?.setActive(want)
+        val isDemo = cur?.packageName == ColorOSAssets.MODULE_PKG
+        spectrumEngine?.setActive(want, demoMode = isDemo)
     }
 
     private fun handleCustomAction(ctx: Context, actionId: String, ev: FluidEvent) {
@@ -1163,7 +1165,7 @@ class ColorOSIslandModule : XposedModule() {
         Log.i(TAG, "AudioPlaybackCallback attached (always-on-audio engine)")
     }
 
-    private fun isMediaAudioConfigActive(cfg: AudioPlaybackConfiguration): Boolean {
+    private fun isMediaAudioConfigActive(am: AudioManager?, cfg: AudioPlaybackConfiguration): Boolean {
         val usage = cfg.audioAttributes.usage
         val isMediaUsage = usage == AudioAttributes.USAGE_MEDIA ||
             usage == AudioAttributes.USAGE_GAME ||
@@ -1173,8 +1175,8 @@ class ColorOSIslandModule : XposedModule() {
         val state = runCatching {
             AudioPlaybackConfiguration::class.java.getMethod("getPlayerState").invoke(cfg) as? Int
         }.getOrNull()
-        // PLAYER_STATE_STARTED == 2 (если скрытый геттер недоступен — считаем активным если AudioManager.isMusicActive)
-        return if (state != null) (state == 2) else true
+        // PLAYER_STATE_STARTED == 2 (если скрытый геттер недоступен — проверяем AudioManager.isMusicActive)
+        return if (state != null) (state == 2) else (am?.isMusicActive == true)
     }
 
     private fun resolvePackageFromAudioConfig(ctx: Context, cfg: AudioPlaybackConfiguration): String? = runCatching {
@@ -1192,7 +1194,8 @@ class ColorOSIslandModule : XposedModule() {
         val cfg = FluidConfig.current
         if (!cfg.enabled || !cfg.showMedia || !cfg.alwaysShowOnAudio) return
 
-        val activeList = configs?.filter { isMediaAudioConfigActive(it) } ?: emptyList()
+        val am = ctx.getSystemService(AudioManager::class.java)
+        val activeList = configs?.filter { isMediaAudioConfigActive(am, it) } ?: emptyList()
         if (activeList.isNotEmpty()) {
             cancelAudioFallbackClear()
             // Сначала проверяем MediaSessionManager — у YouTube/Spotify/браузера там есть название и обложка!
@@ -1206,6 +1209,12 @@ class ColorOSIslandModule : XposedModule() {
 
             // Если MediaSession нет (TikTok, Reels, игра, видео в Telegram/браузере) — создаём живую карточку по реальному потоку!
             val pkg = activeList.firstNotNullOfOrNull { resolvePackageFromAudioConfig(ctx, it) }
+            val existing = currentMediaEvent
+            if (isAudioFallbackMedia && existing != null && existing.packageName == pkg && existing.isPlaying) {
+                syncAudioSpectrumState()
+                return
+            }
+
             val label = if (pkg != null) appLabel(ctx, pkg) else "Воспроизведение звука"
             val iconBmp = if (pkg != null) {
                 notifMediaArtByPkg[pkg]
@@ -1235,9 +1244,8 @@ class ColorOSIslandModule : XposedModule() {
             cancelAudioFallbackClear()
             val task = Runnable {
                 audioFallbackClearTask = null
-                val am = ctx.getSystemService(AudioManager::class.java)
                 val stillPlaying = runCatching {
-                    am?.activePlaybackConfigurations?.any { isMediaAudioConfigActive(it) } == true
+                    am?.activePlaybackConfigurations?.any { isMediaAudioConfigActive(am, it) } == true
                 }.getOrDefault(false)
                 if (!stillPlaying && isAudioFallbackMedia) {
                     isAudioFallbackMedia = false
@@ -1382,11 +1390,13 @@ class ColorOSIslandModule : XposedModule() {
                 val ctrl = activeMediaController ?: return
                 val ev = currentMediaEvent ?: return
                 val st = ctrl.playbackState
-                val playing = st?.state == PlaybackState.STATE_PLAYING
+                val stCode = st?.state
+                val playing = stCode == PlaybackState.STATE_PLAYING || stCode == PlaybackState.STATE_BUFFERING
                 val pos = computeRealPosition(st, ev.durationMs)
                 val updated = ev.copy(isPlaying = playing, positionMs = pos)
                 currentMediaEvent = updated
                 windowMgr?.updateMedia(updated)
+                if (ev.isPlaying != playing) syncAudioSpectrumState()
                 if (playing) main.postDelayed(this, 1000L)
             }
         }
@@ -1722,7 +1732,11 @@ class ColorOSIslandModule : XposedModule() {
                     ColorOSAssets.ACTION_RELOAD -> {
                         val cfg = FluidConfig.reload(ctx)
                         windowMgr?.applyConfig(cfg)
-                        syncAudioSpectrumState()
+                        if (!cfg.alwaysShowOnAudio && isAudioFallbackMedia) {
+                            clearMedia()
+                        } else {
+                            syncAudioSpectrumState()
+                        }
                     }
                     ColorOSAssets.ACTION_TEST -> {
                         val kind = intent.getStringExtra("kind") ?: "notif"

@@ -724,7 +724,7 @@ class FluidCloudView(context: Context) : View(context) {
                 )
             }
             FluidMode.EXPANDED -> {
-                val w = screenW - 56f
+                val w = min(screenW - 56f, 1024f)
                 val h = expandedHeightFor(active)
                 nextTouchRect.set(
                     (centerX - w / 2f - 12f).toInt().coerceAtLeast(0),
@@ -745,6 +745,10 @@ class FluidCloudView(context: Context) : View(context) {
 
     fun applyConfig(next: FluidConfig) {
         cfg = next
+        if (!next.showMusicFireworks) {
+            for (r in fibers) r.active = false
+            hasActiveFibers = false
+        }
         refreshFonts()
         cachedGrad = null
         cachedSubLayout = null
@@ -920,7 +924,7 @@ class FluidCloudView(context: Context) : View(context) {
         val cap = when {
             hideSb && hasDrop -> (screenW - 220f).coerceAtMost(430f)
             hideSb -> (screenW - 120f).coerceAtMost(540f)
-            ev?.type == FluidType.NOTIFICATION -> (screenW - 180f).coerceAtLeast(320f)
+            ev?.type == FluidType.NOTIFICATION -> (screenW - 180f).coerceIn(320f, 900f)
             else -> (screenW * 0.33f).coerceAtMost(352f)
         }
         return raw.coerceAtMost(cap)
@@ -1037,7 +1041,7 @@ class FluidCloudView(context: Context) : View(context) {
                 spDrop.configure(420f, 0.92f)
                 spShiftX.configure(380f, 0.88f)
 
-                spW.target = (screenW - 56f)
+                spW.target = min(screenW - 56f, 1024f)
                 spH.target = expandedHeightFor(active)
                 spTop.target = compactTop
                 spRad.target = 78f
@@ -2134,7 +2138,7 @@ class FluidCloudView(context: Context) : View(context) {
             val level = when {
                 !playing -> 0f
                 useAudioSpectrum -> smoothBands[bandOrder[i]].coerceIn(0f, 1f)
-                else -> (0.5f + 0.5f * sin(wavePhase * (1.15f + i * 0.25f) + i * 1.35f)).coerceIn(0f, 1f)
+                else -> (0.5f + 0.5f * sin((animTime * 4.5f * (1.15f + i * 0.25f) + i * 1.35f).toDouble()).toFloat()).coerceIn(0f, 1f)
             }
             val f = if (playing) (0.20f + 0.80f * level) else 0.22f
             val h = max(barW, maxH * f)

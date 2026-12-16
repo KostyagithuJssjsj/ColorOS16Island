@@ -39,13 +39,15 @@ class AudioSpectrumEngine(
     private val audioManager = context.getSystemService(AudioManager::class.java)
 
     private var visualizer: Visualizer? = null
-    private var active = false
+    @Volatile private var active = false
+    @Volatile private var demoPreview = false
     private var realVisualizerAttached = false
-    private var lastRealFftMs = 0L
+    @Volatile private var lastRealFftMs = 0L
 
-    // Адаптивная нормализация и детектор битов (без аллокаций на каждом кадре)
+    // Адаптивная нормализация и детектор битов (раздельные буферы для Binder- и Main-потоков)
     private val rawBands = FloatArray(5)
-    private val normBands = FloatArray(5)
+    private val fftNormBands = FloatArray(5)
+    private val fallbackBands = FloatArray(5)
     private val bandPeaks = FloatArray(5) { 8f }
     private var avgBass = 0.15f
     private var avgTreble = 0.15f
@@ -71,11 +73,12 @@ class AudioSpectrumEngine(
         }
     }
 
-    fun setActive(enabled: Boolean) {
+    fun setActive(enabled: Boolean, demoMode: Boolean = false) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            main.post { setActive(enabled) }
+            main.post { setActive(enabled, demoMode) }
             return
         }
+        demoPreview = demoMode
         if (active == enabled) return
         active = enabled
         if (enabled) {
@@ -84,8 +87,8 @@ class AudioSpectrumEngine(
         } else {
             stopFallbackMonitor()
             releaseVisualizer()
-            for (i in normBands.indices) normBands[i] = 0f
-            onFrame(normBands, 0f, 0f, 0f)
+            for (i in fallbackBands.indices) fallbackBands[i] = 0f
+            onFrame(fallbackBands.copyOf(), 0f, 0f, 0f)
         }
     }
 
@@ -195,13 +198,13 @@ class AudioSpectrumEngine(
             val nextPeak = max(v, max(6.5f, prevPeak * 0.965f))
             bandPeaks[b] = nextPeak
             val scaled = sqrt((v / nextPeak).coerceIn(0f, 1.35f)).coerceIn(0f, 1f)
-            normBands[b] = scaled
+            fftNormBands[b] = scaled
             energySum += scaled
         }
         val energy = (energySum / 5f).coerceIn(0f, 1f)
 
         // Детектор басового удара (кик / дроп)
-        val bassNow = normBands[0] * 0.65f + normBands[1] * 0.35f
+        val bassNow = fftNormBands[0] * 0.65f + fftNormBands[1] * 0.35f
         val bassFlux = (bassNow - avgBass * 1.16f).coerceAtLeast(0f)
         avgBass = avgBass * 0.84f + bassNow * 0.16f
 
@@ -212,7 +215,7 @@ class AudioSpectrumEngine(
         }
 
         // Детектор высокочастотных искр (хэты / снейр / вокальные акценты)
-        val trebleNow = normBands[3] * 0.45f + normBands[4] * 0.55f
+        val trebleNow = fftNormBands[3] * 0.45f + fftNormBands[4] * 0.55f
         val trebleFlux = (trebleNow - avgTreble * 1.22f).coerceAtLeast(0f)
         avgTreble = avgTreble * 0.85f + trebleNow * 0.15f
 
@@ -222,17 +225,17 @@ class AudioSpectrumEngine(
             lastSparkMs = now
         }
 
-        val copy = normBands.copyOf()
+        val copy = fftNormBands.copyOf()
         main.post {
             if (active) onFrame(copy, energy, beatImpulse, trebleSpark)
         }
     }
 
     private fun emitOrganicFallbackFrame(now: Long) {
-        val audible = runCatching { audioManager?.isMusicActive == true }.getOrDefault(true)
+        val audible = demoPreview || runCatching { audioManager?.isMusicActive == true }.getOrDefault(false)
         if (!audible) {
-            for (i in normBands.indices) normBands[i] *= 0.65f
-            onFrame(normBands.copyOf(), 0.04f, 0f, 0f)
+            for (i in fallbackBands.indices) fallbackBands[i] *= 0.65f
+            onFrame(fallbackBands.copyOf(), 0.04f, 0f, 0f)
             return
         }
 
@@ -248,9 +251,9 @@ class AudioSpectrumEngine(
             val h1 = 0.5f + 0.5f * sin(fallbackPhase * (1.35f + i * 0.41f) + i * 1.7f)
             val h2 = 0.5f + 0.5f * sin(fallbackPhase * (2.65f - i * 0.22f) + i * 2.9f)
             val kickBoost = if (i <= 1) beat * 0.52f else spark * 0.35f
-            normBands[i] = (0.18f + (h1 * 0.45f + h2 * 0.25f) + kickBoost).coerceIn(0.10f, 1f)
+            fallbackBands[i] = (0.18f + (h1 * 0.45f + h2 * 0.25f) + kickBoost).coerceIn(0.10f, 1f)
         }
-        val energy = (normBands[0] + normBands[1] + normBands[2] + normBands[3] + normBands[4]) / 5f
-        onFrame(normBands.copyOf(), energy, beat, spark)
+        val energy = (fallbackBands[0] + fallbackBands[1] + fallbackBands[2] + fallbackBands[3] + fallbackBands[4]) / 5f
+        onFrame(fallbackBands.copyOf(), energy, beat, spark)
     }
 }
