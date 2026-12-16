@@ -909,7 +909,7 @@ class ColorOSIslandModule : XposedModule() {
         if ((requestedPromoted || hasShortCrit) && isOngoingNotif(n)) return true
 
         val promotable = runCatching {
-            Notification::class.java.getMethod("hasPromotableCharacteristics").invoke(n) as? Boolean
+            (Notification::class.java.getMethod("hasPromotableCharacteristics").invoke(n) as? Boolean) == true
         }.getOrDefault(false)
         return promotable && isOngoingNotif(n)
     }
