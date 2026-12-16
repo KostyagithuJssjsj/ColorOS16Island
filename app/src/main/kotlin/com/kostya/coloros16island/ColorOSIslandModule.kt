@@ -2,7 +2,6 @@ package com.kostya.coloros16island
 
 import android.app.Application
 import android.app.Notification
-import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -12,10 +11,11 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
-import android.graphics.drawable.Icon
 import android.media.AudioManager
+import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSession
+import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.BatteryManager
 import android.os.Build
@@ -25,7 +25,6 @@ import android.service.notification.StatusBarNotification
 import android.util.Log
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
-import java.lang.reflect.Modifier
 import kotlin.math.abs
 
 class ColorOSIslandModule : XposedModule() {
@@ -44,6 +43,7 @@ class ColorOSIslandModule : XposedModule() {
     private val recentNotifs = HashMap<String, Long>()
 
     private var activeMediaController: MediaController? = null
+    private var activeMediaCallback: MediaController.Callback? = null
     private var currentMediaEvent: FluidEvent? = null
     private var mediaTicker: Runnable? = null
     private var lastRingerMode = -1
@@ -63,7 +63,6 @@ class ColorOSIslandModule : XposedModule() {
             return
         }
 
-        // Хукаем Application#attach(Context) — гарантированно срабатывает на Android 17 SystemUIGoogle
         val appCls = runCatching { loader.loadClass(Application::class.java.name) }.getOrNull()
         if (appCls != null) {
             runCatching {
@@ -85,21 +84,7 @@ class ColorOSIslandModule : XposedModule() {
                     (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
                     res
                 }
-                Log.i(TAG, "Armed on Application#onCreate")
-            }.onFailure { Log.e(TAG, "Application#onCreate hook failed", it) }
-        }
-
-        // Резервный хук на сам SystemUIApplication#onCreate
-        runCatching {
-            val sysAppCls = loader.loadClass("com.android.systemui.SystemUIApplication")
-            val onCreate = sysAppCls.getDeclaredMethod("onCreate")
-            onCreate.isAccessible = true
-            hook(onCreate).intercept { chain ->
-                val res = chain.proceed()
-                (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
-                res
             }
-            Log.i(TAG, "Armed on SystemUIApplication#onCreate")
         }
     }
 
@@ -128,7 +113,6 @@ class ColorOSIslandModule : XposedModule() {
             if (ctrl != null) {
                 if (playing) ctrl.transportControls.pause() else ctrl.transportControls.play()
             } else {
-                // Для демо-плеера переключаем локально
                 currentMediaEvent?.let { ev ->
                     val toggled = ev.copy(isPlaying = !ev.isPlaying)
                     currentMediaEvent = toggled
@@ -141,14 +125,14 @@ class ColorOSIslandModule : XposedModule() {
 
         installNotificationHooks(loader)
         installHeadsUpSuppressor(loader)
-        installMediaHooks(loader)
+        installNativeMediaSessionWatcher(app)
         installFullscreenHook(loader)
         registerReceivers(app)
 
         Log.i(TAG, "FluidCloud16 booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx})")
     }
 
-    // ── 1. Уведомления (Android 17: NotifCollection & NotifCollection$1) ──────
+    // ── 1. Уведомления + резервный перехват MediaSession.Token ────────────────
     private fun installNotificationHooks(loader: ClassLoader) {
         val classes = listOf(
             "com.android.systemui.statusbar.notification.collection.NotifCollection",
@@ -179,7 +163,7 @@ class ColorOSIslandModule : XposedModule() {
                             hook(m).intercept { chain ->
                                 val res = chain.proceed()
                                 val sbn = chain.args.firstOrNull { it is StatusBarNotification } as? StatusBarNotification
-                                if (sbn != null) main.post { windowMgr?.removeByKey(sbn.key) }
+                                if (sbn != null) main.post { handleNotificationRemoved(sbn) }
                                 res
                             }
                             remCount++
@@ -193,10 +177,34 @@ class ColorOSIslandModule : XposedModule() {
 
     private fun handleNotificationPosted(sbn: StatusBarNotification) {
         val cfg = FluidConfig.current
-        if (!cfg.enabled || !cfg.showNotif) return
+        if (!cfg.enabled) return
         val n = sbn.notification ?: return
 
-        // Пропускаем постоянные сервисные, групповые сводки и медиа-уведомления (медиа идёт через MediaDataProcessor)
+        // Резервный перехват MediaSession.Token из медиа-уведомлений (если MediaSessionManager недоступен)
+        @Suppress("DEPRECATION")
+        val mediaToken = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            n.extras?.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java)
+        } else {
+            n.extras?.getParcelable(Notification.EXTRA_MEDIA_SESSION)
+        }
+        if (mediaToken != null) {
+            if (cfg.showMedia) {
+                val ctx = sysCtx
+                if (ctx != null) {
+                    runCatching {
+                        val ctrl = MediaController(ctx, mediaToken)
+                        if (activeMediaController?.sessionToken != mediaToken) {
+                            attachMediaController(ctrl)
+                        } else {
+                            publishMediaFromController(ctrl)
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        if (!cfg.showNotif) return
         if ((n.flags and Notification.FLAG_ONGOING_EVENT) != 0) return
         if ((n.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
         if (n.category == Notification.CATEGORY_TRANSPORT || n.category == Notification.CATEGORY_SERVICE) return
@@ -235,6 +243,17 @@ class ColorOSIslandModule : XposedModule() {
         )
     }
 
+    private fun handleNotificationRemoved(sbn: StatusBarNotification) {
+        windowMgr?.removeByKey(sbn.key)
+        // Если закрыли уведомление активного плеера — проверяем, не остановилась ли сессия
+        if (activeMediaController?.packageName == sbn.packageName) {
+            val st = activeMediaController?.playbackState?.state
+            if (st != PlaybackState.STATE_PLAYING && st != PlaybackState.STATE_BUFFERING) {
+                clearMedia()
+            }
+        }
+    }
+
     private fun markNotifTaken(key: String) {
         synchronized(takenNotifKeys) {
             takenNotifKeys[key] = System.currentTimeMillis()
@@ -247,7 +266,7 @@ class ColorOSIslandModule : XposedModule() {
     private fun isNotifTaken(key: String?): Boolean =
         key != null && synchronized(takenNotifKeys) { takenNotifKeys.containsKey(key) }
 
-    // ── 2. Подавление дублирующих Heads-Up баннеров (Android 17: HeadsUpManagerImpl) ──
+    // ── 2. Подавление дублей Heads-Up (HeadsUpManagerImpl) ───────────────────
     private fun installHeadsUpSuppressor(loader: ClassLoader) {
         val cls = runCatching {
             loader.loadClass("com.android.systemui.statusbar.notification.headsup.HeadsUpManagerImpl")
@@ -268,7 +287,7 @@ class ColorOSIslandModule : XposedModule() {
                 } catch (_: Throwable) {}
                 return@intercept chain.proceed()
             }
-            Log.i(TAG, "HeadsUp suppressor attached: HeadsUpManagerImpl.shouldHeadsUpBecomePinned")
+            Log.i(TAG, "HeadsUp suppressor attached")
         }
     }
 
@@ -296,97 +315,146 @@ class ColorOSIslandModule : XposedModule() {
         return null
     }
 
-    // ── 3. Медиаплеер (Android 17: MediaDataProcessor) ────────────────────────
-    private fun installMediaHooks(loader: ClassLoader) {
-        val cls = runCatching {
-            loader.loadClass("com.android.systemui.media.controls.domain.pipeline.MediaDataProcessor")
-        }.getOrNull() ?: return
-
-        val loadMethod = cls.declaredMethods.firstOrNull {
-            it.name == "notifyMediaDataLoaded" && it.parameterTypes.size >= 3
+    // ── 3. Нативный MediaSessionManager (100% совместимость с Android 17) ────
+    private fun installNativeMediaSessionWatcher(ctx: Context) {
+        val msm = ctx.getSystemService(MediaSessionManager::class.java) ?: return
+        val listener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+            main.post { pickBestMediaController(controllers) }
         }
-        if (loadMethod != null) {
-            runCatching {
-                loadMethod.isAccessible = true
-                hook(loadMethod).intercept { chain ->
-                    val res = chain.proceed()
-                    val data = chain.args.getOrNull(2)
-                    if (data != null) main.post { handleMediaData(data) }
-                    res
-                }
-                Log.i(TAG, "Media load hook attached: MediaDataProcessor.notifyMediaDataLoaded")
-            }
+        runCatching {
+            msm.addOnActiveSessionsChangedListener(listener, null, main)
+            val initial = msm.getActiveSessions(null)
+            pickBestMediaController(initial)
+            Log.i(TAG, "Native MediaSessionManager watcher attached (initial sessions=${initial.size})")
+        }.onFailure {
+            Log.w(TAG, "MediaSessionManager listener failed (using notif token fallback): ${it.message}")
         }
-
-        var remHooks = 0
-        for (name in listOf("onNotificationRemoved", "dismissMediaData")) {
-            val m = cls.declaredMethods.firstOrNull {
-                it.name == name && !Modifier.isStatic(it.modifiers)
-            } ?: continue
-            runCatching {
-                m.isAccessible = true
-                hook(m).intercept { chain ->
-                    val res = chain.proceed()
-                    main.post { clearMedia() }
-                    res
-                }
-                remHooks++
-            }
-        }
-        Log.i(TAG, "Media removal hooks attached: $remHooks")
     }
 
-    private fun handleMediaData(data: Any) {
-        if (!FluidConfig.current.enabled || !FluidConfig.current.showMedia) return
-        val ctx = sysCtx ?: return
+    private fun pickBestMediaController(controllers: List<MediaController>?) {
+        if (!FluidConfig.current.enabled || !FluidConfig.current.showMedia) {
+            clearMedia()
+            return
+        }
+        if (controllers.isNullOrEmpty()) {
+            clearMedia()
+            return
+        }
+        // Приоритет: сначала тот, который прямо сейчас играет, иначе первый с метаданными
+        val chosen = controllers.firstOrNull { isControllerPlaying(it) }
+            ?: controllers.firstOrNull { it.metadata != null }
+            ?: controllers.firstOrNull()
 
-        val song = (callGetter(data, "getSong") as? CharSequence)?.toString()?.takeIf { it.isNotBlank() } ?: return
-        val artist = (callGetter(data, "getArtist") as? CharSequence)?.toString()
-            ?: (callGetter(data, "getApp") as? CharSequence)?.toString()
-            ?: ""
-        val activeFlag = (callGetter(data, "getActive") as? Boolean) ?: true
-        if (!activeFlag) {
+        if (chosen == null) {
+            clearMedia()
+            return
+        }
+        if (activeMediaController?.sessionToken != chosen.sessionToken) {
+            attachMediaController(chosen)
+        } else {
+            publishMediaFromController(chosen)
+        }
+    }
+
+    private fun attachMediaController(controller: MediaController) {
+        detachCurrentControllerCallback()
+        activeMediaController = controller
+
+        val cb = object : MediaController.Callback() {
+            override fun onPlaybackStateChanged(state: PlaybackState?) {
+                main.post {
+                    val st = state?.state ?: PlaybackState.STATE_NONE
+                    if (st == PlaybackState.STATE_STOPPED || st == PlaybackState.STATE_NONE) {
+                        clearMedia()
+                    } else {
+                        publishMediaFromController(controller)
+                    }
+                }
+            }
+
+            override fun onMetadataChanged(metadata: MediaMetadata?) {
+                main.post { publishMediaFromController(controller) }
+            }
+
+            override fun onSessionDestroyed() {
+                main.post {
+                    if (activeMediaController?.sessionToken == controller.sessionToken) {
+                        clearMedia()
+                    }
+                }
+            }
+        }
+        activeMediaCallback = cb
+        runCatching { controller.registerCallback(cb, main) }
+        Log.i(TAG, "MediaSession attached: pkg=${controller.packageName}")
+        publishMediaFromController(controller)
+    }
+
+    private fun detachCurrentControllerCallback() {
+        val prev = activeMediaController
+        val cb = activeMediaCallback
+        if (prev != null && cb != null) {
+            runCatching { prev.unregisterCallback(cb) }
+        }
+        activeMediaCallback = null
+    }
+
+    private fun isControllerPlaying(c: MediaController): Boolean {
+        val st = c.playbackState?.state
+        return st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING
+    }
+
+    private fun publishMediaFromController(controller: MediaController) {
+        if (!FluidConfig.current.enabled || !FluidConfig.current.showMedia) return
+        val meta = controller.metadata
+        val pb = controller.playbackState
+        val state = pb?.state ?: PlaybackState.STATE_NONE
+
+        if (state == PlaybackState.STATE_STOPPED || state == PlaybackState.STATE_NONE) {
             clearMedia()
             return
         }
 
-        val token = callGetter(data, "getToken") as? MediaSession.Token
-        val controller = token?.let { runCatching { MediaController(ctx, it) }.getOrNull() }
-        activeMediaController = controller
+        val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
+            ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)?.takeIf { it.isNotBlank() }
+            ?: return
+        val artist = meta.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
+            ?: meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)?.takeIf { it.isNotBlank() }
+            ?: meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)?.takeIf { it.isNotBlank() }
+            ?: ""
 
-        val pbState = controller?.playbackState
-        val isPlaying = (callGetter(data, "isPlaying") as? Boolean)
-            ?: (callGetter(data, "getPlaying") as? Boolean)
-            ?: (pbState?.state == PlaybackState.STATE_PLAYING)
+        val ctx = sysCtx
+        val artBmp = meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            ?: meta.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+            ?: ctx?.let { drawableToBitmap(runCatching { it.packageManager.getApplicationIcon(controller.packageName) }.getOrNull()) }
 
-        val artBmp = iconToBitmap(ctx, callGetter(data, "getArtwork") as? Icon)
-            ?: iconToBitmap(ctx, callGetter(data, "getAppIcon") as? Icon)
         val accent = ColorOSAssets.extractAccentColor(artBmp)
-        val clickIntent = callGetter(data, "getClickIntent") as? PendingIntent
-
-        val duration = controller?.metadata?.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION) ?: 0L
-        val pos = pbState?.position ?: 0L
+        val playing = (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING)
+        val duration = meta.getLong(MediaMetadata.METADATA_KEY_DURATION).coerceAtLeast(0L)
+        val pos = pb?.position?.coerceAtLeast(0L) ?: 0L
 
         val ev = FluidEvent(
             key = "media_active",
             type = FluidType.MEDIA,
-            title = song,
+            title = title,
             subtitle = artist,
             accentColor = accent,
             artwork = artBmp,
-            isPlaying = isPlaying,
+            isPlaying = playing,
             positionMs = pos,
             durationMs = duration,
-            openIntent = clickIntent,
+            openIntent = controller.sessionActivity,
             persistent = true
         )
         currentMediaEvent = ev
         windowMgr?.updateMedia(ev)
-        if (isPlaying) startMediaTicker() else stopMediaTicker()
+        if (playing) startMediaTicker() else stopMediaTicker()
     }
 
     private fun clearMedia() {
         stopMediaTicker()
+        detachCurrentControllerCallback()
         activeMediaController = null
         currentMediaEvent = null
         windowMgr?.updateMedia(null)
@@ -400,7 +468,7 @@ class ColorOSIslandModule : XposedModule() {
                 val ev = currentMediaEvent ?: return
                 val st = ctrl.playbackState
                 val playing = st?.state == PlaybackState.STATE_PLAYING
-                val pos = st?.position ?: ev.positionMs
+                val pos = st?.position?.coerceAtLeast(0L) ?: ev.positionMs
                 val updated = ev.copy(isPlaying = playing, positionMs = pos)
                 currentMediaEvent = updated
                 windowMgr?.updateMedia(updated)
@@ -416,16 +484,12 @@ class ColorOSIslandModule : XposedModule() {
         mediaTicker = null
     }
 
-    private fun callGetter(target: Any, name: String): Any? =
-        runCatching { target.javaClass.getMethod(name).invoke(target) }.getOrNull()
-
-    private fun iconToBitmap(ctx: Context, icon: Icon?): Bitmap? {
-        if (icon == null) return null
+    private fun drawableToBitmap(d: Drawable?): Bitmap? {
+        if (d == null) return null
+        if (d is BitmapDrawable && d.bitmap != null) return d.bitmap
         return runCatching {
-            val d = icon.loadDrawable(ctx) ?: return null
-            if (d is BitmapDrawable && d.bitmap != null) return d.bitmap
-            val w = d.intrinsicWidth.coerceIn(64, 256)
-            val h = d.intrinsicHeight.coerceIn(64, 256)
+            val w = d.intrinsicWidth.coerceIn(64, 192)
+            val h = d.intrinsicHeight.coerceIn(64, 192)
             val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
             d.setBounds(0, 0, w, h)
@@ -447,7 +511,7 @@ class ColorOSIslandModule : XposedModule() {
                 windowMgr?.setFullscreenHidden(hidden)
                 chain.proceed()
             }
-            Log.i(TAG, "Fullscreen hook attached: CommandQueue.setTopAppHidesStatusBar")
+            Log.i(TAG, "Fullscreen hook attached")
         }
     }
 
