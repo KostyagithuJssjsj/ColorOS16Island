@@ -20,7 +20,6 @@ class MainActivity : Activity() {
     private val bgCol = Color.parseColor("#08090C")
     private val cardCol = Color.parseColor("#14171D")
     private val chipCol = Color.parseColor("#1E232C")
-    private val accentCol = Color.parseColor("#2CE574")
     private val textMain = Color.WHITE
     private val textSub = Color.parseColor("#8C95A6")
 
@@ -63,14 +62,13 @@ class MainActivity : Activity() {
             typeface = fontBold
         })
         root.addView(TextView(this).apply {
-            text = "ColorOS 16 Port · Android 17 (tapas)"
+            text = "ColorOS 16 Port v2 · Android 17 (tapas)"
             textSize = 13.5f
             setTextColor(textSub)
             typeface = fontMed
             setPadding(0, dp(4), 0, dp(20))
         })
 
-        // Карточка переключателей
         val swCard = makeCard()
         addSwitch(swCard, "Включить Fluid Cloud", cfg.enabled) { putGlobal(FluidConfig.KEY_ENABLED, if (it) 1 else 0) }
         addSwitch(swCard, "Скрывать системные баннеры", cfg.hideHeadsUp) { putGlobal(FluidConfig.KEY_HIDE_HEADSUP, if (it) 1 else 0) }
@@ -80,7 +78,6 @@ class MainActivity : Activity() {
         addSwitch(swCard, "Режимы звука", cfg.showRinger) { putGlobal(FluidConfig.KEY_RINGER, if (it) 1 else 0) }
         root.addView(swCard)
 
-        // Тестовые кнопки
         root.addView(makeSection("БЫСТРАЯ ПРОВЕРКА"))
         val testCard = makeCard()
         val r1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -96,16 +93,15 @@ class MainActivity : Activity() {
         r2.addView(makeChip("🔔 Звук") { sendTest("ringer") })
         testCard.addView(r2)
 
-        val btnClear = makeChip("Скрыть Остров") { sendTest("clear") }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
+        val r3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
         }
-        testCard.addView(btnClear)
+        r3.addView(makeChip("Скрыть Остров") { sendTest("clear") })
+        r3.addView(makeChip("↻ SystemUI (Root)") { restartSystemUiRoot() })
+        testCard.addView(r3)
         root.addView(testCard)
 
-        // Калибровка выреза
         root.addView(makeSection("ПОСАДКА ВОКРУГ КАМЕРЫ"))
         val calCard = makeCard()
 
@@ -117,7 +113,7 @@ class MainActivity : Activity() {
         }
         calCard.addView(yLabel)
         calCard.addView(SeekBar(this).apply {
-            max = 72 // 28..100
+            max = 72
             progress = (cfg.centerYPx - 28).coerceIn(0, 72)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
@@ -139,7 +135,7 @@ class MainActivity : Activity() {
         }
         calCard.addView(hLabel)
         calCard.addView(SeekBar(this).apply {
-            max = 36 // 60..96
+            max = 36
             progress = (cfg.pillHeightPx - 60).coerceIn(0, 36)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
@@ -185,12 +181,12 @@ class MainActivity : Activity() {
 
     private fun makeChip(label: String, onClick: () -> Unit) = TextView(this).apply {
         text = label
-        textSize = 14.5f
+        textSize = 14f
         setTextColor(textMain)
         typeface = fontMed
         gravity = Gravity.CENTER
         background = pill(chipCol, 14f)
-        setPadding(dp(12), dp(13), dp(12), dp(13))
+        setPadding(dp(10), dp(13), dp(10), dp(13))
         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
             marginStart = dp(4)
             marginEnd = dp(4)
@@ -199,14 +195,30 @@ class MainActivity : Activity() {
     }
 
     private fun putGlobal(key: String, value: Int) {
-        val ok = runCatching {
-            Settings.Global.putInt(contentResolver, key, value)
-        }
+        val ok = runCatching { Settings.Global.putInt(contentResolver, key, value) }
         if (ok.isFailure) {
-            Toast.makeText(this, "Выдай WRITE_SECURE_SETTINGS через Termux", Toast.LENGTH_SHORT).show()
-            return
+            // Пробуем автоматически выдать себе WRITE_SECURE_SETTINGS через root
+            val granted = runCatching {
+                Runtime.getRuntime().exec(
+                    arrayOf("su", "-c", "pm grant $packageName android.permission.WRITE_SECURE_SETTINGS")
+                ).waitFor() == 0
+            }.getOrDefault(false)
+            if (granted) {
+                runCatching { Settings.Global.putInt(contentResolver, key, value) }
+            } else {
+                Toast.makeText(this, "Выдай Root или WRITE_SECURE_SETTINGS", Toast.LENGTH_SHORT).show()
+                return
+            }
         }
         sendBroadcast(Intent(ColorOSAssets.ACTION_RELOAD))
+    }
+
+    private fun restartSystemUiRoot() {
+        runCatching {
+            Runtime.getRuntime().exec(arrayOf("su", "-c", "kill \$(pidof com.android.systemui)"))
+        }.onFailure {
+            Toast.makeText(this, "Нет доступа Root", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun sendTest(kind: String) {
