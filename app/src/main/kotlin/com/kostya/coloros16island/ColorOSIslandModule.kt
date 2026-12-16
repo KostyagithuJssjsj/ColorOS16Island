@@ -64,7 +64,7 @@ class ColorOSIslandModule : XposedModule() {
 
     override fun onPackageLoaded(param: PackageLoadedParam) {
         if (param.packageName != SYSTEMUI_PKG || !param.isFirstPackage) return
-        Log.i(TAG, "ColorOS16Island v2.1 loaded in $SYSTEMUI_PKG")
+        Log.i(TAG, "ColorOS16Island loaded in $SYSTEMUI_PKG")
 
         val loader = param.defaultClassLoader
         val app = runCatching {
@@ -77,9 +77,19 @@ class ColorOSIslandModule : XposedModule() {
             return
         }
 
-        // Хукаем onCreate (без раннего Application#attach, чтобы SystemUI успел поднять сервисы)
         val appCls = runCatching { loader.loadClass(Application::class.java.name) }.getOrNull()
         if (appCls != null) {
+            runCatching {
+                val attach = appCls.getDeclaredMethod("attach", Context::class.java)
+                attach.isAccessible = true
+                hook(attach).intercept { chain ->
+                    val res = chain.proceed()
+                    (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
+                    res
+                }
+                Log.i(TAG, "Armed on Application#attach")
+            }.onFailure { Log.e(TAG, "Application#attach hook failed", it) }
+
             runCatching {
                 val onCreate = appCls.getDeclaredMethod("onCreate")
                 onCreate.isAccessible = true
@@ -88,6 +98,7 @@ class ColorOSIslandModule : XposedModule() {
                     (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
                     res
                 }
+                Log.i(TAG, "Armed on Application#onCreate")
             }.onFailure { Log.e(TAG, "Application#onCreate hook failed", it) }
         }
 
@@ -100,6 +111,7 @@ class ColorOSIslandModule : XposedModule() {
                 (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
                 res
             }
+            Log.i(TAG, "Armed on SystemUIApplication#onCreate")
         }
     }
 

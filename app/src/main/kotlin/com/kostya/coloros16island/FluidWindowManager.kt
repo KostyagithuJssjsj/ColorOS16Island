@@ -262,6 +262,8 @@ class FluidWindowManager(private val context: Context) {
             TYPE_NAVIGATION_BAR_PANEL,
             TYPE_STATUS_BAR_SUB_PANEL,
             TYPE_STATUS_BAR_ADDITIONAL
+        ,
+            2021
         )) {
             lp.type = candidateType
             val ok = runCatching {
