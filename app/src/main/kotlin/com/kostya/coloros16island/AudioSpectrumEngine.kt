@@ -30,8 +30,8 @@ class AudioSpectrumEngine(
 
     companion object {
         private const val TAG = "FluidCloud16"
-        private const val BEAT_COOLDOWN_MS = 95L
-        private const val SPARK_COOLDOWN_MS = 75L
+        private const val BEAT_COOLDOWN_MS = 280L
+        private const val SPARK_COOLDOWN_MS = 120L
         private const val REAL_FFT_STALE_MS = 1400L
     }
 
@@ -203,14 +203,14 @@ class AudioSpectrumEngine(
         }
         val energy = (energySum / 5f).coerceIn(0f, 1f)
 
-        // Детектор басового удара (кик / дроп)
+        // Строгий детектор реального бита (кик / бас-удар — без ложных срабатываний между ударами)
         val bassNow = fftNormBands[0] * 0.65f + fftNormBands[1] * 0.35f
-        val bassFlux = (bassNow - avgBass * 1.16f).coerceAtLeast(0f)
-        avgBass = avgBass * 0.84f + bassNow * 0.16f
+        val bassFlux = (bassNow - avgBass * 1.22f).coerceAtLeast(0f)
+        avgBass = avgBass * 0.86f + bassNow * 0.14f
 
         var beatImpulse = 0f
-        if (bassFlux > 0.09f && bassNow > 0.30f && (now - lastBeatMs) >= BEAT_COOLDOWN_MS) {
-            beatImpulse = (bassFlux * 2.9f).coerceIn(0.32f, 1f)
+        if (bassFlux > 0.12f && bassNow > 0.36f && (now - lastBeatMs) >= BEAT_COOLDOWN_MS) {
+            beatImpulse = (bassFlux * 2.8f).coerceIn(0.30f, 1f)
             lastBeatMs = now
         }
 
@@ -242,8 +242,8 @@ class AudioSpectrumEngine(
         fallbackPhase += 0.24f
         var beat = 0f
         if (now >= fallbackNextBeatAt) {
-            beat = (0.48f + 0.42f * abs(sin(fallbackPhase * 0.73f))).coerceIn(0.4f, 0.95f)
-            fallbackNextBeatAt = now + (430L + ((abs(sin(fallbackPhase * 1.9f)) * 120f).toLong()))
+            beat = (0.45f + 0.45f * abs(sin(fallbackPhase * 0.73f))).coerceIn(0.38f, 0.95f)
+            fallbackNextBeatAt = now + (480L + ((abs(sin(fallbackPhase * 1.9f)) * 140f).toLong()))
         }
         val spark = if (sin(fallbackPhase * 3.7f) > 0.86f) 0.55f else 0f
 

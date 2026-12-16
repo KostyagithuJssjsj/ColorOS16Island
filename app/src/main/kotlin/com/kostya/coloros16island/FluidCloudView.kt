@@ -234,24 +234,25 @@ class FluidCloudView(context: Context) : View(context) {
     private val smoothBands = FloatArray(5)
     private var targetAudioEnergy = 0f
     private var smoothAudioEnergy = 0f
-    private var ambientFiberAccum = 0f
+    private var beatSideFlip = false
     private var hasActiveFibers = false
-    private val fibers = Array(26) { FiberRay() }
-    private val tipSparks = Array(72) { TipSpark() }
-    private val tipFlashes = Array(14) { TipFlash() }
+    // Жёсткий лимит: максимум 2 луча одновременно и ТОЛЬКО в такт удару!
+    private val fibers = Array(2) { FiberRay() }
+    private val tipSparks = Array(24) { TipSpark() }
+    private val tipFlashes = Array(6) { TipFlash() }
 
     // Предвыделенные вершинные буферы для GPU-батчинга (0 аллокаций, 0 Path tessellation на 120 Гц)
-    private val bucketRayLines = Array(3) { FloatArray(26 * 3 * 4) }
+    private val bucketRayLines = Array(3) { FloatArray(2 * 3 * 4) }
     private val bucketRayCount = IntArray(3)
-    private val bucketTipPts = Array(3) { FloatArray(26 * 2) }
+    private val bucketTipPts = Array(3) { FloatArray(2 * 2) }
     private val bucketTipCount = IntArray(3)
-    private val sparkLineBuf = Array(3) { FloatArray(72 * 4) }
+    private val sparkLineBuf = Array(3) { FloatArray(24 * 4) }
     private val sparkLineCount = IntArray(3)
-    private val sparkPtBuf = Array(3) { FloatArray(72 * 2) }
+    private val sparkPtBuf = Array(3) { FloatArray(24 * 2) }
     private val sparkPtCount = IntArray(3)
-    private val sparkCoreBuf = FloatArray(72 * 2)
-    private val flashLineBuf = FloatArray(14 * 8)
-    private val flashPtBuf = FloatArray(14 * 2)
+    private val sparkCoreBuf = FloatArray(24 * 2)
+    private val flashLineBuf = FloatArray(6 * 8)
+    private val flashPtBuf = FloatArray(6 * 2)
     private val bucketColors = IntArray(3)
     private val bucketHotColors = IntArray(3)
 
@@ -394,19 +395,10 @@ class FluidCloudView(context: Context) : View(context) {
             val sourceEv = musicEv ?: dropMusicEv
             val fromDroplet = (musicEv == null && dropMusicEv != null)
 
-            if (hostRect != null && sourceEv != null) {
-                if (beatImpulse > 0.16f) {
-                    val count = if (fromDroplet) {
-                        (2 + (beatImpulse * 2f).toInt()).coerceIn(2, 4)
-                    } else {
-                        (4 + (beatImpulse * 3.5f).toInt()).coerceIn(4, 7)
-                    }
-                    spawnFiberBurst(hostRect, count, beatImpulse, isSpark = false, fromDroplet = fromDroplet)
-                }
-                if (trebleSpark > 0.18f) {
-                    val count = if (fromDroplet) 1 else (1 + (trebleSpark * 1.6f).toInt()).coerceIn(1, 2)
-                    spawnFiberBurst(hostRect, count, trebleSpark, isSpark = true, fromDroplet = fromDroplet)
-                }
+            if (hostRect != null && sourceEv != null && beatImpulse > 0.22f) {
+                // Строго в такт: 1 луч на мягкий удар, максимум 2 симметричных луча на сильный бит
+                val count = if (beatImpulse >= 0.55f) 2 else 1
+                spawnFiberBurst(hostRect, count, beatImpulse, isSpark = false, fromDroplet = fromDroplet)
             }
         }
         if (mode != FluidMode.HIDDEN) {
@@ -449,31 +441,7 @@ class FluidCloudView(context: Context) : View(context) {
         val ek = if (tgtE > smoothAudioEnergy) attackK else decayK
         smoothAudioEnergy += (tgtE - smoothAudioEnergy) * ek
 
-        // Плавный экономичный поток оптоволоконных лучей между битами
-        if (musicPlaying && cfg.showMusicFireworks && smoothAudioEnergy > 0.12f && spAlpha.value > 0.35f) {
-            val interval = (0.145f - smoothAudioEnergy * 0.070f).coerceIn(0.072f, 0.145f)
-            ambientFiberAccum += dt
-            if (ambientFiberAccum >= interval) {
-                ambientFiberAccum = 0f
-                val primaryMusic = ev?.takeIf { it.type == FluidType.MEDIA && it.isPlaying }
-                val dropMusic = if (primaryMusic == null && mode == FluidMode.COMPACT) {
-                    sec?.takeIf { it.type == FluidType.MEDIA && it.isPlaying }
-                } else null
-                val rect = if (primaryMusic != null) bodyRect else dropletRect
-                val src = primaryMusic ?: dropMusic
-                if (src != null && !rect.isEmpty) {
-                    spawnSingleFiber(
-                        rect = rect,
-                        strength = (0.35f + smoothAudioEnergy * 0.55f).coerceIn(0.3f, 0.85f),
-                        isSpark = rng.nextFloat() < 0.45f,
-                        fromDroplet = (primaryMusic == null),
-                        forcedAngleDeg = null
-                    )
-                }
-            }
-        } else {
-            ambientFiberAccum = 0f
-        }
+        // Никаких фоновых линий между битами — лучи вылетают ТОЛЬКО в такт музыке!
 
         // Плавная интерполяция окраски острова под обложку трека (или лёгкий стеклянный акцент ColorOS 17)
         val tintEv = active ?: renderEvent
@@ -639,13 +607,18 @@ class FluidCloudView(context: Context) : View(context) {
         isSpark: Boolean,
         fromDroplet: Boolean
     ) {
-        val startDeg = -12f
-        val endDeg = 192f
-        val step = (endDeg - startDeg) / max(1, count)
-        for (i in 0 until count) {
-            val baseAngle = startDeg + step * (i + 0.5f)
-            val jitter = (rng.nextFloat() - 0.5f) * step * 0.70f
-            spawnSingleFiber(rect, strength, isSpark, fromDroplet, baseAngle + jitter)
+        val clamped = count.coerceIn(1, 2)
+        if (clamped == 2) {
+            // 2 аккуратных луча в такт: слева-вниз и справа-вниз от острова
+            val rightAng = 18f + rng.nextFloat() * 46f
+            val leftAng = 116f + rng.nextFloat() * 46f
+            spawnSingleFiber(rect, strength, isSpark, fromDroplet, rightAng)
+            spawnSingleFiber(rect, strength, isSpark, fromDroplet, leftAng)
+        } else {
+            // 1 луч в такт: поочерёдно с левой и правой стороны
+            beatSideFlip = !beatSideFlip
+            val ang = if (beatSideFlip) (18f + rng.nextFloat() * 48f) else (114f + rng.nextFloat() * 48f)
+            spawnSingleFiber(rect, strength, isSpark, fromDroplet, ang)
         }
     }
 
