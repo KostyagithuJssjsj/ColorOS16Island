@@ -1156,7 +1156,7 @@ class ColorOSIslandModule : XposedModule() {
     private fun installAudioPlaybackWatcher(ctx: Context) {
         val am = ctx.getSystemService(AudioManager::class.java) ?: return
         val cb = object : AudioManager.AudioPlaybackCallback() {
-            override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+            override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
                 main.post { handleAudioPlaybackConfigs(ctx, configs) }
             }
         }

@@ -100,12 +100,12 @@ class AudioSpectrumEngine(
         releaseVisualizer()
         val ok = runCatching {
             val v = Visualizer(0)
-            v.enabled = false
+            v.setEnabled(false)
             val range = Visualizer.getCaptureSizeRange()
             val size = 256.coerceIn(range[0], range[1])
-            v.captureSize = size
+            v.setCaptureSize(size)
             runCatching {
-                v.scalingMode = Visualizer.SCALING_MODE_NORMALIZED_PLAYBACK
+                v.setScalingMode(Visualizer.SCALING_MODE_NORMALIZED_PLAYBACK)
             }
             val rate = Visualizer.getMaxCaptureRate().coerceAtMost(20_000)
             v.setDataCaptureListener(
@@ -120,7 +120,7 @@ class AudioSpectrumEngine(
                 false,
                 true
             )
-            v.enabled = true
+            v.setEnabled(true)
             visualizer = v
             realVisualizerAttached = true
             Log.i(TAG, "AudioSpectrumEngine: Visualizer(0) attached (size=$size, rate=${rate / 1000}Hz)")
@@ -136,7 +136,7 @@ class AudioSpectrumEngine(
         val v = visualizer ?: return
         visualizer = null
         realVisualizerAttached = false
-        runCatching { v.enabled = false }
+        runCatching { v.setEnabled(false) }
         runCatching { v.setDataCaptureListener(null, 0, false, false) }
         runCatching { v.release() }
     }
