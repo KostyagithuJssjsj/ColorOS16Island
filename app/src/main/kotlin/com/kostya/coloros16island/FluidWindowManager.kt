@@ -168,6 +168,16 @@ class FluidWindowManager(private val context: Context) {
             if (sent) return true
         }
 
+        if (ev.type == FluidType.HOTSPOT) {
+            return runCatching {
+                val tether = Intent("android.settings.TETHER_SETTINGS").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(tether, buildBalOptionsBundle())
+                true
+            }.getOrDefault(false)
+        }
+
         val pkg = ev.packageName ?: return false
         return runCatching {
             val launch = context.packageManager.getLaunchIntentForPackage(pkg) ?: return false

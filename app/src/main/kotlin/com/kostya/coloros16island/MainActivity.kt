@@ -54,13 +54,13 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "Fluid Cloud 16"
+            text = "Fluid Cloud 17"
             textSize = 30f
             setTextColor(textMain)
             typeface = fontBold
         })
         root.addView(TextView(this).apply {
-            text = "ColorOS 16 Global v5.1 · Салют, цвет трека и шторка (tapas)"
+            text = "ColorOS 17 v6.0 · Liquid Acrylic & Android 17 Live Updates (tapas)"
             textSize = 13.5f
             setTextColor(textSub)
             typeface = fontMed
@@ -68,16 +68,18 @@ class MainActivity : Activity() {
         })
 
         val swCard = makeCard()
-        addSwitch(swCard, "Включить Fluid Cloud", cfg.enabled) { putGlobal(FluidConfig.KEY_ENABLED, if (it) 1 else 0) }
+        addSwitch(swCard, "Включить Fluid Cloud 17", cfg.enabled) { putGlobal(FluidConfig.KEY_ENABLED, if (it) 1 else 0) }
+        addSwitch(swCard, "Liquid Acrylic (стекло, желе и блики)", cfg.liquidGlass) { putGlobal(FluidConfig.KEY_LIQUID_GLASS, if (it) 1 else 0) }
+        addSwitch(swCard, "Android 17 Live Updates и точка доступа", cfg.showLiveUpdates) { putGlobal(FluidConfig.KEY_LIVE_UPDATES, if (it) 1 else 0) }
         addSwitch(swCard, "Скрывать ВСЕ значки статус-бара", cfg.hideStatusBarIcons) { putGlobal(FluidConfig.KEY_HIDE_SB_ICONS, if (it) 1 else 0) }
-        addSwitch(swCard, "Оптоволоконный фейерверк под музыку", cfg.showMusicFireworks) { putGlobal(FluidConfig.KEY_MUSIC_FIREWORKS, if (it) 1 else 0) }
+        addSwitch(swCard, "Оптоволоконный салют (Zero-Lag GPU)", cfg.showMusicFireworks) { putGlobal(FluidConfig.KEY_MUSIC_FIREWORKS, if (it) 1 else 0) }
         addSwitch(swCard, "Всегда при любом звуке (YouTube и др.)", cfg.alwaysShowOnAudio) { putGlobal(FluidConfig.KEY_ALWAYS_AUDIO, if (it) 1 else 0) }
         addSwitch(swCard, "Скрывать системные баннеры", cfg.hideHeadsUp) { putGlobal(FluidConfig.KEY_HIDE_HEADSUP, if (it) 1 else 0) }
         addSwitch(swCard, "Звонки (Сотовые и VoIP)", cfg.showCalls) { putGlobal(FluidConfig.KEY_CALLS, if (it) 1 else 0) }
         addSwitch(swCard, "Таймер и секундомер", cfg.showTimers) { putGlobal(FluidConfig.KEY_TIMERS, if (it) 1 else 0) }
         addSwitch(swCard, "Запись экрана и диктофон", cfg.showRecording) { putGlobal(FluidConfig.KEY_RECORDING, if (it) 1 else 0) }
         addSwitch(swCard, "Навигация и загрузки", cfg.showLiveExtras) { putGlobal(FluidConfig.KEY_LIVE_EXTRAS, if (it) 1 else 0) }
-        addSwitch(swCard, "Медиаплеер", cfg.showMedia) { putGlobal(FluidConfig.KEY_MEDIA, if (it) 1 else 0) }
+        addSwitch(swCard, "Медиаплеер 2.0", cfg.showMedia) { putGlobal(FluidConfig.KEY_MEDIA, if (it) 1 else 0) }
         addSwitch(swCard, "Уведомления", cfg.showNotif) { putGlobal(FluidConfig.KEY_NOTIF, if (it) 1 else 0) }
         addSwitch(swCard, "Зарядка SuperVOOC", cfg.showCharging) { putGlobal(FluidConfig.KEY_CHARGING, if (it) 1 else 0) }
         addSwitch(swCard, "Режимы звука", cfg.showRinger) { putGlobal(FluidConfig.KEY_RINGER, if (it) 1 else 0) }
@@ -85,12 +87,17 @@ class MainActivity : Activity() {
         addSwitch(swCard, "Фонарик (быстрое выкл.)", cfg.showTorch) { putGlobal(FluidConfig.KEY_TORCH, if (it) 1 else 0) }
         root.addView(swCard)
 
-        root.addView(makeSection("БЫСТРАЯ ПРОВЕРКА"))
+        root.addView(makeSection("БЫСТРАЯ ПРОВЕРКА COLOROS 17"))
         val testCard = makeCard()
 
         testCard.addView(makeRow(
+            makeChip("🚀 Live Update (A17)") { sendTest("live_update") },
+            makeChip("📡 Точка доступа") { sendTest("hotspot") }
+        ))
+        testCard.addView(makeRow(
             makeChip("💧 Капля (2 прил.)") { sendTest("stack") },
-            makeChip("📞 Звонок") { sendTest("call") }
+            makeChip("📞 Звонок") { sendTest("call") },
+            topPad = true
         ))
         testCard.addView(makeRow(
             makeChip("⏱ Таймер") { sendTest("timer") },
@@ -99,7 +106,7 @@ class MainActivity : Activity() {
         ))
         testCard.addView(makeRow(
             makeChip("⏺ Запись") { sendTest("record") },
-            makeChip("♪ Плеер") { sendTest("media") },
+            makeChip("♪ Плеер 2.0") { sendTest("media") },
             topPad = true
         ))
         testCard.addView(makeRow(

@@ -34,8 +34,10 @@ import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Parcelable
 import android.os.SystemClock
 import android.service.notification.StatusBarNotification
 import android.telephony.TelephonyManager
@@ -60,9 +62,15 @@ class ColorOSIslandModule : XposedModule() {
         private const val HEADSUP_TTL_MS = 15_000L
         private const val MAX_MEDIA_ART_CACHE = 8
         private const val ACTION_INTERNAL_RINGER = "android.media.INTERNAL_RINGER_MODE_CHANGED_ACTION"
+        private const val ACTION_WIFI_AP_STATE_CHANGED = "android.net.wifi.WIFI_AP_STATE_CHANGED"
+        private const val EXTRA_WIFI_AP_STATE = "wifi_state"
+        private const val WIFI_AP_STATE_ENABLED = 13
         private const val CATEGORY_STOPWATCH_STR = "stopwatch"
         private const val EXTRA_CALL_PERSON_STR = "android.callPerson"
+        private const val EXTRA_REQUEST_PROMOTED_STR = "android.requestPromotedOngoing"
+        private const val EXTRA_SHORT_CRITICAL_STR = "android.shortCriticalText"
         private const val KEY_TORCH = "torch_active"
+        private const val KEY_HOTSPOT = "hotspot_active"
         private const val KEY_CALL_FALLBACK = "call_telephony_fallback"
         private val TIME_PATTERN = Regex("\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b")
     }
@@ -643,6 +651,13 @@ class ColorOSIslandModule : XposedModule() {
             return
         }
 
+        // 4b. Android 16/17 Promoted Live Updates (ProgressStyle / MetricStyle / shortCriticalText)
+        if (isAndroid17LiveUpdate(n)) {
+            if (!cfg.showLiveUpdates) return
+            publishAndroid17LiveUpdate(ctx, sbn, n)
+            return
+        }
+
         // 5. Навигация (Google Maps, Яндекс Навигатор/Карты, 2GIS)
         if (isNavigationNotification(sbn, n)) {
             if (!cfg.showLiveExtras) return
@@ -870,6 +885,137 @@ class ColorOSIslandModule : XposedModule() {
                 icon = loadNotifIcon(ctx, sbn, n),
                 openIntent = n.contentIntent,
                 persistent = true,
+                actions = extractActions(n, maxCount = 2)
+            )
+        )
+    }
+
+    private fun isAndroid17LiveUpdate(n: Notification): Boolean {
+        val extras = n.extras ?: return false
+        val template = extras.getString(Notification.EXTRA_TEMPLATE) ?: ""
+        if (template.contains("ProgressStyle", ignoreCase = true) ||
+            template.contains("MetricStyle", ignoreCase = true)
+        ) {
+            return true
+        }
+        val promotedFlag = runCatching {
+            val f = Notification::class.java.getField("FLAG_PROMOTED_ONGOING").getInt(null)
+            (n.flags and f) != 0
+        }.getOrDefault(false)
+        if (promotedFlag) return true
+
+        val requestedPromoted = extras.getBoolean(EXTRA_REQUEST_PROMOTED_STR, false)
+        val hasShortCrit = !readShortCriticalText(n).isNullOrBlank()
+        if ((requestedPromoted || hasShortCrit) && isOngoingNotif(n)) return true
+
+        val promotable = runCatching {
+            Notification::class.java.getMethod("hasPromotableCharacteristics").invoke(n) as? Boolean
+        }.getOrDefault(false)
+        return promotable && isOngoingNotif(n)
+    }
+
+    private fun readShortCriticalText(n: Notification): String? {
+        val viaApi = runCatching {
+            Notification::class.java.getMethod("getShortCriticalText").invoke(n) as? CharSequence
+        }.getOrNull()?.toString()?.takeIf { it.isNotBlank() }
+        if (viaApi != null) return viaApi
+        return n.extras?.getCharSequence(EXTRA_SHORT_CRITICAL_STR)?.toString()?.takeIf { it.isNotBlank() }
+            ?: n.extras?.getString(EXTRA_SHORT_CRITICAL_STR)?.takeIf { it.isNotBlank() }
+    }
+
+    private fun parseAndroid17Segments(n: Notification): List<FluidSegment> {
+        val extras = n.extras ?: return emptyList()
+        val out = ArrayList<FluidSegment>()
+        runCatching {
+            val raw: List<Parcelable>? = extras.getParcelableArrayList("android.progressSegments", Parcelable::class.java)
+                ?: extras.getParcelableArray("android.progressSegments", Parcelable::class.java)?.toList()
+            if (raw != null) {
+                for (item in raw) {
+                    if (item is Bundle) {
+                        val len = item.getInt("length", 0).coerceAtLeast(1)
+                        val col = item.getInt("color", 0)
+                        out.add(FluidSegment(len, if (col != 0) col else ColorOSAssets.COLOR_LIVE_MINT))
+                    } else {
+                        val len = runCatching { item.javaClass.getMethod("getLength").invoke(item) as? Int }.getOrNull() ?: 1
+                        val col = runCatching { item.javaClass.getMethod("getColor").invoke(item) as? Int }.getOrNull() ?: 0
+                        out.add(FluidSegment(len.coerceAtLeast(1), if (col != 0) col else ColorOSAssets.COLOR_LIVE_MINT))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun parseAndroid17Points(n: Notification): List<Int> {
+        val extras = n.extras ?: return emptyList()
+        val out = ArrayList<Int>()
+        runCatching {
+            val raw: List<Parcelable>? = extras.getParcelableArrayList("android.progressPoints", Parcelable::class.java)
+                ?: extras.getParcelableArray("android.progressPoints", Parcelable::class.java)?.toList()
+            if (raw != null) {
+                for (item in raw) {
+                    if (item is Bundle) {
+                        out.add(item.getInt("position", 0))
+                    } else {
+                        val pos = runCatching { item.javaClass.getMethod("getPosition").invoke(item) as? Int }.getOrNull()
+                        if (pos != null) out.add(pos)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun publishAndroid17LiveUpdate(ctx: Context, sbn: StatusBarNotification, n: Notification) {
+        val extras = n.extras ?: return
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.takeIf { it.isNotBlank() }
+            ?: appLabel(ctx, sbn.packageName)
+        val body = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim()
+            ?: extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim()
+            ?: ""
+        val shortCrit = readShortCriticalText(n) ?: ""
+        val segments = parseAndroid17Segments(n)
+        val points = parseAndroid17Points(n)
+
+        val segTotal = segments.sumOf { it.length }
+        val maxVal = when {
+            segTotal > 0 -> segTotal
+            else -> extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0).coerceAtLeast(100)
+        }
+        val curVal = extras.getInt(Notification.EXTRA_PROGRESS, 0).coerceIn(0, maxVal)
+        val pct = ((curVal * 100f) / maxVal.coerceAtLeast(1)).toInt().coerceIn(0, 100)
+
+        val accent = when {
+            n.color != 0 -> n.color or (0xFF shl 24)
+            segments.isNotEmpty() -> segments.first().color
+            else -> ColorOSAssets.COLOR_LIVE_MINT
+        }
+
+        val showChrono = extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false)
+        val countDown = extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN, false)
+        val badgeText = shortCrit.ifBlank { if (curVal > 0) "$pct%" else "" }
+
+        markNotifTaken(sbn.key)
+        windowMgr?.upsertLive(
+            FluidEvent(
+                key = sbn.key,
+                type = FluidType.LIVE_UPDATE,
+                title = title,
+                subtitle = body,
+                badge = badgeText,
+                shortCriticalText = shortCrit,
+                packageName = sbn.packageName,
+                accentColor = accent,
+                icon = loadNotifIcon(ctx, sbn, n),
+                openIntent = n.contentIntent,
+                persistent = true,
+                chronometerEnabled = showChrono && shortCrit.isBlank(),
+                chronometerCountDown = countDown,
+                chronometerBaseEpochMs = n.`when`.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                progress = curVal,
+                progressMax = maxVal,
+                progressSegments = segments,
+                progressPoints = points,
                 actions = extractActions(n, maxCount = 2)
             )
         )
@@ -1834,6 +1980,25 @@ class ColorOSIslandModule : XposedModule() {
                             if (dev != null) showBluetoothCapsule(dev)
                         }
                     }
+                    ACTION_WIFI_AP_STATE_CHANGED -> {
+                        if (!FluidConfig.current.enabled || !FluidConfig.current.showLiveUpdates) return
+                        val apState = intent.getIntExtra(EXTRA_WIFI_AP_STATE, -1)
+                        if (apState == WIFI_AP_STATE_ENABLED) {
+                            windowMgr?.upsertLive(
+                                FluidEvent(
+                                    key = KEY_HOTSPOT,
+                                    type = FluidType.HOTSPOT,
+                                    title = "Точка доступа",
+                                    subtitle = "Раздача Wi-Fi активна",
+                                    badge = "Wi-Fi",
+                                    accentColor = ColorOSAssets.COLOR_HOTSPOT_TEAL,
+                                    persistent = true
+                                )
+                            )
+                        } else if (apState == 10 || apState == 11) {
+                            windowMgr?.removeByKey(KEY_HOTSPOT)
+                        }
+                    }
                     Intent.ACTION_SCREEN_OFF -> {
                         screenOn = false
                         syncAudioSpectrumState()
@@ -1863,6 +2028,7 @@ class ColorOSIslandModule : XposedModule() {
         }
 
         val filter = IntentFilter().apply {
+            addAction(ACTION_WIFI_AP_STATE_CHANGED)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_BATTERY_CHANGED)
@@ -2184,6 +2350,51 @@ class ColorOSIslandModule : XposedModule() {
                     )
                 )
             }
+            "live_update" -> {
+                windowMgr?.upsertLive(
+                    FluidEvent(
+                        key = "demo_live_update",
+                        type = FluidType.LIVE_UPDATE,
+                        title = "Яндекс Такси · В пути",
+                        subtitle = "Kia K5 · A777AA · Прибудет через 3 мин",
+                        badge = "3 мин",
+                        shortCriticalText = "3 мин",
+                        packageName = ColorOSAssets.MODULE_PKG,
+                        accentColor = ColorOSAssets.COLOR_LIVE_MINT,
+                        persistent = true,
+                        progress = 68,
+                        progressMax = 100,
+                        progressSegments = listOf(
+                            FluidSegment(35, ColorOSAssets.COLOR_LIVE_MINT),
+                            FluidSegment(40, ColorOSAssets.COLOR_RING_ACCENT),
+                            FluidSegment(25, ColorOSAssets.COLOR_TIMER_ORANGE)
+                        ),
+                        progressPoints = listOf(35, 75),
+                        actions = listOf(
+                            FluidAction("Позвонить", style = 1, customActionId = "demo_toggle_pause"),
+                            FluidAction("Скрыть", style = 0, customActionId = "demo_dismiss")
+                        )
+                    )
+                )
+            }
+            "hotspot" -> {
+                windowMgr?.upsertLive(
+                    FluidEvent(
+                        key = KEY_HOTSPOT,
+                        type = FluidType.HOTSPOT,
+                        title = "Точка доступа",
+                        subtitle = "5 ГГц · 2 устройства подключено",
+                        badge = "2 устр.",
+                        connectedDevices = 2,
+                        packageName = ColorOSAssets.MODULE_PKG,
+                        accentColor = ColorOSAssets.COLOR_HOTSPOT_TEAL,
+                        persistent = true,
+                        actions = listOf(
+                            FluidAction("Отключить", style = 2, customActionId = "demo_dismiss")
+                        )
+                    )
+                )
+            }
             "clear" -> {
                 clearMedia()
                 windowMgr?.clearAll()
@@ -2194,8 +2405,8 @@ class ColorOSIslandModule : XposedModule() {
                     FluidEvent(
                         key = "test_notif_${System.currentTimeMillis()}",
                         type = FluidType.NOTIFICATION,
-                        title = "Telegram",
-                        subtitle = "Fluid Cloud v5.0: живой бит-эквалайзер, оптоволокно и остров при любом звуке!",
+                        title = "Fluid Cloud 17",
+                        subtitle = "ColorOS 17 Liquid Acrylic, Android 17 Live Updates и 120 Гц салют без лагов!",
                         packageName = ColorOSAssets.MODULE_PKG,
                         icon = ic,
                         ttlMs = 5000L

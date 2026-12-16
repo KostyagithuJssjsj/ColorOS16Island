@@ -8,9 +8,11 @@ enum class FluidType(val priority: Int) {
     CALL(100),
     RECORDING(80),
     TIMER(70),
+    LIVE_UPDATE(65),
     NAVIGATION(60),
     PROGRESS(50),
     MEDIA(40),
+    HOTSPOT(25),
     TORCH(20),
     NOTIFICATION(10),
     CHARGING(10),
@@ -30,6 +32,11 @@ data class FluidAction(
     /** 0 = neutral glass, 1 = positive green, 2 = destructive red, 3 = warm amber */
     val style: Int = 0,
     val customActionId: String? = null
+)
+
+data class FluidSegment(
+    val length: Int,
+    val color: Int
 )
 
 data class FluidEvent(
@@ -58,9 +65,13 @@ data class FluidEvent(
     val isIncomingCall: Boolean = false,
     val isStopwatch: Boolean = false,
     val isPaused: Boolean = false,
-    // Прогресс (загрузки / Bluetooth батарея)
+    // Прогресс (загрузки / Bluetooth батарея / Android 17 Live Updates)
     val progress: Int = 0,
     val progressMax: Int = 0,
+    val shortCriticalText: String = "",
+    val progressSegments: List<FluidSegment> = emptyList(),
+    val progressPoints: List<Int> = emptyList(),
+    val connectedDevices: Int = 0,
     // Реальные интерактивные кнопки действий в раскрытой карточке
     val actions: List<FluidAction> = emptyList()
 )

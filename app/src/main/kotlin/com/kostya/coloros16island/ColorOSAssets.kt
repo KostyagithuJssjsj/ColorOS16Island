@@ -27,6 +27,8 @@ object ColorOSAssets {
     const val COLOR_NAVI_BLUE = 0xFF3B82F6.toInt()
     const val COLOR_TORCH_AMBER = 0xFFFFD60A.toInt()
     const val COLOR_BT_BLUE = 0xFF0A84FF.toInt()
+    const val COLOR_LIVE_MINT = 0xFF00E5A0.toInt()
+    const val COLOR_HOTSPOT_TEAL = 0xFF2DD4BF.toInt()
 
     @Volatile var sansRegular: Typeface = Typeface.SANS_SERIF
     @Volatile var sansMedium: Typeface = Typeface.create(Typeface.SANS_SERIF, 500, false)
@@ -100,9 +102,11 @@ object ColorOSAssets {
 data class FluidConfig(
     val enabled: Boolean = true,
     val hideHeadsUp: Boolean = true,
-    val hideStatusBarIcons: Boolean = true, // Скрывать все значки статус-бара пока открыт остров
-    val showMusicFireworks: Boolean = true, // Оптоволоконный фейерверк в такт музыке
+    val hideStatusBarIcons: Boolean = true, // Скрывать все значки статус-бара и шторки пока открыт остров
+    val liquidGlass: Boolean = true,        // ColorOS 17 Liquid Acrylic (стекло, блики, желе-физика и контурное свечение)
+    val showMusicFireworks: Boolean = true, // Оптоволоконный фейерверк со взрывами (zero-lag batch GPU)
     val alwaysShowOnAudio: Boolean = true,  // Показывать остров при любом звуке (даже не сворачивая YouTube)
+    val showLiveUpdates: Boolean = true,    // Android 17 Live Updates (ProgressStyle/MetricStyle) + точка доступа
     val showCalls: Boolean = true,
     val showTimers: Boolean = true,
     val showRecording: Boolean = true,
@@ -114,14 +118,16 @@ data class FluidConfig(
     val showBluetooth: Boolean = true,
     val showTorch: Boolean = true,
     val centerYPx: Int = 52,   // Точный центр выреза камеры tapas (51.75px)
-    val pillHeightPx: Int = 74 // Компактная высота капсулы ColorOS 16
+    val pillHeightPx: Int = 74 // Компактная высота капсулы ColorOS 17
 ) {
     companion object {
         const val KEY_ENABLED = "cos16_island_enabled"
         const val KEY_HIDE_HEADSUP = "cos16_island_hide_headsup"
         const val KEY_HIDE_SB_ICONS = "cos16_island_hide_sb_icons"
+        const val KEY_LIQUID_GLASS = "cos17_island_liquid_glass"
         const val KEY_MUSIC_FIREWORKS = "cos16_island_fireworks"
         const val KEY_ALWAYS_AUDIO = "cos16_island_always_audio"
+        const val KEY_LIVE_UPDATES = "cos17_island_live_updates"
         const val KEY_CALLS = "cos16_island_calls"
         const val KEY_TIMERS = "cos16_island_timers"
         const val KEY_RECORDING = "cos16_island_recording"
@@ -143,8 +149,10 @@ data class FluidConfig(
                 enabled = Settings.Global.getInt(cr, KEY_ENABLED, 1) == 1,
                 hideHeadsUp = Settings.Global.getInt(cr, KEY_HIDE_HEADSUP, 1) == 1,
                 hideStatusBarIcons = Settings.Global.getInt(cr, KEY_HIDE_SB_ICONS, 1) == 1,
+                liquidGlass = Settings.Global.getInt(cr, KEY_LIQUID_GLASS, 1) == 1,
                 showMusicFireworks = Settings.Global.getInt(cr, KEY_MUSIC_FIREWORKS, 1) == 1,
                 alwaysShowOnAudio = Settings.Global.getInt(cr, KEY_ALWAYS_AUDIO, 1) == 1,
+                showLiveUpdates = Settings.Global.getInt(cr, KEY_LIVE_UPDATES, 1) == 1,
                 showCalls = Settings.Global.getInt(cr, KEY_CALLS, 1) == 1,
                 showTimers = Settings.Global.getInt(cr, KEY_TIMERS, 1) == 1,
                 showRecording = Settings.Global.getInt(cr, KEY_RECORDING, 1) == 1,
