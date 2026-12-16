@@ -105,7 +105,7 @@ class AudioSpectrumEngine(
             val size = 256.coerceIn(range[0], range[1])
             v.setCaptureSize(size)
             runCatching {
-                v.setScalingMode(Visualizer.SCALING_MODE_NORMALIZED_PLAYBACK)
+                v.setScalingMode(Visualizer.SCALING_MODE_NORMALIZED)
             }
             val rate = Visualizer.getMaxCaptureRate().coerceAtMost(20_000)
             v.setDataCaptureListener(
