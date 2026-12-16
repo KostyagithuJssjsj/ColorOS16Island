@@ -1,5 +1,8 @@
 package com.kostya.coloros16island
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Application
 import android.app.Notification
@@ -35,9 +38,14 @@ import android.os.SystemClock
 import android.service.notification.StatusBarNotification
 import android.telephony.TelephonyManager
 import android.util.Log
+import android.view.View
+import android.view.ViewTreeObserver
+import android.view.animation.DecelerateInterpolator
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
+import java.lang.ref.WeakReference
 import java.util.Locale
+import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
@@ -85,9 +93,16 @@ class ColorOSIslandModule : XposedModule() {
     private var torchCameraId: String? = null
     private var telephonyFallbackTask: Runnable? = null
 
+    // Плавное скрытие ВСЕХ значков статус-бара пока активен остров (0 перекрытий)
+    private val primaryStatusBarViews = WeakHashMap<View, ViewTreeObserver.OnPreDrawListener?>()
+    private val fallbackStatusBarViews = WeakHashMap<View, ViewTreeObserver.OnPreDrawListener?>()
+    private var sbTargetHidden = false
+    private var currentSbAlpha = 1f
+    private var sbAnimator: ValueAnimator? = null
+
     override fun onPackageLoaded(param: PackageLoadedParam) {
         if (param.packageName != SYSTEMUI_PKG || !param.isFirstPackage) return
-        Log.i(TAG, "ColorOS16Island v3.0 loaded in $SYSTEMUI_PKG")
+        Log.i(TAG, "ColorOS16Island v4.0 loaded in $SYSTEMUI_PKG")
 
         val loader = param.defaultClassLoader
         val app = runCatching {
@@ -160,6 +175,9 @@ class ColorOSIslandModule : XposedModule() {
         mgr.onCustomAction = { actionId, ev ->
             handleCustomAction(app, actionId, ev)
         }
+        mgr.onIslandVisibilityChanged = { visible ->
+            setStatusBarIconsHidden(visible)
+        }
         mgr.view.onMediaPlayPause = {
             val ctrl = activeMediaController
             val playing = currentMediaEvent?.isPlaying == true
@@ -186,6 +204,8 @@ class ColorOSIslandModule : XposedModule() {
 
         runCatching { installActivityStarterHook(loader) }
             .onFailure { Log.w(TAG, "installActivityStarterHook failed: ${it.message}") }
+        runCatching { installStatusBarHiderHooks(loader) }
+            .onFailure { Log.w(TAG, "installStatusBarHiderHooks failed: ${it.message}") }
         runCatching { installNotificationHooks(loader) }
             .onFailure { Log.e(TAG, "installNotificationHooks failed", it) }
         runCatching { installHeadsUpSuppressor(loader) }
@@ -199,7 +219,7 @@ class ColorOSIslandModule : XposedModule() {
         runCatching { registerReceivers(app) }
             .onFailure { Log.e(TAG, "registerReceivers failed", it) }
 
-        Log.i(TAG, "FluidCloud16 v3.1 booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx})")
+        Log.i(TAG, "FluidCloud16 v4.0 booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx}, hideSb=${FluidConfig.current.hideStatusBarIcons})")
     }
 
     private fun handleCustomAction(ctx: Context, actionId: String, ev: FluidEvent) {
@@ -1184,6 +1204,193 @@ class ColorOSIslandModule : XposedModule() {
         }
     }
 
+    // ── 4b. Полное скрытие ВСЕХ значков статус-бара пока виден остров ────────
+    private fun installStatusBarHiderHooks(loader: ClassLoader) {
+        var hooked = 0
+        val primaryClasses = listOf(
+            "com.android.systemui.statusbar.phone.PhoneStatusBarView",
+            "com.android.systemui.statusbar.phone.KeyguardStatusBarView"
+        )
+        for (name in primaryClasses) {
+            hooked += hookStatusBarViewClass(loader, name, isFallback = false)
+        }
+        // Резервный контейнер для новых Android 16/17 Compose статус-баров
+        hooked += hookStatusBarViewClass(
+            loader,
+            "com.android.systemui.statusbar.window.StatusBarWindowView",
+            isFallback = true
+        )
+
+        // Дополнительный захват PhoneStatusBarView через CollapsedStatusBarFragment#onViewCreated
+        val fragCls = runCatching {
+            loader.loadClass("com.android.systemui.statusbar.phone.fragment.CollapsedStatusBarFragment")
+        }.getOrNull()
+        if (fragCls != null) {
+            for (m in fragCls.declaredMethods) {
+                if (m.name == "onViewCreated" && m.parameterTypes.isNotEmpty() &&
+                    View::class.java.isAssignableFrom(m.parameterTypes[0])
+                ) {
+                    runCatching {
+                        m.isAccessible = true
+                        hook(m).intercept { chain ->
+                            val res = chain.proceed()
+                            val v = chain.args.getOrNull(0) as? View
+                            if (v != null) main.post { registerStatusBarView(v, isFallback = false) }
+                            res
+                        }
+                        hooked++
+                    }
+                }
+            }
+        }
+        Log.i(TAG, "StatusBar hider hooks attached: $hooked")
+    }
+
+    private fun hookStatusBarViewClass(loader: ClassLoader, className: String, isFallback: Boolean): Int {
+        val cls = runCatching { loader.loadClass(className) }.getOrNull() ?: return 0
+        var count = 0
+        for (ctor in cls.declaredConstructors) {
+            runCatching {
+                ctor.isAccessible = true
+                hook(ctor).intercept { chain ->
+                    val res = chain.proceed()
+                    val v = chain.thisObject as? View
+                    if (v != null) main.post { registerStatusBarView(v, isFallback) }
+                    res
+                }
+                count++
+            }
+        }
+        for (m in cls.declaredMethods) {
+            if (m.parameterTypes.isEmpty() && (m.name == "onFinishInflate" || m.name == "onAttachedToWindow")) {
+                runCatching {
+                    m.isAccessible = true
+                    hook(m).intercept { chain ->
+                        val res = chain.proceed()
+                        val v = chain.thisObject as? View
+                        if (v != null) main.post { registerStatusBarView(v, isFallback) }
+                        res
+                    }
+                    count++
+                }
+            }
+        }
+        return count
+    }
+
+    private fun registerStatusBarView(view: View, isFallback: Boolean) {
+        val map = if (isFallback) fallbackStatusBarViews else primaryStatusBarViews
+        if (!map.containsKey(view)) {
+            map[view] = null
+        }
+        // Если появились основные PhoneStatusBarView — отпускаем fallback-окно
+        if (!isFallback && fallbackStatusBarViews.isNotEmpty()) {
+            detachPreDrawListeners(fallbackStatusBarViews)
+            for (fb in fallbackStatusBarViews.keys.toList()) {
+                runCatching { fb.alpha = 1f }
+            }
+        }
+        if (sbTargetHidden || sbAnimator?.isRunning == true) {
+            ensurePreDrawGuard(view, map)
+            runCatching { view.alpha = currentSbAlpha }
+        }
+    }
+
+    private fun activeStatusBarMap(): WeakHashMap<View, ViewTreeObserver.OnPreDrawListener?> =
+        if (primaryStatusBarViews.isNotEmpty()) primaryStatusBarViews else fallbackStatusBarViews
+
+    private fun ensurePreDrawGuard(view: View, map: WeakHashMap<View, ViewTreeObserver.OnPreDrawListener?>) {
+        if (map[view] != null) return
+        val vto = view.viewTreeObserver
+        if (!vto.isAlive) return
+        val ref = WeakReference(view)
+        val listener = ViewTreeObserver.OnPreDrawListener {
+            val v = ref.get() ?: return@OnPreDrawListener true
+            if (sbTargetHidden || sbAnimator?.isRunning == true) {
+                if (abs(v.alpha - currentSbAlpha) > 0.005f) {
+                    v.alpha = currentSbAlpha
+                }
+            }
+            true
+        }
+        runCatching {
+            vto.addOnPreDrawListener(listener)
+            map[view] = listener
+        }
+    }
+
+    private fun detachPreDrawListeners(map: WeakHashMap<View, ViewTreeObserver.OnPreDrawListener?>) {
+        for ((v, l) in map.entries.toList()) {
+            if (l != null) {
+                runCatching {
+                    if (v.viewTreeObserver.isAlive) v.viewTreeObserver.removeOnPreDrawListener(l)
+                }
+                map[v] = null
+            }
+        }
+    }
+
+    private fun applyStatusBarAlpha(alpha: Float) {
+        val map = activeStatusBarMap()
+        for (v in map.keys.toList()) {
+            runCatching {
+                if (abs(v.alpha - alpha) > 0.003f) {
+                    v.alpha = alpha
+                }
+            }
+        }
+    }
+
+    private fun setStatusBarIconsHidden(islandVisible: Boolean) {
+        val hide = islandVisible && FluidConfig.current.enabled && FluidConfig.current.hideStatusBarIcons
+        main.post {
+            val map = activeStatusBarMap()
+            if (hide == sbTargetHidden && sbAnimator?.isRunning != true) {
+                if (hide) {
+                    for (v in map.keys.toList()) ensurePreDrawGuard(v, map)
+                    applyStatusBarAlpha(0f)
+                }
+                return@post
+            }
+            sbTargetHidden = hide
+            sbAnimator?.cancel()
+
+            val target = if (hide) 0f else 1f
+            if (hide) {
+                for (v in map.keys.toList()) ensurePreDrawGuard(v, map)
+            }
+
+            if (abs(currentSbAlpha - target) <= 0.005f) {
+                currentSbAlpha = target
+                applyStatusBarAlpha(target)
+                if (!hide) detachPreDrawListeners(map)
+                return@post
+            }
+
+            val anim = ValueAnimator.ofFloat(currentSbAlpha, target).apply {
+                duration = if (hide) 135L else 210L
+                interpolator = DecelerateInterpolator(1.6f)
+                addUpdateListener { va ->
+                    currentSbAlpha = va.animatedValue as Float
+                    applyStatusBarAlpha(currentSbAlpha)
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (sbAnimator === animation) sbAnimator = null
+                        if (!sbTargetHidden && currentSbAlpha >= 0.99f) {
+                            currentSbAlpha = 1f
+                            applyStatusBarAlpha(1f)
+                            detachPreDrawListeners(primaryStatusBarViews)
+                            detachPreDrawListeners(fallbackStatusBarViews)
+                        }
+                    }
+                })
+            }
+            sbAnimator = anim
+            anim.start()
+        }
+    }
+
     // ── 5. Нативный Фонарик (CameraManager.TorchCallback) ────────────────────
     private fun installTorchWatcher(ctx: Context) {
         val cm = ctx.getSystemService(CameraManager::class.java) ?: return
@@ -1566,6 +1773,41 @@ class ColorOSIslandModule : XposedModule() {
             }
             "charge" -> showChargingCapsule(ctx)
             "ringer" -> showRingerCapsule(AudioManager.RINGER_MODE_VIBRATE)
+            "stack" -> {
+                val mediaEv = FluidEvent(
+                    key = "media_active",
+                    type = FluidType.MEDIA,
+                    title = "Midnight City",
+                    subtitle = "M83",
+                    packageName = ColorOSAssets.MODULE_PKG,
+                    accentColor = Color.parseColor("#38BDF8"),
+                    isPlaying = true,
+                    positionMs = 82_000L,
+                    durationMs = 243_000L,
+                    persistent = true
+                )
+                currentMediaEvent = mediaEv
+                windowMgr?.updateMedia(mediaEv)
+                windowMgr?.upsertLive(
+                    FluidEvent(
+                        key = "demo_timer",
+                        type = FluidType.TIMER,
+                        title = "Таймер",
+                        subtitle = "Тапни по капле справа чтобы сменить",
+                        packageName = ColorOSAssets.MODULE_PKG,
+                        accentColor = ColorOSAssets.COLOR_TIMER_ORANGE,
+                        persistent = true,
+                        chronometerEnabled = true,
+                        chronometerCountDown = true,
+                        chronometerBaseEpochMs = now + 185_000L,
+                        isStopwatch = false,
+                        actions = listOf(
+                            FluidAction("Пауза", style = 3, customActionId = "demo_toggle_pause"),
+                            FluidAction("Стоп", style = 2, customActionId = "demo_dismiss")
+                        )
+                    )
+                )
+            }
             "clear" -> {
                 clearMedia()
                 windowMgr?.clearAll()
@@ -1577,7 +1819,7 @@ class ColorOSIslandModule : XposedModule() {
                         key = "test_notif_${System.currentTimeMillis()}",
                         type = FluidType.NOTIFICATION,
                         title = "Telegram",
-                        subtitle = "Fluid Cloud v3.0: звонки, таймеры, секундомер, запись экрана и фонарик!",
+                        subtitle = "Fluid Cloud v4.0: живая капля, стек приложений и чистое скрытие статус-бара!",
                         packageName = ColorOSAssets.MODULE_PKG,
                         icon = ic,
                         ttlMs = 5000L

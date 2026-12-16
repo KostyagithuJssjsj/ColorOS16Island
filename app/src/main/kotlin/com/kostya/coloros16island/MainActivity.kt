@@ -60,7 +60,7 @@ class MainActivity : Activity() {
             typeface = fontBold
         })
         root.addView(TextView(this).apply {
-            text = "ColorOS 16 Global v3.1 · Live Activities (tapas)"
+            text = "ColorOS 16 Global v4.0 · Живая капля и стек (tapas)"
             textSize = 13.5f
             setTextColor(textSub)
             typeface = fontMed
@@ -69,6 +69,7 @@ class MainActivity : Activity() {
 
         val swCard = makeCard()
         addSwitch(swCard, "Включить Fluid Cloud", cfg.enabled) { putGlobal(FluidConfig.KEY_ENABLED, if (it) 1 else 0) }
+        addSwitch(swCard, "Скрывать ВСЕ значки статус-бара", cfg.hideStatusBarIcons) { putGlobal(FluidConfig.KEY_HIDE_SB_ICONS, if (it) 1 else 0) }
         addSwitch(swCard, "Скрывать системные баннеры", cfg.hideHeadsUp) { putGlobal(FluidConfig.KEY_HIDE_HEADSUP, if (it) 1 else 0) }
         addSwitch(swCard, "Звонки (Сотовые и VoIP)", cfg.showCalls) { putGlobal(FluidConfig.KEY_CALLS, if (it) 1 else 0) }
         addSwitch(swCard, "Таймер и секундомер", cfg.showTimers) { putGlobal(FluidConfig.KEY_TIMERS, if (it) 1 else 0) }
@@ -86,31 +87,32 @@ class MainActivity : Activity() {
         val testCard = makeCard()
 
         testCard.addView(makeRow(
-            makeChip("📞 Звонок") { sendTest("call") },
-            makeChip("⏱ Таймер") { sendTest("timer") }
+            makeChip("💧 Капля (2 прил.)") { sendTest("stack") },
+            makeChip("📞 Звонок") { sendTest("call") }
         ))
         testCard.addView(makeRow(
+            makeChip("⏱ Таймер") { sendTest("timer") },
             makeChip("⏲ Секундомер") { sendTest("stopwatch") },
-            makeChip("⏺ Запись") { sendTest("record") },
             topPad = true
         ))
         testCard.addView(makeRow(
-            makeChip("💬 Уведомление") { sendTest("notif") },
+            makeChip("⏺ Запись") { sendTest("record") },
             makeChip("♪ Плеер") { sendTest("media") },
             topPad = true
         ))
         testCard.addView(makeRow(
+            makeChip("💬 Уведомление") { sendTest("notif") },
             makeChip("⚡ Зарядка") { sendTest("charge") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
             makeChip("🎧 Bluetooth") { sendTest("bt") },
-            topPad = true
-        ))
-        testCard.addView(makeRow(
             makeChip("🔔 Звук") { sendTest("ringer") },
-            makeChip("Скрыть Остров") { sendTest("clear") },
             topPad = true
         ))
         testCard.addView(makeRow(
-            makeChip("↻ Перезапустить SystemUI (Root)") { restartSystemUiRoot() },
+            makeChip("Скрыть Остров") { sendTest("clear") },
+            makeChip("↻ SystemUI (Root)") { restartSystemUiRoot() },
             topPad = true
         ))
         root.addView(testCard)

@@ -11,8 +11,8 @@ android {
         applicationId = "com.kostya.coloros16island"
         minSdk = 33
         targetSdk = 35
-        versionCode = 4
-        versionName = "3.1.0"
+        versionCode = 5
+        versionName = "4.0.0"
     }
 
     buildTypes {

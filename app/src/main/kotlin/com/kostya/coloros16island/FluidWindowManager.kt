@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -26,7 +27,13 @@ class FluidWindowManager(private val context: Context) {
         private const val PRIVATE_FLAG_TRUSTED_OVERLAY = 0x20000000
         private const val BAL_ALLOW_ALWAYS_API36 = 3
         private const val FULLSCREEN_DEBOUNCE_MS = 90L
+        private const val MAX_TRANSIENT_STACK = 3
     }
+
+    private data class TimedTransient(
+        val event: FluidEvent,
+        var expiresAtMs: Long
+    )
 
     private val wm = context.getSystemService(WindowManager::class.java)
     private val main = Handler(Looper.getMainLooper())
@@ -34,16 +41,20 @@ class FluidWindowManager(private val context: Context) {
 
     var onStartPendingIntentViaSystemUI: ((PendingIntent) -> Boolean)? = null
     var onCustomAction: ((actionId: String, event: FluidEvent) -> Unit)? = null
+    var onIslandVisibilityChanged: ((visible: Boolean) -> Unit)? = null
 
     private var params: WindowManager.LayoutParams? = null
     private var attached = false
     private var fullscreenHidden = false
     private var pendingFullscreenTask: Runnable? = null
+    private var lastReportedVisible = false
 
     // Единый стек живых активностей (Звонок, Запись, Таймер/Секундомер, Навигация, Загрузка, Медиа, Фонарик)
     private val liveActivities = LinkedHashMap<String, FluidEvent>()
     private var pinnedLiveKey: String? = null
-    private var transientEvent: FluidEvent? = null
+
+    // Стек временных уведомлений / зарядки / BT (позволяет даже 2 уведомлениям стакаться в каплю!)
+    private val transientStack = ArrayList<TimedTransient>()
     private var ttlRunnable: Runnable? = null
 
     init {
@@ -55,11 +66,14 @@ class FluidWindowManager(private val context: Context) {
                 main.post { updateWindowBounds(w, h, watchOutside, touchable) }
             }
         }
+        view.onVisibilityActiveChanged = { active ->
+            reportVisibility(active)
+        }
         view.onOpenEvent = { ev ->
             val launched = launchEvent(ev)
             Log.i(TAG, "onOpenEvent key=${ev.key} type=${ev.type} pkg=${ev.packageName} launched=$launched")
             if (!ev.persistent) {
-                dismissTransient()
+                dismissTransientByKey(ev.key)
             } else {
                 view.setExpanded(false)
             }
@@ -68,23 +82,29 @@ class FluidWindowManager(private val context: Context) {
             val ok = executeAction(ev, action)
             Log.i(TAG, "onTriggerAction key=${ev.key} label=${action.label} ok=$ok")
             if (!ev.persistent) {
-                dismissTransient()
+                dismissTransientByKey(ev.key)
             } else if (action.style == 2 || action.customActionId != null) {
                 view.setExpanded(false)
             }
         }
         view.onDismissEvent = { ev ->
-            if (transientEvent?.key == ev.key) {
-                dismissTransient()
-            } else {
-                liveActivities.remove(ev.key)
-                if (pinnedLiveKey == ev.key) pinnedLiveKey = null
-                renderTopEvent(allowExpandIncoming = false)
-            }
+            dismissByKeyInternal(ev.key)
         }
         view.onCycleLiveActivity = { delta ->
-            cycleLiveActivity(delta)
+            cycleStack(delta)
         }
+        view.onSwapSecondary = {
+            swapWithSecondary()
+        }
+        view.onSelectStacked = { key ->
+            selectStackedByKey(key)
+        }
+    }
+
+    private fun reportVisibility(visible: Boolean) {
+        if (lastReportedVisible == visible) return
+        lastReportedVisible = visible
+        onIslandVisibilityChanged?.invoke(visible)
     }
 
     @SuppressLint("WrongConstant")
@@ -165,79 +185,190 @@ class FluidWindowManager(private val context: Context) {
     private fun pickTopLive(): FluidEvent? {
         val list = orderedLiveList()
         if (list.isEmpty()) return null
-        // Входящий или активный звонок всегда имеет высший приоритет
-        val top = list.first()
-        if (top.type == FluidType.CALL) {
-            pinnedLiveKey = top.key
-            return top
+        // Только ВХОДЯЩИЙ (звенящий) звонок принудительно перехватывает главный слот;
+        // во время уже принятого разговора пользователь может свободно переключаться на каплю!
+        val incomingCall = list.firstOrNull { it.type == FluidType.CALL && it.isIncomingCall }
+        if (incomingCall != null) {
+            pinnedLiveKey = incomingCall.key
+            return incomingCall
         }
         val pinned = pinnedLiveKey?.let { liveActivities[it] }
-        return pinned ?: top
+        return pinned ?: list.first()
     }
 
-    private fun renderTopEvent(allowExpandIncoming: Boolean = false) {
-        if (!FluidConfig.current.enabled) {
-            view.setLiveActivityMeta(0, 0)
-            view.bind(null)
-            return
+    private fun pruneExpiredTransients() {
+        if (transientStack.isEmpty()) return
+        val now = SystemClock.elapsedRealtime()
+        val expandedKey = if (view.currentMode() == FluidMode.EXPANDED) view.currentEvent()?.key else null
+        val it = transientStack.iterator()
+        while (it.hasNext()) {
+            val item = it.next()
+            if (item.expiresAtMs <= now) {
+                if (item.event.key == expandedKey) {
+                    item.expiresAtMs = now + 6000L
+                } else {
+                    it.remove()
+                }
+            }
         }
+    }
 
-        val list = orderedLiveList()
+    private fun rescheduleTransientTicker() {
+        cancelTtl()
+        if (transientStack.isEmpty()) return
+        val now = SystemClock.elapsedRealtime()
+        val nextExpiry = transientStack.minOf { it.expiresAtMs }
+        val delay = (nextExpiry - now).coerceAtLeast(150L)
+        val task = Runnable {
+            ttlRunnable = null
+            pruneExpiredTransients()
+            renderTopEvent(allowExpandIncoming = false)
+            rescheduleTransientTicker()
+        }
+        ttlRunnable = task
+        main.postDelayed(task, delay)
+    }
+
+    /** Собирает полный упорядоченный стек активных событий (primary + капля + остальные для свитчера). */
+    private fun buildDisplayStack(): List<FluidEvent> {
+        pruneExpiredTransients()
+        val live = orderedLiveList()
         val topLive = pickTopLive()
-        val activeCall = topLive?.takeIf { it.type == FluidType.CALL }
+        val incomingCall = live.firstOrNull { it.type == FluidType.CALL && it.isIncomingCall }
 
-        // В фуллскрине скрываем обычные активности, но входящий звонок показываем всегда
-        if (fullscreenHidden && activeCall == null) {
-            view.setLiveActivityMeta(0, 0)
+        val out = ArrayList<FluidEvent>(live.size + transientStack.size)
+        val seen = HashSet<String>()
+
+        fun addUnique(ev: FluidEvent?) {
+            if (ev != null && seen.add(ev.key)) out.add(ev)
+        }
+
+        if (incomingCall != null) {
+            addUnique(incomingCall)
+            for (ev in live) addUnique(ev)
+            for (t in transientStack) addUnique(t.event)
+        } else {
+            // Актуальные временные события идут первыми, а живая активность уходит в каплю!
+            for (t in transientStack) addUnique(t.event)
+            addUnique(topLive)
+            for (ev in live) addUnique(ev)
+        }
+        return out
+    }
+
+    private fun renderTopEvent(allowExpandIncoming: Boolean = false, keepExpanded: Boolean = false) {
+        if (!FluidConfig.current.enabled) {
+            view.setStackState(null, emptyList(), 0, 0)
             view.bind(null)
             return
         }
 
-        val target: FluidEvent? = when {
-            activeCall != null && activeCall.isIncomingCall -> activeCall
-            transientEvent != null -> transientEvent
-            else -> topLive
-        }
+        val stack = buildDisplayStack()
+        val incomingCall = stack.firstOrNull { it.type == FluidType.CALL && it.isIncomingCall }
 
-        if (target == null) {
-            view.setLiveActivityMeta(0, 0)
+        // В полноэкранном видео скрываем обычные активности, но входящий звонок показываем всегда
+        if (fullscreenHidden && incomingCall == null) {
+            view.setStackState(null, emptyList(), 0, 0)
             view.bind(null)
             return
         }
+
+        if (stack.isEmpty()) {
+            view.setStackState(null, emptyList(), 0, 0)
+            view.bind(null)
+            return
+        }
+
+        val target = stack[0]
+        val others = if (stack.size > 1) stack.subList(1, stack.size) else emptyList()
+        val secondary = others.firstOrNull()
 
         ensureAttached()
-        val liveIdx = if (transientEvent == null && list.size > 1) {
-            list.indexOfFirst { it.key == target.key }.coerceAtLeast(0)
+        val liveList = orderedLiveList()
+        val liveIdx = if (transientStack.isEmpty() && liveList.size > 1) {
+            liveList.indexOfFirst { it.key == target.key }.coerceAtLeast(0)
         } else 0
-        view.setLiveActivityMeta(if (transientEvent == null) list.size else 0, liveIdx)
+        view.setStackState(secondary, others, stack.size, liveIdx)
 
         val cur = view.currentEvent()
-        if (cur != null && cur.key == target.key && view.currentMode() != FluidMode.HIDDEN) {
+        val curMode = view.currentMode()
+        if (cur != null && cur.key == target.key && curMode != FluidMode.HIDDEN) {
             val wasIncoming = cur.type == FluidType.CALL && cur.isIncomingCall
             val nowAnswered = target.type == FluidType.CALL && !target.isIncomingCall
             view.updateInPlace(target)
-            // Как только ответили на входящий звонок — автоматически сворачиваем в компактную капсулу
-            if (wasIncoming && nowAnswered && view.currentMode() == FluidMode.EXPANDED) {
+            if (wasIncoming && nowAnswered && curMode == FluidMode.EXPANDED) {
                 view.setExpanded(false)
             }
         } else {
-            val autoExpand = allowExpandIncoming && target.type == FluidType.CALL && target.isIncomingCall && target.actions.isNotEmpty()
+            val autoExpand = keepExpanded ||
+                (allowExpandIncoming && target.type == FluidType.CALL && target.isIncomingCall && target.actions.isNotEmpty())
             view.bind(target, expand = autoExpand)
         }
     }
 
-    private fun cycleLiveActivity(delta: Int) {
-        if (transientEvent != null) {
-            dismissTransient()
+    private fun swapWithSecondary() {
+        val stack = buildDisplayStack()
+        if (stack.size < 2) return
+        val sec = stack[1]
+        selectStackedByKey(sec.key, keepExpanded = (view.currentMode() == FluidMode.EXPANDED))
+    }
+
+    private fun selectStackedByKey(key: String, keepExpanded: Boolean = (view.currentMode() == FluidMode.EXPANDED)) {
+        val now = SystemClock.elapsedRealtime()
+        val tIdx = transientStack.indexOfFirst { it.event.key == key }
+        if (tIdx >= 0) {
+            val item = transientStack.removeAt(tIdx)
+            item.expiresAtMs = now + item.event.ttlMs.coerceAtLeast(4500L)
+            transientStack.add(0, item)
+            rescheduleTransientTicker()
+            renderTopEvent(allowExpandIncoming = false, keepExpanded = keepExpanded)
             return
         }
-        val list = orderedLiveList()
-        if (list.size < 2) return
+
+        if (liveActivities.containsKey(key)) {
+            // Если пользователь тапнул по капле живой активности пока висело временное уведомление —
+            // мягко переносим живую активность на главный экран, а временное уведомление убираем из топа
+            if (transientStack.isNotEmpty()) {
+                transientStack.clear()
+                cancelTtl()
+            }
+            pinnedLiveKey = key
+            renderTopEvent(allowExpandIncoming = false, keepExpanded = keepExpanded)
+        }
+    }
+
+    private fun cycleStack(delta: Int) {
+        val stack = buildDisplayStack()
+        if (stack.size < 2) {
+            if (transientStack.isNotEmpty()) dismissTransientByKey(transientStack[0].event.key)
+            return
+        }
         val curKey = view.currentEvent()?.key
-        val curIdx = list.indexOfFirst { it.key == curKey }.coerceAtLeast(0)
-        val nextIdx = (curIdx + delta + list.size) % list.size
-        pinnedLiveKey = list[nextIdx].key
-        renderTopEvent(allowExpandIncoming = false)
+        val curIdx = stack.indexOfFirst { it.key == curKey }.coerceAtLeast(0)
+        val nextIdx = (curIdx + delta + stack.size) % stack.size
+        selectStackedByKey(stack[nextIdx].key, keepExpanded = false)
+    }
+
+    private fun dismissTransientByKey(key: String) {
+        if (transientStack.removeAll { it.event.key == key }) {
+            rescheduleTransientTicker()
+            renderTopEvent(allowExpandIncoming = false)
+        }
+    }
+
+    private fun dismissByKeyInternal(key: String) {
+        var changed = false
+        if (transientStack.removeAll { it.event.key == key }) {
+            rescheduleTransientTicker()
+            changed = true
+        }
+        if (liveActivities.remove(key) != null) {
+            if (pinnedLiveKey == key) pinnedLiveKey = null
+            changed = true
+        }
+        if (changed) {
+            renderTopEvent(allowExpandIncoming = false)
+        }
     }
 
     fun applyConfig(cfg: FluidConfig) {
@@ -245,13 +376,16 @@ class FluidWindowManager(private val context: Context) {
             if (!cfg.enabled) {
                 clearAll()
             } else {
-                // Удаляем отключённые в настройках живые активности
                 liveActivities.entries.removeAll { (_, ev) -> !isTypeEnabled(ev.type, cfg) }
+                transientStack.removeAll { !isTypeEnabled(it.event.type, cfg) }
                 if (pinnedLiveKey != null && !liveActivities.containsKey(pinnedLiveKey)) {
                     pinnedLiveKey = null
                 }
                 view.applyConfig(cfg)
+                rescheduleTransientTicker()
                 renderTopEvent(allowExpandIncoming = false)
+                // Сразу обновляем состояние статус-бара если пользователь переключил тумблер
+                onIslandVisibilityChanged?.invoke(lastReportedVisible)
             }
         }
     }
@@ -278,7 +412,7 @@ class FluidWindowManager(private val context: Context) {
                 fullscreenHidden = hidden
                 if (hidden) {
                     cancelTtl()
-                    transientEvent = null
+                    transientStack.clear()
                 }
                 renderTopEvent(allowExpandIncoming = false)
             }
@@ -291,20 +425,18 @@ class FluidWindowManager(private val context: Context) {
         main.post {
             val cfg = FluidConfig.current
             if (!cfg.enabled || !isTypeEnabled(event.type, cfg) || fullscreenHidden) return@post
-            // Не перебиваем входящий звонок обычным уведомлением
             val curTop = pickTopLive()
             if (curTop != null && curTop.type == FluidType.CALL && curTop.isIncomingCall) return@post
 
-            ensureAttached()
-            transientEvent = event
-            view.setLiveActivityMeta(0, 0)
-            val cur = view.currentEvent()
-            if (cur != null && cur.key == event.key && view.currentMode() != FluidMode.HIDDEN) {
-                view.updateInPlace(event)
-            } else {
-                view.bind(event, expand = false)
+            val now = SystemClock.elapsedRealtime()
+            val exp = now + event.ttlMs.coerceAtLeast(1800L)
+            transientStack.removeAll { it.event.key == event.key }
+            transientStack.add(0, TimedTransient(event.copy(persistent = false), exp))
+            while (transientStack.size > MAX_TRANSIENT_STACK) {
+                transientStack.removeAt(transientStack.lastIndex)
             }
-            scheduleTtl(event.ttlMs)
+            rescheduleTransientTicker()
+            renderTopEvent(allowExpandIncoming = false)
         }
     }
 
@@ -316,7 +448,6 @@ class FluidWindowManager(private val context: Context) {
             val prev = liveActivities[event.key]
             liveActivities[event.key] = event.copy(persistent = true)
 
-            // Новая высокоприоритетная активность (звонок, таймер, запись) автоматически выходит на передний план
             if (isNew) {
                 val curPinned = pinnedLiveKey?.let { liveActivities[it] }
                 if (curPinned == null || event.type.priority >= curPinned.type.priority) {
@@ -326,13 +457,14 @@ class FluidWindowManager(private val context: Context) {
                 pinnedLiveKey = event.key
             }
 
-            // Если пришёл звонок — сразу закрываем временный баннер
             if (event.type == FluidType.CALL) {
                 cancelTtl()
-                transientEvent = null
+                transientStack.clear()
             }
 
-            renderTopEvent(allowExpandIncoming = isNew || (event.type == FluidType.CALL && event.isIncomingCall && prev?.isIncomingCall != true))
+            renderTopEvent(
+                allowExpandIncoming = isNew || (event.type == FluidType.CALL && event.isIncomingCall && prev?.isIncomingCall != true)
+            )
         }
     }
 
@@ -346,19 +478,7 @@ class FluidWindowManager(private val context: Context) {
 
     fun removeByKey(key: String) {
         main.post {
-            var changed = false
-            if (transientEvent?.key == key) {
-                cancelTtl()
-                transientEvent = null
-                changed = true
-            }
-            if (liveActivities.remove(key) != null) {
-                if (pinnedLiveKey == key) pinnedLiveKey = null
-                changed = true
-            }
-            if (changed) {
-                renderTopEvent(allowExpandIncoming = false)
-            }
+            dismissByKeyInternal(key)
         }
     }
 
@@ -367,31 +487,12 @@ class FluidWindowManager(private val context: Context) {
     fun clearAll() {
         main.post {
             cancelTtl()
-            transientEvent = null
+            transientStack.clear()
             liveActivities.clear()
             pinnedLiveKey = null
-            view.setLiveActivityMeta(0, 0)
+            view.setStackState(null, emptyList(), 0, 0)
             view.bind(null)
         }
-    }
-
-    private fun dismissTransient() {
-        cancelTtl()
-        transientEvent = null
-        renderTopEvent(allowExpandIncoming = false)
-    }
-
-    private fun scheduleTtl(ttlMs: Long) {
-        cancelTtl()
-        val task = Runnable {
-            if (view.currentMode() == FluidMode.EXPANDED) {
-                scheduleTtl(8000L)
-            } else {
-                dismissTransient()
-            }
-        }
-        ttlRunnable = task
-        main.postDelayed(task, ttlMs.coerceAtLeast(1500L))
     }
 
     private fun cancelTtl() {
