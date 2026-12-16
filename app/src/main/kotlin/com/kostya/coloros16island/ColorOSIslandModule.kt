@@ -2,6 +2,7 @@ package com.kostya.coloros16island
 
 import android.app.Application
 import android.app.Notification
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -28,6 +29,7 @@ import android.service.notification.StatusBarNotification
 import android.util.Log
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
@@ -36,6 +38,8 @@ class ColorOSIslandModule : XposedModule() {
     companion object {
         private const val TAG = "FluidCloud16"
         private const val SYSTEMUI_PKG = "com.android.systemui"
+        private const val HEADSUP_TTL_MS = 15_000L
+        private const val MAX_MEDIA_ART_CACHE = 8
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -43,10 +47,12 @@ class ColorOSIslandModule : XposedModule() {
     private var initialized = false
     private var sysCtx: Context? = null
     private var windowMgr: FluidWindowManager? = null
+    @Volatile private var activityStarter: Any? = null
 
     private val takenNotifKeys = LinkedHashMap<String, Long>(256, 0.75f, true)
     private val recentNotifs = HashMap<String, Long>()
-    private val notifMediaArtByPkg = HashMap<String, Bitmap>()
+    private val notifMediaArtByPkg = LinkedHashMap<String, Bitmap>(16, 0.75f, true)
+    private val chargingRefreshTasks = ArrayList<Runnable>()
 
     private var activeMediaController: MediaController? = null
     private var activeMediaCallback: MediaController.Callback? = null
@@ -55,11 +61,10 @@ class ColorOSIslandModule : XposedModule() {
     private var lastArtUri: String? = null
     private var cachedUriArt: Bitmap? = null
     private var lastRingerMode = -1
-    private val chargingRefreshTasks = ArrayList<Runnable>()
 
     override fun onPackageLoaded(param: PackageLoadedParam) {
         if (param.packageName != SYSTEMUI_PKG || !param.isFirstPackage) return
-        Log.i(TAG, "ColorOS16Island loaded in $SYSTEMUI_PKG")
+        Log.i(TAG, "ColorOS16Island v2.1 loaded in $SYSTEMUI_PKG")
 
         val loader = param.defaultClassLoader
         val app = runCatching {
@@ -72,19 +77,9 @@ class ColorOSIslandModule : XposedModule() {
             return
         }
 
+        // Хукаем onCreate (без раннего Application#attach, чтобы SystemUI успел поднять сервисы)
         val appCls = runCatching { loader.loadClass(Application::class.java.name) }.getOrNull()
         if (appCls != null) {
-            runCatching {
-                val attach = appCls.getDeclaredMethod("attach", Context::class.java)
-                attach.isAccessible = true
-                hook(attach).intercept { chain ->
-                    val res = chain.proceed()
-                    (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
-                    res
-                }
-                Log.i(TAG, "Armed on Application#attach")
-            }.onFailure { Log.e(TAG, "Application#attach hook failed", it) }
-
             runCatching {
                 val onCreate = appCls.getDeclaredMethod("onCreate")
                 onCreate.isAccessible = true
@@ -93,6 +88,17 @@ class ColorOSIslandModule : XposedModule() {
                     (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
                     res
                 }
+            }.onFailure { Log.e(TAG, "Application#onCreate hook failed", it) }
+        }
+
+        runCatching {
+            val sysAppCls = loader.loadClass("com.android.systemui.SystemUIApplication")
+            val onCreate = sysAppCls.getDeclaredMethod("onCreate")
+            onCreate.isAccessible = true
+            hook(onCreate).intercept { chain ->
+                val res = chain.proceed()
+                (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
+                res
             }
         }
     }
@@ -116,6 +122,9 @@ class ColorOSIslandModule : XposedModule() {
         val mgr = FluidWindowManager(app)
         windowMgr = mgr
 
+        mgr.onStartPendingIntentViaSystemUI = { pi ->
+            startPendingIntentViaActivityStarter(pi)
+        }
         mgr.view.onMediaPlayPause = {
             val ctrl = activeMediaController
             val playing = currentMediaEvent?.isPlaying == true
@@ -140,20 +149,63 @@ class ColorOSIslandModule : XposedModule() {
             }
         }
 
-        installNotificationHooks(loader)
-        installHeadsUpSuppressor(loader)
-        installNativeMediaSessionWatcher(app)
-        installFullscreenHook(loader)
-        registerReceivers(app)
+        runCatching { installActivityStarterHook(loader) }
+            .onFailure { Log.w(TAG, "installActivityStarterHook failed: ${it.message}") }
+        runCatching { installNotificationHooks(loader) }
+            .onFailure { Log.e(TAG, "installNotificationHooks failed", it) }
+        runCatching { installHeadsUpSuppressor(loader) }
+            .onFailure { Log.e(TAG, "installHeadsUpSuppressor failed", it) }
+        runCatching { installNativeMediaSessionWatcher(app) }
+            .onFailure { Log.e(TAG, "installNativeMediaSessionWatcher failed", it) }
+        runCatching { installFullscreenHook(loader) }
+            .onFailure { Log.e(TAG, "installFullscreenHook failed", it) }
+        runCatching { registerReceivers(app) }
+            .onFailure { Log.e(TAG, "registerReceivers failed", it) }
 
-        Log.i(TAG, "FluidCloud16 v2 booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx})")
+        Log.i(TAG, "FluidCloud16 v2.1 booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx})")
+    }
+
+    // ── 0. Мост к системному ActivityStarterImpl (запуск поверх локскрина) ───
+    private fun installActivityStarterHook(loader: ClassLoader) {
+        val cls = runCatching {
+            loader.loadClass("com.android.systemui.statusbar.phone.ActivityStarterImpl")
+        }.getOrNull() ?: return
+
+        var hooked = 0
+        for (ctor in cls.declaredConstructors) {
+            runCatching {
+                ctor.isAccessible = true
+                hook(ctor).intercept { chain ->
+                    val res = chain.proceed()
+                    chain.thisObject?.let { activityStarter = it }
+                    res
+                }
+                hooked++
+            }
+        }
+        Log.i(TAG, "ActivityStarterImpl hooks attached: $hooked")
+    }
+
+    private fun startPendingIntentViaActivityStarter(pi: PendingIntent): Boolean {
+        val starter = activityStarter ?: return false
+        return runCatching {
+            val m = starter.javaClass.getMethod(
+                "startPendingIntentDismissingKeyguard",
+                PendingIntent::class.java
+            )
+            m.invoke(starter, pi)
+            Log.i(TAG, "Launched PendingIntent via SystemUI ActivityStarter")
+            true
+        }.onFailure {
+            Log.w(TAG, "ActivityStarter launch failed, falling back to BAL send: ${it.message}")
+        }.getOrDefault(false)
     }
 
     // ── 1. Уведомления + синхронная пометка для HeadsUpSuppressor ────────────
     private fun installNotificationHooks(loader: ClassLoader) {
         val classes = listOf(
             "com.android.systemui.statusbar.notification.collection.NotifCollection",
-            "com.android.systemui.statusbar.notification.collection.NotifCollection$1",
+            "com.android.systemui.statusbar.notification.collection.NotifCollection\$1",
         ).mapNotNull { runCatching { loader.loadClass(it) }.getOrNull() }
 
         var postCount = 0
@@ -167,7 +219,6 @@ class ColorOSIslandModule : XposedModule() {
                             m.isAccessible = true
                             hook(m).intercept { chain ->
                                 val sbn = chain.args.firstOrNull { it is StatusBarNotification } as? StatusBarNotification
-                                // Помечаем ДО chain.proceed(), чтобы HeadsUpManagerImpl сразу подавил дублирующий баннер
                                 if (sbn != null && isEligibleIslandNotif(sbn)) {
                                     markNotifTaken(sbn.key)
                                 }
@@ -213,21 +264,25 @@ class ColorOSIslandModule : XposedModule() {
         return true
     }
 
+    private fun putMediaArtCache(pkg: String, bmp: Bitmap) {
+        notifMediaArtByPkg[pkg] = bmp
+        while (notifMediaArtByPkg.size > MAX_MEDIA_ART_CACHE) {
+            val eldest = notifMediaArtByPkg.keys.firstOrNull() ?: break
+            notifMediaArtByPkg.remove(eldest)
+        }
+    }
+
     private fun handleNotificationPosted(sbn: StatusBarNotification) {
         val cfg = FluidConfig.current
         if (!cfg.enabled) return
         val n = sbn.notification ?: return
         val ctx = sysCtx ?: return
 
-        // Резервный перехват MediaSession.Token + кэш обложки из медиа-уведомлений
         val mediaToken = n.extras?.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java)
         if (mediaToken != null) {
             runCatching {
                 n.getLargeIcon()?.loadDrawable(ctx)?.let { d ->
-                    drawableToBitmap(d)?.let { bmp ->
-                        if (notifMediaArtByPkg.size > 16) notifMediaArtByPkg.clear()
-                        notifMediaArtByPkg[sbn.packageName] = bmp
-                    }
+                    drawableToBitmap(d)?.let { bmp -> putMediaArtCache(sbn.packageName, bmp) }
                 }
             }
             if (cfg.showMedia) {
@@ -248,7 +303,12 @@ class ColorOSIslandModule : XposedModule() {
         val now = SystemClock.elapsedRealtime()
         val prev = recentNotifs[sbn.key]
         recentNotifs[sbn.key] = now
-        if (recentNotifs.size > 128) recentNotifs.clear()
+        if (recentNotifs.size > 128) {
+            val it = recentNotifs.entries.iterator()
+            while (it.hasNext()) {
+                if (now - it.next().value > 5000L) it.remove()
+            }
+        }
         if (prev != null && now - prev < 450L) return
 
         val extras = n.extras
@@ -270,6 +330,7 @@ class ColorOSIslandModule : XposedModule() {
                 type = FluidType.NOTIFICATION,
                 title = title,
                 subtitle = body,
+                packageName = sbn.packageName,
                 icon = iconDrawable,
                 openIntent = n.contentIntent,
                 ttlMs = 4800L
@@ -279,6 +340,7 @@ class ColorOSIslandModule : XposedModule() {
 
     private fun handleNotificationRemoved(sbn: StatusBarNotification) {
         synchronized(takenNotifKeys) { takenNotifKeys.remove(sbn.key) }
+        recentNotifs.remove(sbn.key)
         windowMgr?.removeByKey(sbn.key)
         if (activeMediaController?.packageName == sbn.packageName) {
             val st = activeMediaController?.playbackState?.state
@@ -299,9 +361,10 @@ class ColorOSIslandModule : XposedModule() {
 
     private fun isNotifTaken(key: String?): Boolean {
         if (key == null) return false
+        val now = SystemClock.elapsedRealtime()
         return synchronized(takenNotifKeys) {
             val ts = takenNotifKeys[key] ?: return false
-            if (SystemClock.elapsedRealtime() - ts > 6000L) {
+            if (now - ts > HEADSUP_TTL_MS) {
                 takenNotifKeys.remove(key)
                 false
             } else {
@@ -458,6 +521,18 @@ class ColorOSIslandModule : XposedModule() {
         return if (durationMs > 0L) total.coerceIn(0L, durationMs) else total
     }
 
+    private fun decodeSampledArtwork(ctx: Context, uri: Uri, maxDim: Int = 256): Bitmap? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= maxDim && bounds.outHeight / (sample * 2) >= maxDim) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+    }.getOrNull()
+
     private fun publishMediaFromController(controller: MediaController) {
         if (!FluidConfig.current.enabled || !FluidConfig.current.showMedia) return
         val pb = controller.playbackState
@@ -483,7 +558,6 @@ class ColorOSIslandModule : XposedModule() {
             ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
             ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
 
-        // Если плеер отдал обложку через URI — подгружаем её в фоне без фризов SystemUI
         if (artBmp == null && ctx != null && meta != null) {
             val uriStr = meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
                 ?: meta.getString(MediaMetadata.METADATA_KEY_ART_URI)
@@ -494,11 +568,7 @@ class ColorOSIslandModule : XposedModule() {
                 } else {
                     lastArtUri = uriStr
                     bgExecutor.execute {
-                        val loaded = runCatching {
-                            ctx.contentResolver.openInputStream(Uri.parse(uriStr))?.use { stream ->
-                                BitmapFactory.decodeStream(stream)
-                            }
-                        }.getOrNull()
+                        val loaded = decodeSampledArtwork(ctx, Uri.parse(uriStr), 256)
                         if (loaded != null) {
                             main.post {
                                 cachedUriArt = loaded
@@ -534,6 +604,7 @@ class ColorOSIslandModule : XposedModule() {
             type = FluidType.MEDIA,
             title = title,
             subtitle = artist,
+            packageName = controller.packageName,
             accentColor = accent,
             artwork = artBmp,
             isPlaying = playing,
@@ -617,7 +688,7 @@ class ColorOSIslandModule : XposedModule() {
         }
     }
 
-    // ── 5. Зарядка SuperVOOC (с динамическим дочитыванием ватт) и режимы звука ─
+    // ── 5. Зарядка SuperVOOC (точный ток в мкА + отмена таймеров) и звук ─────
     private fun registerReceivers(ctx: Context) {
         val am = ctx.getSystemService(AudioManager::class.java)
         lastRingerMode = am?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
@@ -671,6 +742,11 @@ class ColorOSIslandModule : XposedModule() {
         }
     }
 
+    private fun cancelChargingRefreshes() {
+        chargingRefreshTasks.forEach { main.removeCallbacks(it) }
+        chargingRefreshTasks.clear()
+    }
+
     private fun buildChargingEvent(ctx: Context): FluidEvent {
         val bm = ctx.getSystemService(BatteryManager::class.java)
         val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.coerceIn(1, 100) ?: 50
@@ -678,10 +754,11 @@ class ColorOSIslandModule : XposedModule() {
         val sticky = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val voltMv = (sticky?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 4000) ?: 4000).toDouble()
 
+        // На Android HAL (и tapas SM6225) CURRENT_NOW всегда в микроамперах (uA)
         val curA = curUa / 1_000_000.0
         val voltV = if (voltMv > 100.0) voltMv / 1000.0 else voltMv
-        val watts = (curA * voltV).coerceIn(0.0, 150.0)
-        val wattsLabel = if (watts > 0.5) String.format("%.1fW", watts) else "VOOC"
+        val watts = curA * voltV
+        val wattsLabel = if (watts in 0.8..250.0) String.format(Locale.US, "%.1fW", watts) else "VOOC"
 
         return FluidEvent(
             key = "charging",
@@ -692,11 +769,6 @@ class ColorOSIslandModule : XposedModule() {
             accentColor = ColorOSAssets.COLOR_SUPERVOOC,
             ttlMs = 4200L
         )
-    }
-
-    private fun cancelChargingRefreshes() {
-        chargingRefreshTasks.forEach { main.removeCallbacks(it) }
-        chargingRefreshTasks.clear()
     }
 
     private fun showChargingCapsule(ctx: Context) {
@@ -737,6 +809,7 @@ class ColorOSIslandModule : XposedModule() {
                     type = FluidType.MEDIA,
                     title = "Midnight City",
                     subtitle = "M83",
+                    packageName = ColorOSAssets.MODULE_PKG,
                     accentColor = Color.parseColor("#38BDF8"),
                     isPlaying = true,
                     positionMs = 82_000L,
@@ -759,7 +832,8 @@ class ColorOSIslandModule : XposedModule() {
                         key = "test_notif_${System.currentTimeMillis()}",
                         type = FluidType.NOTIFICATION,
                         title = "Telegram",
-                        subtitle = "Оригинальный шрифт OPlusSans 3, две строки текста и 120 Гц физика ColorOS 16!",
+                        subtitle = "Тест v2.1: тап раскрывает карточку и открывает приложение!",
+                        packageName = ColorOSAssets.MODULE_PKG,
                         icon = ic,
                         ttlMs = 5000L
                     )

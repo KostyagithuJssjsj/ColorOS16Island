@@ -23,6 +23,7 @@ data class FluidEvent(
     val title: String,
     val subtitle: String = "",
     val badge: String = "",
+    val packageName: String? = null,
     val accentColor: Int = ColorOSAssets.COLOR_RING_ACCENT,
     val artwork: Bitmap? = null,
     val icon: Drawable? = null,
@@ -31,7 +32,7 @@ data class FluidEvent(
     val durationMs: Long = 0L,
     val batteryPct: Int = 0,
     val wattsLabel: String = "",
-    val ringerMode: Int = 2, // 0=silent, 1=vibrate, 2=ring
+    val ringerMode: Int = 2,
     val openIntent: PendingIntent? = null,
     val ttlMs: Long = 4500L,
     val persistent: Boolean = false

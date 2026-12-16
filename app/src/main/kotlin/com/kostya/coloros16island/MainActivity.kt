@@ -41,10 +41,8 @@ class MainActivity : Activity() {
         @Suppress("DEPRECATION")
         window.navigationBarColor = bgCol
 
-        val baseFont = runCatching { Typeface.createFromAsset(assets, "fonts/OPlusSans3_NoGX.ttf") }
-            .getOrDefault(Typeface.SANS_SERIF)
-        fontMed = Typeface.create(baseFont, 500, false)
-        fontBold = Typeface.create(baseFont, 700, false)
+        fontMed = Typeface.create(Typeface.SANS_SERIF, 500, false)
+        fontBold = Typeface.create(Typeface.SANS_SERIF, 700, false)
 
         val cfg = FluidConfig.reload(this)
 
@@ -62,7 +60,7 @@ class MainActivity : Activity() {
             typeface = fontBold
         })
         root.addView(TextView(this).apply {
-            text = "ColorOS 16 Port v2 · Android 17 (tapas)"
+            text = "ColorOS 16 Port v2.1 · Android 17 (tapas)"
             textSize = 13.5f
             setTextColor(textSub)
             typeface = fontMed
@@ -219,7 +217,9 @@ class MainActivity : Activity() {
     private fun restartSystemUiRoot() {
         Thread {
             val ok = runCatching {
-                Runtime.getRuntime().exec(arrayOf("su", "-c", "pkill -f com.android.systemui")).waitFor() == 0
+                Runtime.getRuntime().exec(
+                    arrayOf("su", "-c", "kill \$(pidof com.android.systemui)")
+                ).waitFor() == 0
             }.getOrDefault(false)
             if (!ok) {
                 runOnUiThread { Toast.makeText(this, "Нет доступа Root", Toast.LENGTH_SHORT).show() }

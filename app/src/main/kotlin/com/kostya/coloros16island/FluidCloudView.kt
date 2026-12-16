@@ -1,6 +1,7 @@
 package com.kostya.coloros16island
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -12,15 +13,21 @@ import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
+import android.util.Log
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
 class FluidCloudView(context: Context) : View(context) {
+
+    companion object {
+        private const val TAG = "FluidCloud16"
+    }
 
     var onRequestWindowBounds: ((w: Int, h: Int, watchOutside: Boolean, touchable: Boolean) -> Unit)? = null
     var onMediaPlayPause: (() -> Unit)? = null
@@ -32,6 +39,10 @@ class FluidCloudView(context: Context) : View(context) {
 
     private val screenW: Int
         get() = resources.displayMetrics.widthPixels
+
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+        .toFloat().coerceAtLeast(24f)
+
     private val cameraDia = 48f
     private val cameraHalfClear = 34f // Гарантированный зазор от центра камеры до любого текста
 
@@ -58,6 +69,7 @@ class FluidCloudView(context: Context) : View(context) {
     private var pressedCtrl = 0 // 1=prev, 2=play, 3=next
 
     private val bodyRect = RectF()
+    private val compactHitRect = RectF()
     private val tmpRect = RectF()
     private val clipPath = Path()
     private val artPath = Path()
@@ -69,6 +81,17 @@ class FluidCloudView(context: Context) : View(context) {
     private val btnOpen = RectF()
     private val sliderHit = RectF()
     private val mediaHeaderHit = RectF()
+
+    // Кэши отрисовки (без аллокаций на каждый кадр 120 Гц)
+    private var cachedGradAccent = 0
+    private var cachedGradExpStep = -1
+    private var cachedGradW = 0f
+    private var cachedGradH = 0f
+    private var cachedGrad: LinearGradient? = null
+
+    private var cachedNotifText: String? = null
+    private var cachedNotifMaxW = -1
+    private var cachedNotifLayout: StaticLayout? = null
 
     // Кисти
     private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -115,13 +138,25 @@ class FluidCloudView(context: Context) : View(context) {
         }
         val ev = active
         val liveAnim = mode != FluidMode.HIDDEN && ev != null &&
-            ((ev.type == FluidType.MEDIA && ev.isPlaying) || ev.type == FluidType.CHARGING)
+            (ev.type == FluidType.MEDIA && ev.isPlaying)
         busy || liveAnim
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        cachedGrad = null
+        cachedNotifLayout = null
+        if (mode != FluidMode.HIDDEN) {
+            syncWindowBounds()
+            applyTargets()
+        }
     }
 
     fun applyConfig(next: FluidConfig) {
         cfg = next
         refreshFonts()
+        cachedGrad = null
+        cachedNotifLayout = null
         if (mode != FluidMode.HIDDEN) syncWindowBounds()
         applyTargets()
     }
@@ -141,7 +176,11 @@ class FluidCloudView(context: Context) : View(context) {
             else -> FluidMode.COMPACT
         }
         if (mode == FluidMode.HIDDEN) {
+            bodyRect.setEmpty()
+            compactHitRect.setEmpty()
             shrinkOnSettle = true
+            // Сразу снимаем touchable, чтобы исчезающая капсула не перехватывала касания
+            onRequestWindowBounds?.invoke(width.coerceAtLeast(2), height.coerceAtLeast(2), false, false)
         } else {
             shrinkOnSettle = false
             syncWindowBounds()
@@ -164,6 +203,7 @@ class FluidCloudView(context: Context) : View(context) {
         val next = if (expand) FluidMode.EXPANDED else FluidMode.COMPACT
         if (mode == next) return
         mode = next
+        Log.i(TAG, "setExpanded($expand) key=${ev.key} type=${ev.type}")
         if (expand) {
             shrinkOnSettle = false
             syncWindowBounds()
@@ -187,7 +227,7 @@ class FluidCloudView(context: Context) : View(context) {
 
     private fun expandedHeightFor(ev: FluidEvent?): Float = when (ev?.type) {
         FluidType.MEDIA -> 460f
-        FluidType.NOTIFICATION -> 352f
+        FluidType.NOTIFICATION -> 364f
         FluidType.CHARGING -> 288f
         else -> 260f
     }
@@ -200,7 +240,7 @@ class FluidCloudView(context: Context) : View(context) {
             }
             FluidMode.COMPACT -> {
                 val w = (compactWidthFor(active) + 64f).toInt().coerceAtMost(screenW)
-                val h = topBase + cfg.pillHeightPx + 40
+                val h = topBase + cfg.pillHeightPx + 44
                 onRequestWindowBounds?.invoke(w, h, false, true)
             }
             FluidMode.EXPANDED -> {
@@ -261,22 +301,39 @@ class FluidCloudView(context: Context) : View(context) {
         val exp = spExp.value.coerceIn(0f, 1f)
 
         bodyRect.set(cx - curW / 2f, top, cx + curW / 2f, top + curH)
+        compactHitRect.set(
+            bodyRect.left - 18f,
+            (bodyRect.top - 12f).coerceAtLeast(0f),
+            bodyRect.right + 18f,
+            bodyRect.bottom + 28f
+        )
 
         // 1. Мягкая тень
         shadowPaint.alpha = (a * (38f + 92f * exp)).toInt().coerceIn(0, 255)
         tmpRect.set(bodyRect.left + 4f, bodyRect.top + 8f, bodyRect.right - 4f, bodyRect.bottom + 14f)
         canvas.drawRoundRect(tmpRect, rad, rad, shadowPaint)
 
-        // 2. Корпус AMOLED-чёрный + мягкое тонирование от обложки в раскрытом плеере ColorOS 16
+        // 2. Корпус AMOLED-чёрный + кэшированный градиент в раскрытом плеере
         if (ev.type == FluidType.MEDIA && exp > 0.08f) {
-            val tint = ColorOSAssets.darkTintFromAccent(ev.accentColor)
-            val grad = LinearGradient(
-                bodyRect.left, bodyRect.top, bodyRect.right, bodyRect.bottom,
-                blendColor(Color.BLACK, tint, exp * 0.92f),
-                blendColor(Color.BLACK, Color.rgb(12, 14, 18), exp),
-                Shader.TileMode.CLAMP
-            )
-            bodyPaint.shader = grad
+            val expStep = (exp * 20f).toInt()
+            val bw = bodyRect.width()
+            val bh = bodyRect.height()
+            if (cachedGrad == null || cachedGradAccent != ev.accentColor ||
+                cachedGradExpStep != expStep || abs(cachedGradW - bw) > 2f || abs(cachedGradH - bh) > 2f
+            ) {
+                val tint = ColorOSAssets.darkTintFromAccent(ev.accentColor)
+                cachedGrad = LinearGradient(
+                    bodyRect.left, bodyRect.top, bodyRect.right, bodyRect.bottom,
+                    blendColor(Color.BLACK, tint, exp * 0.92f),
+                    blendColor(Color.BLACK, Color.rgb(12, 14, 18), exp),
+                    Shader.TileMode.CLAMP
+                )
+                cachedGradAccent = ev.accentColor
+                cachedGradExpStep = expStep
+                cachedGradW = bw
+                cachedGradH = bh
+            }
+            bodyPaint.shader = cachedGrad
         } else {
             bodyPaint.shader = null
             bodyPaint.color = ColorOSAssets.COLOR_BG_AMOLED
@@ -325,7 +382,6 @@ class FluidCloudView(context: Context) : View(context) {
             }
 
             FluidType.CHARGING -> {
-                // Слева от камеры: молния + процент
                 drawBoltIcon(canvas, leftX + 16f, cy, iconSz * 0.38f, ColorOSAssets.COLOR_SUPERVOOC, alpha)
                 chargePaint.color = ColorOSAssets.COLOR_SUPERVOOC
                 chargePaint.alpha = alpha
@@ -337,7 +393,6 @@ class FluidCloudView(context: Context) : View(context) {
                     canvas.drawText(pctTxt, 0, pctTxt.length, leftX + 38f, cy + 10f, chargePaint)
                 }
 
-                // Справа от камеры: ватты (строго в правой зоне, никогда не лезут на камеру)
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
                 if (rightAvail > 20f) {
                     chargePaint.color = Color.WHITE
@@ -365,7 +420,6 @@ class FluidCloudView(context: Context) : View(context) {
             }
 
             FluidType.NOTIFICATION -> {
-                // Слева от камеры: иконка + заголовок (отправитель)
                 drawRoundedArtwork(canvas, ev, leftX, iconTop, iconSz, iconSz / 2f, alpha)
                 val leftTextX = leftX + iconSz + 12f
                 val leftAvail = (leftZoneEnd - leftTextX).coerceAtLeast(0f)
@@ -377,7 +431,6 @@ class FluidCloudView(context: Context) : View(context) {
                     canvas.drawText(tShown, 0, tShown.length, leftTextX, cy + 9f, titlePaint)
                 }
 
-                // Справа от камеры: текст сообщения (или заголовок, если текст пустой)
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
                 val rightText = ev.subtitle.ifBlank { ev.title }
                 if (rightAvail > 24f) {
@@ -425,11 +478,10 @@ class FluidCloudView(context: Context) : View(context) {
 
                 drawVoiceprint(canvas, r.right - pad - eqW, topY + 74f, eqW, 42f, ev.accentColor, alpha, ev.isPlaying)
 
-                // Интерактивный ползунок перемотки (#26FFFFFF трек, #FFFFFF прогресс)
                 val sliderY = topY + artSz + 46f
                 val sliderL = r.left + pad
                 val sliderR = r.right - pad
-                sliderHit.set(sliderL, sliderY - 22f, sliderR, sliderY + 34f)
+                sliderHit.set(sliderL, sliderY - 30f, sliderR, sliderY + 34f)
                 val progress = if (ev.durationMs > 0L) (ev.positionMs.toFloat() / ev.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
 
                 fillPaint.color = Color.argb(((0x26 / 255f) * alpha).toInt(), 255, 255, 255)
@@ -452,7 +504,6 @@ class FluidCloudView(context: Context) : View(context) {
                     subPaint.textAlign = Paint.Align.LEFT
                 }
 
-                // Кнопки управления ColorOS 16 с подсветкой нажатия
                 val ctrlY = sliderY + 90f
                 val cx = r.centerX()
                 val hitR = 54f
@@ -484,24 +535,31 @@ class FluidCloudView(context: Context) : View(context) {
                 val tShown = TextUtils.ellipsize(ev.title, titlePaint, maxW.toFloat(), TextUtils.TruncateAt.END)
                 canvas.drawText(tShown, 0, tShown.length, tx, topY + 38f, titlePaint)
 
-                // Двухстрочное тело уведомления (StaticLayout)
                 subPaint.color = Color.argb((alpha * 0.85f).toInt(), 255, 255, 255)
                 subPaint.textSize = 30f
-                val layout = StaticLayout.Builder.obtain(ev.subtitle, 0, ev.subtitle.length, subPaint, maxW)
-                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                    .setMaxLines(2)
-                    .setEllipsize(TextUtils.TruncateAt.END)
-                    .build()
+                val layout = if (cachedNotifLayout != null && cachedNotifText == ev.subtitle && cachedNotifMaxW == maxW) {
+                    cachedNotifLayout!!
+                } else {
+                    StaticLayout.Builder.obtain(ev.subtitle, 0, ev.subtitle.length, subPaint, maxW)
+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .setMaxLines(2)
+                        .setEllipsize(TextUtils.TruncateAt.END)
+                        .build()
+                        .also {
+                            cachedNotifText = ev.subtitle
+                            cachedNotifMaxW = maxW
+                            cachedNotifLayout = it
+                        }
+                }
                 canvas.save()
                 canvas.translate(tx, topY + 50f)
                 layout.draw(canvas)
                 canvas.restore()
 
-                // Кнопка «Открыть»
-                val btnTop = topY + avSz + 40f
-                btnOpen.set(r.left + pad, btnTop, r.right - pad, btnTop + 72f)
+                val btnTop = topY + avSz + 38f
+                btnOpen.set(r.left + pad, btnTop, r.right - pad, btnTop + 84f)
                 fillPaint.color = Color.argb((36 * alpha / 255f).toInt(), 255, 255, 255)
-                canvas.drawRoundRect(btnOpen, 36f, 36f, fillPaint)
+                canvas.drawRoundRect(btnOpen, 42f, 42f, fillPaint)
 
                 titlePaint.textSize = 30f
                 titlePaint.textAlign = Paint.Align.CENTER
@@ -669,8 +727,17 @@ class FluidCloudView(context: Context) : View(context) {
         }
         val x = event.x
         val y = event.y
-        when (event.action) {
+        when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (mode == FluidMode.HIDDEN || active == null) return false
+                if (mode == FluidMode.COMPACT && !compactHitRect.isEmpty && !compactHitRect.contains(x, y)) {
+                    return false
+                }
+                if (mode == FluidMode.EXPANDED && !bodyRect.isEmpty && !bodyRect.contains(x, y)) {
+                    setExpanded(false)
+                    dragging = false
+                    return true
+                }
                 downX = x; downY = y
                 dragging = true; moved = false
                 pressedCtrl = when {
@@ -681,17 +748,13 @@ class FluidCloudView(context: Context) : View(context) {
                     else -> 0
                 }
                 if (pressedCtrl != 0) invalidate()
-                if (mode == FluidMode.EXPANDED && !bodyRect.contains(x, y)) {
-                    setExpanded(false)
-                    dragging = false
-                }
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!dragging) return false
                 val dx = x - downX
                 val dy = y - downY
-                if (abs(dx) > 16f || abs(dy) > 16f) {
+                if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
                     moved = true
                     if (pressedCtrl != 0) { pressedCtrl = 0; invalidate() }
                 }
@@ -700,7 +763,16 @@ class FluidCloudView(context: Context) : View(context) {
                 driver.wake()
                 return true
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_CANCEL -> {
+                if (pressedCtrl != 0) { pressedCtrl = 0; invalidate() }
+                dragging = false
+                moved = false
+                spDragX.target = 0f
+                spDragY.target = 0f
+                driver.wake()
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
                 if (pressedCtrl != 0) { pressedCtrl = 0; invalidate() }
                 if (!dragging) return false
                 dragging = false
@@ -711,35 +783,43 @@ class FluidCloudView(context: Context) : View(context) {
                 driver.wake()
 
                 val ev = active ?: return true
-                if (!moved) {
-                    if (mode == FluidMode.EXPANDED) {
-                        when {
-                            btnPlay.contains(x, y) -> { performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); onMediaPlayPause?.invoke() }
-                            btnPrev.contains(x, y) -> { performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); onMediaPrev?.invoke() }
-                            btnNext.contains(x, y) -> { performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); onMediaNext?.invoke() }
-                            ev.type == FluidType.MEDIA && ev.durationMs > 0L && sliderHit.contains(x, y) -> {
-                                val frac = ((x - sliderHit.left) / sliderHit.width().coerceAtLeast(1f)).coerceIn(0f, 1f)
-                                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                onMediaSeek?.invoke((ev.durationMs * frac).toLong())
-                            }
-                            ev.type == FluidType.MEDIA && mediaHeaderHit.contains(x, y) -> {
-                                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                onOpenEvent?.invoke(ev)
-                            }
-                            btnOpen.contains(x, y) || ev.type == FluidType.NOTIFICATION -> {
-                                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                onOpenEvent?.invoke(ev)
-                            }
-                            else -> setExpanded(false)
-                        }
-                    } else if (mode == FluidMode.COMPACT) {
+                val isDismissSwipe = mode == FluidMode.COMPACT && (dy < -44f || abs(dx) > 110f)
+                val isCollapseSwipe = mode == FluidMode.EXPANDED && dy < -56f
+                val isExpandSwipe = mode == FluidMode.COMPACT && dy > 44f
+
+                when {
+                    isDismissSwipe -> onDismissEvent?.invoke(ev)
+                    isCollapseSwipe -> setExpanded(false)
+                    isExpandSwipe -> {
                         if (ev.type == FluidType.RINGER) onDismissEvent?.invoke(ev)
                         else setExpanded(true)
                     }
-                } else {
-                    if (mode == FluidMode.COMPACT && dy > 65f) setExpanded(true)
-                    else if (mode == FluidMode.EXPANDED && dy < -65f) setExpanded(false)
-                    else if (mode == FluidMode.COMPACT && (dy < -45f || abs(dx) > 120f)) onDismissEvent?.invoke(ev)
+                    abs(dx) <= 48f && abs(dy) <= 44f -> {
+                        if (mode == FluidMode.EXPANDED) {
+                            when {
+                                btnPlay.contains(x, y) -> { performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); onMediaPlayPause?.invoke() }
+                                btnPrev.contains(x, y) -> { performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); onMediaPrev?.invoke() }
+                                btnNext.contains(x, y) -> { performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); onMediaNext?.invoke() }
+                                ev.type == FluidType.MEDIA && ev.durationMs > 0L && sliderHit.contains(x, y) -> {
+                                    val frac = ((x - sliderHit.left) / sliderHit.width().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    onMediaSeek?.invoke((ev.durationMs * frac).toLong())
+                                }
+                                ev.type == FluidType.MEDIA && (mediaHeaderHit.contains(x, y) || mediaHeaderHit.isEmpty) -> {
+                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    onOpenEvent?.invoke(ev)
+                                }
+                                btnOpen.contains(x, y) || ev.type == FluidType.NOTIFICATION -> {
+                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    onOpenEvent?.invoke(ev)
+                                }
+                                else -> setExpanded(false)
+                            }
+                        } else if (mode == FluidMode.COMPACT) {
+                            if (ev.type == FluidType.RINGER) onDismissEvent?.invoke(ev)
+                            else setExpanded(true)
+                        }
+                    }
                 }
                 return true
             }
