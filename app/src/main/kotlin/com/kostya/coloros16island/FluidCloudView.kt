@@ -22,7 +22,11 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewTreeObserver
 import java.lang.reflect.Proxy
+import java.util.Random
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -158,6 +162,42 @@ class FluidCloudView(context: Context) : View(context) {
         }
     }
 
+    // Аудиоспектр в реальном времени (5 полос) + оптоволоконный фейерверк (пул без аллокаций на 120 Гц)
+    private class FiberRay {
+        var active = false
+        var age = 0f
+        var life = 0.6f
+        var ox = 0f
+        var oy = 0f
+        var dirX = 0f
+        var dirY = 1f
+        var perpX = 1f
+        var perpY = 0f
+        var reach = 120f
+        var curl = 0f
+        var droop = 24f
+        var width = 1.4f
+        var tailSpan = 0.44f
+        var color = Color.WHITE
+        var tipColor = Color.WHITE
+    }
+
+    private val targetBands = FloatArray(5)
+    private val smoothBands = FloatArray(5)
+    private var targetAudioEnergy = 0f
+    private var smoothAudioEnergy = 0f
+    private var ambientFiberAccum = 0f
+    private var hasActiveFibers = false
+    private val fibers = Array(64) { FiberRay() }
+    private val fiberPath = Path()
+    private val fiberPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val hsvTmp = FloatArray(3)
+    private val rng = Random()
+
     // Кисти (чистый плоский AMOLED без 3D-теней и цветных рамок)
     private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -193,6 +233,7 @@ class FluidCloudView(context: Context) : View(context) {
         busy = spDragY.step(dt) or busy
         busy = spDrop.step(dt) or busy
         busy = spShiftX.step(dt) or busy
+        stepAudioAndFibers(dt)
         invalidate()
 
         if (secondary == null && spDrop.value <= 0.01f) {
@@ -201,7 +242,7 @@ class FluidCloudView(context: Context) : View(context) {
             dropletHitRect.setEmpty()
         }
 
-        if (!busy) {
+        if (!busy && !hasActiveFibers) {
             if (mode == FluidMode.HIDDEN) {
                 renderEvent = null
                 renderSecondary = null
@@ -233,14 +274,299 @@ class FluidCloudView(context: Context) : View(context) {
                         (sec.type == FluidType.RECORDING && !sec.isPaused)
                     ))
             )
-        busy || liveAnim
+        busy || liveAnim || hasActiveFibers
     }
 
     fun isTouchableRegionSupported(): Boolean = touchableRegionSupported
 
     fun recommendedWindowHeight(): Int {
         val topBase = (cfg.centerYPx - cfg.pillHeightPx / 2).coerceAtLeast(8)
-        return topBase + 540
+        return topBase + 660
+    }
+
+    /** Обновление реального FFT-спектра и импульсов удара от AudioSpectrumEngine. */
+    fun updateAudioSpectrum(bands: FloatArray, energy: Float, beatImpulse: Float, trebleSpark: Float) {
+        val n = min(bands.size, targetBands.size)
+        for (i in 0 until n) {
+            targetBands[i] = bands[i].coerceIn(0f, 1f)
+        }
+        targetAudioEnergy = energy.coerceIn(0f, 1f)
+
+        if (cfg.showMusicFireworks && mode != FluidMode.HIDDEN && spAlpha.value > 0.25f) {
+            val musicEv = active?.takeIf { it.type == FluidType.MEDIA && it.isPlaying }
+            val dropMusicEv = if (musicEv == null && mode == FluidMode.COMPACT) {
+                secondary?.takeIf { it.type == FluidType.MEDIA && it.isPlaying }
+            } else null
+
+            val hostRect = when {
+                musicEv != null && !bodyRect.isEmpty -> bodyRect
+                dropMusicEv != null && !dropletRect.isEmpty -> dropletRect
+                else -> null
+            }
+            val sourceEv = musicEv ?: dropMusicEv
+            val fromDroplet = (musicEv == null && dropMusicEv != null)
+
+            if (hostRect != null && sourceEv != null) {
+                if (beatImpulse > 0.14f) {
+                    val count = if (fromDroplet) {
+                        (3 + (beatImpulse * 3f).toInt()).coerceIn(3, 6)
+                    } else {
+                        (5 + (beatImpulse * 6f).toInt()).coerceIn(5, 11)
+                    }
+                    spawnFiberBurst(hostRect, sourceEv.accentColor, count, beatImpulse, isSpark = false, fromDroplet = fromDroplet)
+                }
+                if (trebleSpark > 0.14f) {
+                    val count = if (fromDroplet) 2 else (2 + (trebleSpark * 2.5f).toInt()).coerceIn(2, 4)
+                    spawnFiberBurst(hostRect, sourceEv.accentColor, count, trebleSpark, isSpark = true, fromDroplet = fromDroplet)
+                }
+            }
+        }
+        if (mode != FluidMode.HIDDEN) {
+            driver.wake()
+        }
+    }
+
+    private fun stepAudioAndFibers(dt: Float) {
+        val ev = active
+        val sec = secondary
+        val musicPlaying = mode != FluidMode.HIDDEN && (
+            (ev != null && ev.type == FluidType.MEDIA && ev.isPlaying) ||
+                (mode == FluidMode.COMPACT && sec != null && sec.type == FluidType.MEDIA && sec.isPlaying)
+            )
+
+        // Быстрая атака под удар + плавный музыкальный спад на 120 Гц
+        val attackK = 1f - exp(-dt * 28f)
+        val decayK = 1f - exp(-dt * 11f)
+        for (i in 0 until 5) {
+            val tgt = if (musicPlaying) targetBands[i] else 0f
+            val cur = smoothBands[i]
+            val k = if (tgt > cur) attackK else decayK
+            smoothBands[i] = cur + (tgt - cur) * k
+        }
+        val tgtE = if (musicPlaying) targetAudioEnergy else 0f
+        val ek = if (tgtE > smoothAudioEnergy) attackK else decayK
+        smoothAudioEnergy += (tgtE - smoothAudioEnergy) * ek
+
+        // Плавный фоновый поток тончайших оптоволоконных искр между битами
+        if (musicPlaying && cfg.showMusicFireworks && smoothAudioEnergy > 0.10f && spAlpha.value > 0.35f) {
+            val interval = (0.095f - smoothAudioEnergy * 0.052f).coerceIn(0.036f, 0.095f)
+            ambientFiberAccum += dt
+            if (ambientFiberAccum >= interval) {
+                ambientFiberAccum = 0f
+                val primaryMusic = ev?.takeIf { it.type == FluidType.MEDIA && it.isPlaying }
+                val dropMusic = if (primaryMusic == null && mode == FluidMode.COMPACT) {
+                    sec?.takeIf { it.type == FluidType.MEDIA && it.isPlaying }
+                } else null
+                val rect = if (primaryMusic != null) bodyRect else dropletRect
+                val src = primaryMusic ?: dropMusic
+                if (src != null && !rect.isEmpty) {
+                    spawnSingleFiber(
+                        rect = rect,
+                        accent = src.accentColor,
+                        strength = (0.35f + smoothAudioEnergy * 0.55f).coerceIn(0.3f, 0.85f),
+                        isSpark = rng.nextFloat() < 0.45f,
+                        fromDroplet = (primaryMusic == null),
+                        forcedAngleDeg = null
+                    )
+                }
+            }
+        } else {
+            ambientFiberAccum = 0f
+        }
+
+        // Обновление всех активных лучей
+        var anyAlive = false
+        for (ray in fibers) {
+            if (!ray.active) continue
+            ray.age += dt
+            if (ray.age >= ray.life) {
+                ray.active = false
+            } else {
+                anyAlive = true
+            }
+        }
+        hasActiveFibers = anyAlive
+    }
+
+    private fun pickOpticalColor(accent: Int, isSpark: Boolean): Int {
+        Color.colorToHSV(accent, hsvTmp)
+        val hueShift = when (rng.nextInt(4)) {
+            0 -> 0f
+            1 -> 28f + rng.nextFloat() * 14f
+            2 -> -(24f + rng.nextFloat() * 14f)
+            else -> if (isSpark) 48f else 12f
+        }
+        hsvTmp[0] = (hsvTmp[0] + hueShift + 360f) % 360f
+        hsvTmp[1] = if (isSpark) (hsvTmp[1] * 0.55f).coerceIn(0.25f, 0.72f) else hsvTmp[1].coerceIn(0.62f, 0.96f)
+        hsvTmp[2] = 1f
+        return Color.HSVToColor(hsvTmp)
+    }
+
+    private fun spawnFiberBurst(
+        rect: RectF,
+        accent: Int,
+        count: Int,
+        strength: Float,
+        isSpark: Boolean,
+        fromDroplet: Boolean
+    ) {
+        // Равномерный веер вокруг левого края, низа и правого края острова (от -12° до 192°)
+        val startDeg = -12f
+        val endDeg = 192f
+        val step = (endDeg - startDeg) / max(1, count)
+        for (i in 0 until count) {
+            val baseAngle = startDeg + step * (i + 0.5f)
+            val jitter = (rng.nextFloat() - 0.5f) * step * 0.72f
+            spawnSingleFiber(rect, accent, strength, isSpark, fromDroplet, baseAngle + jitter)
+        }
+    }
+
+    private fun spawnSingleFiber(
+        rect: RectF,
+        accent: Int,
+        strength: Float,
+        isSpark: Boolean,
+        fromDroplet: Boolean,
+        forcedAngleDeg: Float?
+    ) {
+        var slot: FiberRay? = null
+        var oldest: FiberRay = fibers[0]
+        for (r in fibers) {
+            if (!r.active) {
+                slot = r
+                break
+            }
+            if (r.age / r.life > oldest.age / oldest.life) {
+                oldest = r
+            }
+        }
+        val ray = slot ?: oldest
+
+        val angleDeg = forcedAngleDeg ?: (-10f + rng.nextFloat() * 200f)
+        val rad = (angleDeg * PI / 180.0)
+        val dx = cos(rad).toFloat()
+        val dy = sin(rad).toFloat()
+
+        // Точка вылета строго на границе острова/капли (внутри на 3px, чтобы вылетать из-под AMOLED-тела)
+        val cornerR = min(rect.width(), rect.height()) / 2f
+        val ox: Float
+        val oy: Float
+        if (fromDroplet || rect.width() <= rect.height() * 1.15f) {
+            val rIn = (cornerR - 3f).coerceAtLeast(8f)
+            ox = rect.centerX() + dx * rIn
+            oy = rect.centerY() + dy * rIn
+        } else {
+            val flatHalf = (rect.width() / 2f - cornerR).coerceAtLeast(0f)
+            when {
+                angleDeg < 42f -> {
+                    val rIn = (cornerR - 3f).coerceAtLeast(8f)
+                    ox = (rect.right - cornerR) + dx * rIn
+                    oy = rect.centerY() + dy * rIn
+                }
+                angleDeg > 138f -> {
+                    val rIn = (cornerR - 3f).coerceAtLeast(8f)
+                    ox = (rect.left + cornerR) + dx * rIn
+                    oy = rect.centerY() + dy * rIn
+                }
+                else -> {
+                    // Распределяем по всему нижнему контуру капсулы в соответствии с углом
+                    val u = ((138f - angleDeg) / 96f).coerceIn(0f, 1f)
+                    ox = (rect.centerX() - flatHalf) + u * (flatHalf * 2f)
+                    oy = rect.bottom - 3f
+                }
+            }
+        }
+
+        val scale = when {
+            fromDroplet -> 0.52f
+            mode == FluidMode.EXPANDED -> 1.12f
+            else -> 0.95f
+        }
+        val baseReach = if (isSpark) {
+            (46f + rng.nextFloat() * 56f) * (0.7f + 0.55f * strength)
+        } else {
+            (86f + rng.nextFloat() * 98f) * (0.72f + 0.58f * strength)
+        }
+
+        val col = pickOpticalColor(accent, isSpark)
+        ray.active = true
+        ray.age = 0f
+        ray.life = if (isSpark) (0.30f + rng.nextFloat() * 0.22f) else (0.48f + rng.nextFloat() * 0.36f)
+        ray.ox = ox
+        ray.oy = oy
+        ray.dirX = dx
+        ray.dirY = dy
+        ray.perpX = -dy
+        ray.perpY = dx
+        ray.reach = baseReach * scale
+        ray.curl = (rng.nextFloat() - 0.5f) * (if (isSpark) 26f else 54f) * scale
+        ray.droop = (16f + rng.nextFloat() * 32f) * scale
+        ray.width = if (isSpark) (0.95f + rng.nextFloat() * 0.45f) else (1.15f + rng.nextFloat() * 0.75f)
+        ray.tailSpan = if (isSpark) (0.34f + rng.nextFloat() * 0.16f) else (0.42f + rng.nextFloat() * 0.22f)
+        ray.color = col
+        ray.tipColor = blendColor(col, Color.WHITE, 0.72f)
+        hasActiveFibers = true
+    }
+
+    private fun drawFiberFireworks(canvas: Canvas, masterAlpha: Float) {
+        if (!hasActiveFibers || masterAlpha <= 0.01f) return
+        for (ray in fibers) {
+            if (!ray.active) continue
+            val u = (ray.age / ray.life).coerceIn(0f, 1f)
+
+            // Огибающая яркости: мгновенная вспышка -> долгое оптоволоконное свечение -> плавное угасание фейерверка
+            val fadeIn = (u / 0.10f).coerceIn(0f, 1f)
+            val fadeOut = if (u > 0.52f) {
+                val f = (1f - (u - 0.52f) / 0.48f).coerceIn(0f, 1f)
+                f * f
+            } else 1f
+            val env = fadeIn * fadeOut * masterAlpha
+            if (env <= 0.01f) continue
+
+            val uTail = (u - ray.tailSpan).coerceAtLeast(0f)
+            val invH = 1f - u
+            val sHead = 1f - invH * invH * invH
+            val invT = 1f - uTail
+            val sTail = 1f - invT * invT * invT
+            val sMid = (sTail + sHead) * 0.5f
+
+            val tailX = ray.ox + ray.dirX * ray.reach * sTail + ray.perpX * ray.curl * sTail * sTail
+            val tailY = ray.oy + ray.dirY * ray.reach * sTail + (ray.perpY * ray.curl + ray.droop) * sTail * sTail
+
+            val midX = ray.ox + ray.dirX * ray.reach * sMid + ray.perpX * ray.curl * sMid * sMid
+            val midY = ray.oy + ray.dirY * ray.reach * sMid + (ray.perpY * ray.curl + ray.droop) * sMid * sMid
+
+            val headX = ray.ox + ray.dirX * ray.reach * sHead + ray.perpX * ray.curl * sHead * sHead
+            val headY = ray.oy + ray.dirY * ray.reach * sHead + (ray.perpY * ray.curl + ray.droop) * sHead * sHead
+
+            val ctrlX = 2f * midX - 0.5f * (tailX + headX)
+            val ctrlY = 2f * midY - 0.5f * (tailY + headY)
+
+            fiberPath.reset()
+            fiberPath.moveTo(tailX, tailY)
+            fiberPath.quadTo(ctrlX, ctrlY, headX, headY)
+
+            // 1. Мягкий оптический ореол вокруг тонкой нити (без BlurMaskFilter — чистые 120 Гц)
+            fiberPaint.color = ray.color
+            fiberPaint.alpha = (env * 58f).toInt().coerceIn(0, 255)
+            fiberPaint.strokeWidth = ray.width * 3.1f
+            canvas.drawPath(fiberPath, fiberPaint)
+
+            // 2. Тончайшее светящееся ядро оптоволокна
+            fiberPaint.color = blendColor(ray.color, Color.WHITE, 0.48f)
+            fiberPaint.alpha = (env * 230f).toInt().coerceIn(0, 255)
+            fiberPaint.strokeWidth = ray.width
+            canvas.drawPath(fiberPath, fiberPaint)
+
+            // 3. Яркая стеклянная точка-искра на самом кончике оптоволокна
+            fillPaint.color = ray.color
+            fillPaint.alpha = (env * 92f).toInt().coerceIn(0, 255)
+            canvas.drawCircle(headX, headY, ray.width * 2.25f, fillPaint)
+
+            fillPaint.color = ray.tipColor
+            fillPaint.alpha = (env * 250f).toInt().coerceIn(0, 255)
+            canvas.drawCircle(headX, headY, ray.width * 0.95f, fillPaint)
+        }
     }
 
     private fun notifyVisibility(activeNow: Boolean) {
@@ -783,6 +1109,9 @@ class FluidCloudView(context: Context) : View(context) {
             )
         }
 
+        // 0. Оптоволоконный фейерверк (рисуется позади AMOLED-корпуса, чтобы тонкие лучи вылетали прямо из края)
+        drawFiberFireworks(canvas, chromeA)
+
         // 1. Жидкая отделяемая капля (ColorOS 16 Fluid Droplet) + чистый плоский AMOLED-корпус
         val dropP = spDrop.value.coerceIn(0f, 1.18f)
         val secEv = secondary ?: renderSecondary
@@ -1312,7 +1641,7 @@ class FluidCloudView(context: Context) : View(context) {
                     canvas.drawText(liveClockText(ev), r.right - pad, topY + 66f, chargePaint)
                     chargePaint.textAlign = Paint.Align.LEFT
                 } else {
-                    drawVoiceprint(canvas, r.right - pad - 56f, topY + 54f, 52f, 44f, ColorOSAssets.COLOR_CALL_GREEN, alpha, true)
+                    drawVoiceprint(canvas, r.right - pad - 56f, topY + 54f, 52f, 44f, ColorOSAssets.COLOR_CALL_GREEN, alpha, true, useAudioSpectrum = false)
                 }
 
                 val btnTop = topY + avSz + 36f
@@ -1785,16 +2114,34 @@ class FluidCloudView(context: Context) : View(context) {
         canvas.drawLine(cx + dx, cy + dy * 0.42f, cx - dx, cy - dy * 0.42f, strokePaint)
     }
 
-    private fun drawVoiceprint(canvas: Canvas, x: Float, cy: Float, w: Float, maxH: Float, color: Int, alpha: Int, playing: Boolean) {
-        val bars = 4
-        val barW = w / (bars * 2f - 1f)
-        fillPaint.color = color
-        fillPaint.alpha = alpha
+    private fun drawVoiceprint(
+        canvas: Canvas,
+        x: Float,
+        cy: Float,
+        w: Float,
+        maxH: Float,
+        color: Int,
+        alpha: Int,
+        playing: Boolean,
+        useAudioSpectrum: Boolean = true
+    ) {
+        // 5 полосок: для музыки — синхронизированы с реальными полосами FFT-спектра, для звонка — плавный пульс
+        val bars = 5
+        val bandOrder = intArrayOf(1, 0, 2, 3, 4)
+        val barW = w / (bars * 1.9f - 0.9f)
+        val step = barW * 1.9f
         for (i in 0 until bars) {
-            val phase = animTime * 7.8f + i * 1.45f
-            val f = if (playing) (0.26f + 0.74f * (0.5f + 0.5f * sin(phase.toDouble()).toFloat())) else 0.24f
+            val level = when {
+                !playing -> 0f
+                useAudioSpectrum -> smoothBands[bandOrder[i]].coerceIn(0f, 1f)
+                else -> (0.5f + 0.5f * sin(wavePhase * (1.15f + i * 0.25f) + i * 1.35f)).coerceIn(0f, 1f)
+            }
+            val f = if (playing) (0.20f + 0.80f * level) else 0.22f
             val h = max(barW, maxH * f)
-            val bx = x + i * barW * 2f
+            val bx = x + i * step
+            val hotTint = if (playing && useAudioSpectrum) ((level - 0.62f).coerceAtLeast(0f) * 1.3f).coerceIn(0f, 0.55f) else 0f
+            fillPaint.color = if (hotTint > 0.02f) blendColor(color, Color.WHITE, hotTint) else color
+            fillPaint.alpha = alpha
             tmpRect.set(bx, cy - h / 2f, bx + barW, cy + h / 2f)
             canvas.drawRoundRect(tmpRect, barW / 2f, barW / 2f, fillPaint)
         }

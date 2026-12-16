@@ -265,9 +265,12 @@ class FluidWindowManager(private val context: Context) {
 
         val stack = buildDisplayStack()
         val incomingCall = stack.firstOrNull { it.type == FluidType.CALL && it.isIncomingCall }
+        val playingAudio = stack.firstOrNull { it.type == FluidType.MEDIA && it.isPlaying }
 
-        // В полноэкранном видео скрываем обычные активности, но входящий звонок показываем всегда
-        if (fullscreenHidden && incomingCall == null) {
+        // Если включено «Всегда при любом звуке» — не прячем остров даже в полноэкранном YouTube/видео!
+        val keepInFullscreen = incomingCall != null ||
+            (FluidConfig.current.alwaysShowOnAudio && playingAudio != null)
+        if (fullscreenHidden && !keepInFullscreen) {
             view.setStackState(null, emptyList(), 0, 0)
             view.bind(null)
             return

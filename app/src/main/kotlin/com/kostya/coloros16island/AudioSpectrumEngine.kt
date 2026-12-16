@@ -1,0 +1,256 @@
+package com.kostya.coloros16island
+
+import android.content.Context
+import android.media.AudioManager
+import android.media.audiofx.Visualizer
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * Реальный анализатор аудиоспектра (Visualizer session 0 = глобальный аудиовыход).
+ * Разбивает FFT на 5 музыкальных полос (sub-bass, bass, vocals, presence, treble)
+ * и вычисляет импульс удара (beatImpulse) + высокочастотные искры (trebleSpark)
+ * для точной синхронизации полосок и оптоволоконного фейерверка на 120 Гц.
+ *
+ * Если на устройстве активен аппаратный audio-offload (Visualizer отдаёт нули) или
+ * прошивка не дала доступ к session 0, автоматически включает живой органичный
+ * музыкальный фоллбэк только пока реально играет звук.
+ */
+class AudioSpectrumEngine(
+    private val context: Context,
+    private val onFrame: (bands: FloatArray, energy: Float, beatImpulse: Float, trebleSpark: Float) -> Unit
+) {
+
+    companion object {
+        private const val TAG = "FluidCloud16"
+        private const val BEAT_COOLDOWN_MS = 95L
+        private const val SPARK_COOLDOWN_MS = 75L
+        private const val REAL_FFT_STALE_MS = 1400L
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val audioManager = context.getSystemService(AudioManager::class.java)
+
+    private var visualizer: Visualizer? = null
+    private var active = false
+    private var realVisualizerAttached = false
+    private var lastRealFftMs = 0L
+
+    // Адаптивная нормализация и детектор битов (без аллокаций на каждом кадре)
+    private val rawBands = FloatArray(5)
+    private val normBands = FloatArray(5)
+    private val bandPeaks = FloatArray(5) { 8f }
+    private var avgBass = 0.15f
+    private var avgTreble = 0.15f
+    private var lastBeatMs = 0L
+    private var lastSparkMs = 0L
+
+    // Состояние фоллбэка (используется ТОЛЬКО при аппаратном offload / недоступности Visualizer)
+    private var fallbackPhase = 0f
+    private var fallbackNextBeatAt = 0L
+    private var fallbackRunning = false
+    private val fallbackTicker = object : Runnable {
+        override fun run() {
+            if (!active) {
+                fallbackRunning = false
+                return
+            }
+            val now = SystemClock.elapsedRealtime()
+            val hasFreshRealFft = realVisualizerAttached && (now - lastRealFftMs) < REAL_FFT_STALE_MS
+            if (!hasFreshRealFft) {
+                emitOrganicFallbackFrame(now)
+            }
+            main.postDelayed(this, 45L)
+        }
+    }
+
+    fun setActive(enabled: Boolean) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { setActive(enabled) }
+            return
+        }
+        if (active == enabled) return
+        active = enabled
+        if (enabled) {
+            attachVisualizer()
+            startFallbackMonitor()
+        } else {
+            stopFallbackMonitor()
+            releaseVisualizer()
+            for (i in normBands.indices) normBands[i] = 0f
+            onFrame(normBands, 0f, 0f, 0f)
+        }
+    }
+
+    fun release() {
+        setActive(false)
+    }
+
+    private fun attachVisualizer() {
+        releaseVisualizer()
+        val ok = runCatching {
+            val v = Visualizer(0)
+            v.enabled = false
+            val range = Visualizer.getCaptureSizeRange()
+            val size = 256.coerceIn(range[0], range[1])
+            v.captureSize = size
+            runCatching {
+                v.scalingMode = Visualizer.SCALING_MODE_NORMALIZED_PLAYBACK
+            }
+            val rate = Visualizer.getMaxCaptureRate().coerceAtMost(20_000)
+            v.setDataCaptureListener(
+                object : Visualizer.OnDataCaptureListener {
+                    override fun onWaveFormDataCapture(v: Visualizer?, waveform: ByteArray?, samplingRate: Int) = Unit
+                    override fun onFftDataCapture(v: Visualizer?, fft: ByteArray?, samplingRate: Int) {
+                        if (!active || fft == null || fft.size < 16) return
+                        processFft(fft)
+                    }
+                },
+                rate,
+                false,
+                true
+            )
+            v.enabled = true
+            visualizer = v
+            realVisualizerAttached = true
+            Log.i(TAG, "AudioSpectrumEngine: Visualizer(0) attached (size=$size, rate=${rate / 1000}Hz)")
+            true
+        }.onFailure {
+            realVisualizerAttached = false
+            Log.w(TAG, "AudioSpectrumEngine: Visualizer(0) unavailable (${it.message}), using organic fallback")
+        }.getOrDefault(false)
+        if (!ok) visualizer = null
+    }
+
+    private fun releaseVisualizer() {
+        val v = visualizer ?: return
+        visualizer = null
+        realVisualizerAttached = false
+        runCatching { v.enabled = false }
+        runCatching { v.setDataCaptureListener(null, 0, false, false) }
+        runCatching { v.release() }
+    }
+
+    private fun startFallbackMonitor() {
+        if (fallbackRunning) return
+        fallbackRunning = true
+        main.removeCallbacks(fallbackTicker)
+        main.postDelayed(fallbackTicker, 120L)
+    }
+
+    private fun stopFallbackMonitor() {
+        fallbackRunning = false
+        main.removeCallbacks(fallbackTicker)
+    }
+
+    private fun processFft(fft: ByteArray) {
+        val binCount = fft.size / 2
+        if (binCount < 16) return
+
+        // Логарифмические границы 5 музыкальных диапазонов
+        val ranges = intArrayOf(
+            1, minOf(3, binCount - 1),
+            4, minOf(8, binCount - 1),
+            9, minOf(18, binCount - 1),
+            19, minOf(36, binCount - 1),
+            37, minOf(62, binCount - 1)
+        )
+
+        var maxRaw = 0f
+        for (b in 0 until 5) {
+            val lo = ranges[b * 2]
+            val hi = ranges[b * 2 + 1]
+            var sum = 0f
+            var cnt = 0
+            for (k in lo..hi) {
+                val re = fft[k * 2].toFloat()
+                val im = fft[k * 2 + 1].toFloat()
+                val mag = hypot(re, im)
+                sum += mag
+                cnt++
+            }
+            val avg = if (cnt > 0) sum / cnt else 0f
+            rawBands[b] = avg
+            if (avg > maxRaw) maxRaw = avg
+        }
+
+        // Если поток абсолютно тихий (offload) — не обновляем lastRealFftMs, дадим фоллбэку подхватить
+        if (maxRaw < 1.8f) return
+
+        val now = SystemClock.elapsedRealtime()
+        lastRealFftMs = now
+
+        var energySum = 0f
+        for (b in 0 until 5) {
+            val v = rawBands[b]
+            // Адаптивный пик с быстрой атакой и плавным спадом (подстраивается под тихую и громкую музыку)
+            val prevPeak = bandPeaks[b]
+            val nextPeak = max(v, max(6.5f, prevPeak * 0.965f))
+            bandPeaks[b] = nextPeak
+            val scaled = sqrt((v / nextPeak).coerceIn(0f, 1.35f)).coerceIn(0f, 1f)
+            normBands[b] = scaled
+            energySum += scaled
+        }
+        val energy = (energySum / 5f).coerceIn(0f, 1f)
+
+        // Детектор басового удара (кик / дроп)
+        val bassNow = normBands[0] * 0.65f + normBands[1] * 0.35f
+        val bassFlux = (bassNow - avgBass * 1.16f).coerceAtLeast(0f)
+        avgBass = avgBass * 0.84f + bassNow * 0.16f
+
+        var beatImpulse = 0f
+        if (bassFlux > 0.09f && bassNow > 0.30f && (now - lastBeatMs) >= BEAT_COOLDOWN_MS) {
+            beatImpulse = (bassFlux * 2.9f).coerceIn(0.32f, 1f)
+            lastBeatMs = now
+        }
+
+        // Детектор высокочастотных искр (хэты / снейр / вокальные акценты)
+        val trebleNow = normBands[3] * 0.45f + normBands[4] * 0.55f
+        val trebleFlux = (trebleNow - avgTreble * 1.22f).coerceAtLeast(0f)
+        avgTreble = avgTreble * 0.85f + trebleNow * 0.15f
+
+        var trebleSpark = 0f
+        if (trebleFlux > 0.09f && trebleNow > 0.28f && (now - lastSparkMs) >= SPARK_COOLDOWN_MS) {
+            trebleSpark = (trebleFlux * 2.6f).coerceIn(0.28f, 1f)
+            lastSparkMs = now
+        }
+
+        val copy = normBands.copyOf()
+        main.post {
+            if (active) onFrame(copy, energy, beatImpulse, trebleSpark)
+        }
+    }
+
+    private fun emitOrganicFallbackFrame(now: Long) {
+        val audible = runCatching { audioManager?.isMusicActive == true }.getOrDefault(true)
+        if (!audible) {
+            for (i in normBands.indices) normBands[i] *= 0.65f
+            onFrame(normBands.copyOf(), 0.04f, 0f, 0f)
+            return
+        }
+
+        fallbackPhase += 0.24f
+        var beat = 0f
+        if (now >= fallbackNextBeatAt) {
+            beat = (0.48f + 0.42f * abs(sin(fallbackPhase * 0.73f))).coerceIn(0.4f, 0.95f)
+            fallbackNextBeatAt = now + (430L + ((abs(sin(fallbackPhase * 1.9f)) * 120f).toLong()))
+        }
+        val spark = if (sin(fallbackPhase * 3.7f) > 0.86f) 0.55f else 0f
+
+        for (i in 0 until 5) {
+            val h1 = 0.5f + 0.5f * sin(fallbackPhase * (1.35f + i * 0.41f) + i * 1.7f)
+            val h2 = 0.5f + 0.5f * sin(fallbackPhase * (2.65f - i * 0.22f) + i * 2.9f)
+            val kickBoost = if (i <= 1) beat * 0.52f else spark * 0.35f
+            normBands[i] = (0.18f + (h1 * 0.45f + h2 * 0.25f) + kickBoost).coerceIn(0.10f, 1f)
+        }
+        val energy = (normBands[0] + normBands[1] + normBands[2] + normBands[3] + normBands[4]) / 5f
+        onFrame(normBands.copyOf(), energy, beat, spark)
+    }
+}

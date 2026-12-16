@@ -90,6 +90,8 @@ data class FluidConfig(
     val enabled: Boolean = true,
     val hideHeadsUp: Boolean = true,
     val hideStatusBarIcons: Boolean = true, // Скрывать все значки статус-бара пока открыт остров
+    val showMusicFireworks: Boolean = true, // Оптоволоконный фейерверк в такт музыке
+    val alwaysShowOnAudio: Boolean = true,  // Показывать остров при любом звуке (даже не сворачивая YouTube)
     val showCalls: Boolean = true,
     val showTimers: Boolean = true,
     val showRecording: Boolean = true,
@@ -107,6 +109,8 @@ data class FluidConfig(
         const val KEY_ENABLED = "cos16_island_enabled"
         const val KEY_HIDE_HEADSUP = "cos16_island_hide_headsup"
         const val KEY_HIDE_SB_ICONS = "cos16_island_hide_sb_icons"
+        const val KEY_MUSIC_FIREWORKS = "cos16_island_fireworks"
+        const val KEY_ALWAYS_AUDIO = "cos16_island_always_audio"
         const val KEY_CALLS = "cos16_island_calls"
         const val KEY_TIMERS = "cos16_island_timers"
         const val KEY_RECORDING = "cos16_island_recording"
@@ -128,6 +132,8 @@ data class FluidConfig(
                 enabled = Settings.Global.getInt(cr, KEY_ENABLED, 1) == 1,
                 hideHeadsUp = Settings.Global.getInt(cr, KEY_HIDE_HEADSUP, 1) == 1,
                 hideStatusBarIcons = Settings.Global.getInt(cr, KEY_HIDE_SB_ICONS, 1) == 1,
+                showMusicFireworks = Settings.Global.getInt(cr, KEY_MUSIC_FIREWORKS, 1) == 1,
+                alwaysShowOnAudio = Settings.Global.getInt(cr, KEY_ALWAYS_AUDIO, 1) == 1,
                 showCalls = Settings.Global.getInt(cr, KEY_CALLS, 1) == 1,
                 showTimers = Settings.Global.getInt(cr, KEY_TIMERS, 1) == 1,
                 showRecording = Settings.Global.getInt(cr, KEY_RECORDING, 1) == 1,

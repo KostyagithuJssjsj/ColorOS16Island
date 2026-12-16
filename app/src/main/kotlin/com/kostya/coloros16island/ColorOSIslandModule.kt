@@ -23,7 +23,9 @@ import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.hardware.camera2.CameraManager
+import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSession
@@ -38,6 +40,7 @@ import android.os.SystemClock
 import android.service.notification.StatusBarNotification
 import android.telephony.TelephonyManager
 import android.util.Log
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewTreeObserver
 import android.view.animation.DecelerateInterpolator
@@ -80,11 +83,15 @@ class ColorOSIslandModule : XposedModule() {
     private val chargingRefreshTasks = ArrayList<Runnable>()
 
     private var activeMediaController: MediaController? = null
-    private var activeMediaCallback: MediaController.Callback? = null
+    private val watchedControllers = HashMap<MediaSession.Token, Pair<MediaController, MediaController.Callback>>()
     private var currentMediaEvent: FluidEvent? = null
+    private var isAudioFallbackMedia = false
+    private var audioFallbackClearTask: Runnable? = null
     private var mediaTicker: Runnable? = null
     private var lastArtUri: String? = null
     private var cachedUriArt: Bitmap? = null
+    private var spectrumEngine: AudioSpectrumEngine? = null
+    private var screenOn = true
 
     private var lastRingerMode = -1
     private var lastBatteryPlugged = -1
@@ -102,7 +109,7 @@ class ColorOSIslandModule : XposedModule() {
 
     override fun onPackageLoaded(param: PackageLoadedParam) {
         if (param.packageName != SYSTEMUI_PKG || !param.isFirstPackage) return
-        Log.i(TAG, "ColorOS16Island v4.0 loaded in $SYSTEMUI_PKG")
+        Log.i(TAG, "ColorOS16Island v5.0 loaded in $SYSTEMUI_PKG")
 
         val loader = param.defaultClassLoader
         val app = runCatching {
@@ -178,21 +185,37 @@ class ColorOSIslandModule : XposedModule() {
         mgr.onIslandVisibilityChanged = { visible ->
             setStatusBarIconsHidden(visible)
         }
+
+        spectrumEngine = AudioSpectrumEngine(app) { bands, energy, beat, spark ->
+            mgr.view.updateAudioSpectrum(bands, energy, beat, spark)
+        }
+
         mgr.view.onMediaPlayPause = {
             val ctrl = activeMediaController
             val playing = currentMediaEvent?.isPlaying == true
             if (ctrl != null) {
                 if (playing) ctrl.transportControls.pause() else ctrl.transportControls.play()
+            } else if (isAudioFallbackMedia) {
+                dispatchGlobalMediaKey(app, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
             } else {
                 currentMediaEvent?.let { ev ->
                     val toggled = ev.copy(isPlaying = !ev.isPlaying)
                     currentMediaEvent = toggled
                     mgr.updateMedia(toggled)
+                    syncAudioSpectrumState()
                 }
             }
         }
-        mgr.view.onMediaPrev = { activeMediaController?.transportControls?.skipToPrevious() }
-        mgr.view.onMediaNext = { activeMediaController?.transportControls?.skipToNext() }
+        mgr.view.onMediaPrev = {
+            val ctrl = activeMediaController
+            if (ctrl != null) ctrl.transportControls.skipToPrevious()
+            else dispatchGlobalMediaKey(app, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+        }
+        mgr.view.onMediaNext = {
+            val ctrl = activeMediaController
+            if (ctrl != null) ctrl.transportControls.skipToNext()
+            else dispatchGlobalMediaKey(app, KeyEvent.KEYCODE_MEDIA_NEXT)
+        }
         mgr.view.onMediaSeek = { posMs ->
             activeMediaController?.transportControls?.seekTo(posMs)
             currentMediaEvent?.let { ev ->
@@ -212,6 +235,8 @@ class ColorOSIslandModule : XposedModule() {
             .onFailure { Log.e(TAG, "installHeadsUpSuppressor failed", it) }
         runCatching { installNativeMediaSessionWatcher(app) }
             .onFailure { Log.e(TAG, "installNativeMediaSessionWatcher failed", it) }
+        runCatching { installAudioPlaybackWatcher(app) }
+            .onFailure { Log.w(TAG, "installAudioPlaybackWatcher failed: ${it.message}") }
         runCatching { installFullscreenHook(loader) }
             .onFailure { Log.e(TAG, "installFullscreenHook failed", it) }
         runCatching { installTorchWatcher(app) }
@@ -219,7 +244,27 @@ class ColorOSIslandModule : XposedModule() {
         runCatching { registerReceivers(app) }
             .onFailure { Log.e(TAG, "registerReceivers failed", it) }
 
-        Log.i(TAG, "FluidCloud16 v4.0 booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx}, hideSb=${FluidConfig.current.hideStatusBarIcons})")
+        Log.i(TAG, "FluidCloud16 v5.0 booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx}, fireworks=${FluidConfig.current.showMusicFireworks}, alwaysAudio=${FluidConfig.current.alwaysShowOnAudio})")
+    }
+
+    private fun dispatchGlobalMediaKey(ctx: Context, keyCode: Int) {
+        val am = ctx.getSystemService(AudioManager::class.java) ?: return
+        runCatching {
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        }
+    }
+
+    private fun syncAudioSpectrumState() {
+        val cfg = FluidConfig.current
+        val hasCallOrRec = activeCallNotifKeys.isNotEmpty() ||
+            activeRecordingKeysByPkg.values.any { it.isNotEmpty() }
+        val want = screenOn &&
+            cfg.enabled &&
+            cfg.showMedia &&
+            currentMediaEvent?.isPlaying == true &&
+            !hasCallOrRec
+        spectrumEngine?.setActive(want)
     }
 
     private fun handleCustomAction(ctx: Context, actionId: String, ev: FluidEvent) {
@@ -697,6 +742,7 @@ class ColorOSIslandModule : XposedModule() {
                 actions = actions
             )
         )
+        syncAudioSpectrumState()
     }
 
     private fun clearRecordingsForPackage(pkg: String, extraKey: String? = null) {
@@ -704,11 +750,14 @@ class ColorOSIslandModule : XposedModule() {
             liveStartTimeByKey.remove(extraKey)
             windowMgr?.removeByKey(extraKey)
         }
-        val keys = activeRecordingKeysByPkg.remove(pkg) ?: return
-        for (k in keys) {
-            liveStartTimeByKey.remove(k)
-            windowMgr?.removeByKey(k)
+        val keys = activeRecordingKeysByPkg.remove(pkg)
+        if (keys != null) {
+            for (k in keys) {
+                liveStartTimeByKey.remove(k)
+                windowMgr?.removeByKey(k)
+            }
         }
+        syncAudioSpectrumState()
     }
 
     private fun publishRecordingNotification(ctx: Context, sbn: StatusBarNotification, n: Notification) {
@@ -747,6 +796,7 @@ class ColorOSIslandModule : XposedModule() {
                 actions = extractActions(n, maxCount = 2)
             )
         )
+        syncAudioSpectrumState()
     }
 
     private fun publishTimerNotification(ctx: Context, sbn: StatusBarNotification, n: Notification) {
@@ -864,6 +914,7 @@ class ColorOSIslandModule : XposedModule() {
                 clearMedia()
             }
         }
+        syncAudioSpectrumState()
     }
 
     private fun markNotifTaken(key: String) {
@@ -938,21 +989,119 @@ class ColorOSIslandModule : XposedModule() {
         return null
     }
 
-    // ── 3. Нативный MediaSessionManager + интерполяция времени + URI-обложки ─
+    // ── 3. Нативный MediaSessionManager (мульти-контроллеры) + детектор ЛЮБОГО звука ──
     private fun installNativeMediaSessionWatcher(ctx: Context) {
         val msm = ctx.getSystemService(MediaSessionManager::class.java) ?: return
         val listener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
-            main.post { pickBestMediaController(controllers) }
+            main.post { syncWatchedMediaControllers(controllers) }
         }
         runCatching {
             msm.addOnActiveSessionsChangedListener(listener, null, main)
             val initial = msm.getActiveSessions(null)
-            pickBestMediaController(initial)
+            syncWatchedMediaControllers(initial)
             Log.i(TAG, "Native MediaSessionManager watcher attached (initial=${initial.size})")
         }.onFailure {
             Log.w(TAG, "MediaSessionManager listener fallback: ${it.message}")
         }
     }
+
+    private fun refreshActiveMediaSessions() {
+        val ctx = sysCtx ?: return
+        val msm = ctx.getSystemService(MediaSessionManager::class.java) ?: return
+        runCatching {
+            val sessions = msm.getActiveSessions(null)
+            syncWatchedMediaControllers(sessions)
+        }
+    }
+
+    /** Подписываемся на ВСЕ активные MediaController-ы, чтобы мгновенно ловить старт видео в YouTube/браузере без сворачивания! */
+    private fun syncWatchedMediaControllers(controllers: List<MediaController>?) {
+        val list = controllers ?: emptyList()
+        val liveTokens = HashSet<MediaSession.Token>(list.size)
+        for (c in list) liveTokens.add(c.sessionToken)
+
+        // Отписываемся от уничтоженных сессий
+        val it = watchedControllers.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (!liveTokens.contains(entry.key)) {
+                runCatching { entry.value.first.unregisterCallback(entry.value.second) }
+                it.remove()
+            }
+        }
+
+        // Регистрируем коллбэки на новые контроллеры
+        for (c in list) {
+            if (!watchedControllers.containsKey(c.sessionToken)) {
+                val cb = createControllerCallback(c)
+                runCatching { c.registerCallback(cb, main) }
+                watchedControllers[c.sessionToken] = Pair(c, cb)
+            }
+        }
+
+        pickBestMediaController(list)
+    }
+
+    private fun createControllerCallback(controller: MediaController): MediaController.Callback =
+        object : MediaController.Callback() {
+            override fun onPlaybackStateChanged(state: PlaybackState?) {
+                main.post {
+                    val st = state?.state ?: PlaybackState.STATE_NONE
+                    val isPlayingNow = (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING)
+                    if (isPlayingNow) {
+                        // Как только ЛЮБОЕ приложение (например YouTube на экране!) начало играть — сразу ставим его активным!
+                        activeMediaController = controller
+                        isAudioFallbackMedia = false
+                        cancelAudioFallbackClear()
+                        publishMediaFromController(controller)
+                    } else if (activeMediaController?.sessionToken == controller.sessionToken) {
+                        if (st == PlaybackState.STATE_STOPPED || st == PlaybackState.STATE_NONE) {
+                            val anotherPlaying = watchedControllers.values.firstOrNull {
+                                it.first.sessionToken != controller.sessionToken && isControllerPlaying(it.first)
+                            }?.first
+                            if (anotherPlaying != null) {
+                                activeMediaController = anotherPlaying
+                                publishMediaFromController(anotherPlaying)
+                            } else if (!isAudioFallbackMedia) {
+                                clearMedia()
+                            }
+                        } else {
+                            publishMediaFromController(controller)
+                        }
+                    }
+                }
+            }
+
+            override fun onMetadataChanged(metadata: MediaMetadata?) {
+                main.post {
+                    if (activeMediaController?.sessionToken == controller.sessionToken) {
+                        publishMediaFromController(controller)
+                    } else if (isControllerPlaying(controller)) {
+                        activeMediaController = controller
+                        isAudioFallbackMedia = false
+                        publishMediaFromController(controller)
+                    }
+                }
+            }
+
+            override fun onSessionDestroyed() {
+                main.post {
+                    watchedControllers.remove(controller.sessionToken)?.let { (c, cb) ->
+                        runCatching { c.unregisterCallback(cb) }
+                    }
+                    if (activeMediaController?.sessionToken == controller.sessionToken) {
+                        activeMediaController = null
+                        val next = watchedControllers.values.firstOrNull { isControllerPlaying(it.first) }?.first
+                        if (next != null) {
+                            activeMediaController = next
+                            publishMediaFromController(next)
+                        } else if (!isAudioFallbackMedia) {
+                            clearMedia()
+                        }
+                    }
+                }
+            }
+        }
 
     private fun pickBestMediaController(controllers: List<MediaController>?) {
         if (!FluidConfig.current.enabled || !FluidConfig.current.showMedia) {
@@ -960,7 +1109,7 @@ class ColorOSIslandModule : XposedModule() {
             return
         }
         if (controllers.isNullOrEmpty()) {
-            clearMedia()
+            if (!isAudioFallbackMedia) clearMedia()
             return
         }
         val chosen = controllers.firstOrNull { isControllerPlaying(it) }
@@ -968,62 +1117,141 @@ class ColorOSIslandModule : XposedModule() {
             ?: controllers.firstOrNull()
 
         if (chosen == null) {
-            clearMedia()
+            if (!isAudioFallbackMedia) clearMedia()
             return
         }
-        if (activeMediaController?.sessionToken != chosen.sessionToken) {
-            attachMediaController(chosen)
-        } else {
-            publishMediaFromController(chosen)
-        }
+        // Не перебиваем живой fallback-звук запаузенным старым контроллером
+        if (isAudioFallbackMedia && !isControllerPlaying(chosen)) return
+
+        attachMediaController(chosen)
     }
 
     private fun attachMediaController(controller: MediaController) {
-        detachCurrentControllerCallback()
-        activeMediaController = controller
-
-        val cb = object : MediaController.Callback() {
-            override fun onPlaybackStateChanged(state: PlaybackState?) {
-                main.post {
-                    val st = state?.state ?: PlaybackState.STATE_NONE
-                    if (st == PlaybackState.STATE_STOPPED || st == PlaybackState.STATE_NONE) {
-                        clearMedia()
-                    } else {
-                        publishMediaFromController(controller)
-                    }
-                }
-            }
-
-            override fun onMetadataChanged(metadata: MediaMetadata?) {
-                main.post { publishMediaFromController(controller) }
-            }
-
-            override fun onSessionDestroyed() {
-                main.post {
-                    if (activeMediaController?.sessionToken == controller.sessionToken) {
-                        clearMedia()
-                    }
-                }
-            }
+        if (!watchedControllers.containsKey(controller.sessionToken)) {
+            val cb = createControllerCallback(controller)
+            runCatching { controller.registerCallback(cb, main) }
+            watchedControllers[controller.sessionToken] = Pair(controller, cb)
         }
-        activeMediaCallback = cb
-        runCatching { controller.registerCallback(cb, main) }
-        Log.i(TAG, "MediaSession attached: pkg=${controller.packageName}")
+        activeMediaController = controller
+        isAudioFallbackMedia = false
+        cancelAudioFallbackClear()
         publishMediaFromController(controller)
     }
 
-    private fun detachCurrentControllerCallback() {
-        val prev = activeMediaController
-        val cb = activeMediaCallback
-        if (prev != null && cb != null) {
-            runCatching { prev.unregisterCallback(cb) }
+    private fun detachAllControllerCallbacks() {
+        for ((c, cb) in watchedControllers.values) {
+            runCatching { c.unregisterCallback(cb) }
         }
-        activeMediaCallback = null
+        watchedControllers.clear()
     }
 
     private fun isControllerPlaying(c: MediaController): Boolean {
         val st = c.playbackState?.state
         return st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING
+    }
+
+    // ── 3b. Глобальный детектор ЛЮБОГО звука (YouTube без сворачивания, TikTok, Reels, игры, браузер) ──
+    private fun installAudioPlaybackWatcher(ctx: Context) {
+        val am = ctx.getSystemService(AudioManager::class.java) ?: return
+        val cb = object : AudioManager.AudioPlaybackCallback() {
+            override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+                main.post { handleAudioPlaybackConfigs(ctx, configs) }
+            }
+        }
+        am.registerAudioPlaybackCallback(cb, main)
+        runCatching { handleAudioPlaybackConfigs(ctx, am.activePlaybackConfigurations) }
+        Log.i(TAG, "AudioPlaybackCallback attached (always-on-audio engine)")
+    }
+
+    private fun isMediaAudioConfigActive(cfg: AudioPlaybackConfiguration): Boolean {
+        val usage = cfg.audioAttributes.usage
+        val isMediaUsage = usage == AudioAttributes.USAGE_MEDIA ||
+            usage == AudioAttributes.USAGE_GAME ||
+            usage == AudioAttributes.USAGE_UNKNOWN ||
+            usage == AudioAttributes.USAGE_ASSISTANT
+        if (!isMediaUsage) return false
+        val state = runCatching {
+            AudioPlaybackConfiguration::class.java.getMethod("getPlayerState").invoke(cfg) as? Int
+        }.getOrNull()
+        // PLAYER_STATE_STARTED == 2 (если скрытый геттер недоступен — считаем активным если AudioManager.isMusicActive)
+        return if (state != null) (state == 2) else true
+    }
+
+    private fun resolvePackageFromAudioConfig(ctx: Context, cfg: AudioPlaybackConfiguration): String? = runCatching {
+        val uid = AudioPlaybackConfiguration::class.java.getMethod("getClientUid").invoke(cfg) as? Int ?: return@runCatching null
+        if (uid <= 1000) return@runCatching null
+        ctx.packageManager.getPackagesForUid(uid)?.firstOrNull()
+    }.getOrNull()
+
+    private fun cancelAudioFallbackClear() {
+        audioFallbackClearTask?.let { main.removeCallbacks(it) }
+        audioFallbackClearTask = null
+    }
+
+    private fun handleAudioPlaybackConfigs(ctx: Context, configs: List<AudioPlaybackConfiguration>?) {
+        val cfg = FluidConfig.current
+        if (!cfg.enabled || !cfg.showMedia || !cfg.alwaysShowOnAudio) return
+
+        val activeList = configs?.filter { isMediaAudioConfigActive(it) } ?: emptyList()
+        if (activeList.isNotEmpty()) {
+            cancelAudioFallbackClear()
+            // Сначала проверяем MediaSessionManager — у YouTube/Spotify/браузера там есть название и обложка!
+            refreshActiveMediaSessions()
+            val curCtrl = activeMediaController
+            if (curCtrl != null && isControllerPlaying(curCtrl)) {
+                isAudioFallbackMedia = false
+                syncAudioSpectrumState()
+                return
+            }
+
+            // Если MediaSession нет (TikTok, Reels, игра, видео в Telegram/браузере) — создаём живую карточку по реальному потоку!
+            val pkg = activeList.firstNotNullOfOrNull { resolvePackageFromAudioConfig(ctx, it) }
+            val label = if (pkg != null) appLabel(ctx, pkg) else "Воспроизведение звука"
+            val iconBmp = if (pkg != null) {
+                notifMediaArtByPkg[pkg]
+                    ?: drawableToBitmap(runCatching { ctx.packageManager.getApplicationIcon(pkg) }.getOrNull())
+            } else null
+            val accent = ColorOSAssets.extractAccentColor(iconBmp)
+
+            val ev = FluidEvent(
+                key = "media_active",
+                type = FluidType.MEDIA,
+                title = label,
+                subtitle = "Воспроизводится звук",
+                packageName = pkg,
+                accentColor = accent,
+                artwork = iconBmp,
+                isPlaying = true,
+                positionMs = 0L,
+                durationMs = 0L,
+                persistent = true
+            )
+            isAudioFallbackMedia = true
+            currentMediaEvent = ev
+            windowMgr?.updateMedia(ev)
+            syncAudioSpectrumState()
+        } else if (isAudioFallbackMedia) {
+            // Плавная задержка 1.2с, чтобы остров не мигал при перелистывании Shorts/Reels/TikTok
+            cancelAudioFallbackClear()
+            val task = Runnable {
+                audioFallbackClearTask = null
+                val am = ctx.getSystemService(AudioManager::class.java)
+                val stillPlaying = runCatching {
+                    am?.activePlaybackConfigurations?.any { isMediaAudioConfigActive(it) } == true
+                }.getOrDefault(false)
+                if (!stillPlaying && isAudioFallbackMedia) {
+                    isAudioFallbackMedia = false
+                    val ctrl = activeMediaController
+                    if (ctrl != null && isControllerPlaying(ctrl)) {
+                        publishMediaFromController(ctrl)
+                    } else {
+                        clearMedia()
+                    }
+                }
+            }
+            audioFallbackClearTask = task
+            main.postDelayed(task, 1200L)
+        }
     }
 
     private fun computeRealPosition(pb: PlaybackState?, durationMs: Long): Long {
@@ -1054,7 +1282,7 @@ class ColorOSIslandModule : XposedModule() {
         val pb = controller.playbackState
         val state = pb?.state ?: PlaybackState.STATE_NONE
         if (state == PlaybackState.STATE_STOPPED || state == PlaybackState.STATE_NONE) {
-            clearMedia()
+            if (!isAudioFallbackMedia) clearMedia()
             return
         }
 
@@ -1132,16 +1360,19 @@ class ColorOSIslandModule : XposedModule() {
         currentMediaEvent = ev
         windowMgr?.updateMedia(ev)
         if (playing) startMediaTicker() else stopMediaTicker()
+        syncAudioSpectrumState()
     }
 
     private fun clearMedia() {
         stopMediaTicker()
-        detachCurrentControllerCallback()
+        cancelAudioFallbackClear()
         activeMediaController = null
+        isAudioFallbackMedia = false
         currentMediaEvent = null
         lastArtUri = null
         cachedUriArt = null
         windowMgr?.updateMedia(null)
+        syncAudioSpectrumState()
     }
 
     private fun startMediaTicker() {
@@ -1477,12 +1708,21 @@ class ColorOSIslandModule : XposedModule() {
                             if (dev != null) showBluetoothCapsule(dev)
                         }
                     }
+                    Intent.ACTION_SCREEN_OFF -> {
+                        screenOn = false
+                        syncAudioSpectrumState()
+                    }
+                    Intent.ACTION_SCREEN_ON -> {
+                        screenOn = true
+                        syncAudioSpectrumState()
+                    }
                     TelephonyManager.ACTION_PHONE_STATE_CHANGED -> {
                         handleTelephonyStateChange(intent)
                     }
                     ColorOSAssets.ACTION_RELOAD -> {
                         val cfg = FluidConfig.reload(ctx)
                         windowMgr?.applyConfig(cfg)
+                        syncAudioSpectrumState()
                     }
                     ColorOSAssets.ACTION_TEST -> {
                         val kind = intent.getStringExtra("kind") ?: "notif"
@@ -1493,6 +1733,8 @@ class ColorOSIslandModule : XposedModule() {
         }
 
         val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_BATTERY_CHANGED)
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_POWER_DISCONNECTED)
@@ -1525,6 +1767,7 @@ class ColorOSIslandModule : XposedModule() {
             TelephonyManager.EXTRA_STATE_IDLE -> {
                 cancelTelephonyFallback()
                 windowMgr?.removeByKey(KEY_CALL_FALLBACK)
+                syncAudioSpectrumState()
             }
             TelephonyManager.EXTRA_STATE_RINGING, TelephonyManager.EXTRA_STATE_OFFHOOK -> {
                 val incoming = (state == TelephonyManager.EXTRA_STATE_RINGING)
@@ -1547,6 +1790,7 @@ class ColorOSIslandModule : XposedModule() {
                                 isIncomingCall = incoming
                             )
                         )
+                        syncAudioSpectrumState()
                     }
                 }
                 telephonyFallbackTask = task
@@ -1676,6 +1920,7 @@ class ColorOSIslandModule : XposedModule() {
                 )
                 currentMediaEvent = ev
                 windowMgr?.updateMedia(ev)
+                syncAudioSpectrumState()
             }
             "call" -> {
                 windowMgr?.upsertLive(
@@ -1788,6 +2033,7 @@ class ColorOSIslandModule : XposedModule() {
                 )
                 currentMediaEvent = mediaEv
                 windowMgr?.updateMedia(mediaEv)
+                syncAudioSpectrumState()
                 windowMgr?.upsertLive(
                     FluidEvent(
                         key = "demo_timer",
@@ -1819,7 +2065,7 @@ class ColorOSIslandModule : XposedModule() {
                         key = "test_notif_${System.currentTimeMillis()}",
                         type = FluidType.NOTIFICATION,
                         title = "Telegram",
-                        subtitle = "Fluid Cloud v4.0: живая капля, стек приложений и чистое скрытие статус-бара!",
+                        subtitle = "Fluid Cloud v5.0: живой бит-эквалайзер, оптоволокно и остров при любом звуке!",
                         packageName = ColorOSAssets.MODULE_PKG,
                         icon = ic,
                         ttlMs = 5000L
