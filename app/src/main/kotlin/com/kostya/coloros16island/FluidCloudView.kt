@@ -75,9 +75,9 @@ class FluidCloudView(context: Context) : View(context) {
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
         .toFloat().coerceAtLeast(24f)
 
-    private val cameraDia: Float get() = dp(20f)
-    private val cameraHalfClear: Float get() = dp(16f) // Зазор от центра камеры до контента
-    private val dropletGap: Float get() = dp(6.5f)     // Точный iOS-промежуток между капсулой и отделённой каплей
+    private val cameraDia: Float get() = dp(18f)
+    private val cameraHalfClear: Float get() = dp(13.5f) // Компактный зазор под небольшой вырез камеры Redmi Note 12 4G
+    private val dropletGap: Float get() = dp(5.5f)       // Пропорциональный iOS-промежуток до отделённой капли
 
     private val taptic = TapticEngine(context)
     private var privacyCameraActive = false
@@ -1091,7 +1091,7 @@ class FluidCloudView(context: Context) : View(context) {
                 )
             }
             FluidMode.EXPANDED -> {
-                val w = min(screenW - dp(22f), dp(390f))
+                val w = min(screenW - dp(30f), dp(354f))
                 val h = expandedHeightFor(active)
                 nextTouchRect.set(
                     (centerX - w / 2f - dp(6f)).toInt().coerceAtLeast(0),
@@ -1295,73 +1295,74 @@ class FluidCloudView(context: Context) : View(context) {
     private fun compactWidthFor(ev: FluidEvent?): Float {
         val hideSb = cfg.hideStatusBarIcons
         val hasDrop = (secondary != null)
+        // Компактные пропорции под небольшой вырез Redmi Note 12 4G (tapas, 1080x2400)
         val raw = if (hideSb) {
             when (ev?.type) {
-                FluidType.PRIVACY -> TapasDeviceProfile.ptToPx(104f, screenW)
-                FluidType.UNLOCK -> TapasDeviceProfile.ptToPx(156f, screenW)
-                FluidType.TORCH -> TapasDeviceProfile.ptToPx(176f, screenW)
-                FluidType.MEDIA -> TapasDeviceProfile.ptToPx(194f, screenW)
-                FluidType.TIMER -> TapasDeviceProfile.ptToPx(194f, screenW)
-                FluidType.RECORDING -> TapasDeviceProfile.ptToPx(194f, screenW)
-                FluidType.HOTSPOT -> TapasDeviceProfile.ptToPx(192f, screenW)
-                FluidType.PROGRESS -> TapasDeviceProfile.ptToPx(192f, screenW)
-                FluidType.BLUETOOTH -> TapasDeviceProfile.ptToPx(196f, screenW)
-                FluidType.RINGER -> TapasDeviceProfile.ptToPx(204f, screenW)
-                FluidType.LOW_BATTERY -> TapasDeviceProfile.ptToPx(214f, screenW)
-                FluidType.CHARGING -> TapasDeviceProfile.ptToPx(214f, screenW)
-                FluidType.CALL -> TapasDeviceProfile.ptToPx(216f, screenW)
-                FluidType.NAVIGATION -> TapasDeviceProfile.ptToPx(210f, screenW)
-                FluidType.LIVE_UPDATE -> TapasDeviceProfile.ptToPx(212f, screenW)
-                FluidType.NOTIFICATION -> if (hasDrop) TapasDeviceProfile.ptToPx(218f, screenW) else TapasDeviceProfile.ptToPx(248f, screenW)
+                FluidType.PRIVACY -> TapasDeviceProfile.ptToPx(86f, screenW)
+                FluidType.UNLOCK -> TapasDeviceProfile.ptToPx(134f, screenW)
+                FluidType.TORCH -> TapasDeviceProfile.ptToPx(146f, screenW)
+                FluidType.MEDIA -> TapasDeviceProfile.ptToPx(160f, screenW)
+                FluidType.TIMER -> TapasDeviceProfile.ptToPx(164f, screenW)
+                FluidType.RECORDING -> TapasDeviceProfile.ptToPx(164f, screenW)
+                FluidType.HOTSPOT -> TapasDeviceProfile.ptToPx(160f, screenW)
+                FluidType.PROGRESS -> TapasDeviceProfile.ptToPx(160f, screenW)
+                FluidType.BLUETOOTH -> TapasDeviceProfile.ptToPx(164f, screenW)
+                FluidType.RINGER -> TapasDeviceProfile.ptToPx(170f, screenW)
+                FluidType.LOW_BATTERY -> TapasDeviceProfile.ptToPx(178f, screenW)
+                FluidType.CHARGING -> TapasDeviceProfile.ptToPx(178f, screenW)
+                FluidType.CALL -> TapasDeviceProfile.ptToPx(180f, screenW)
+                FluidType.NAVIGATION -> TapasDeviceProfile.ptToPx(176f, screenW)
+                FluidType.LIVE_UPDATE -> TapasDeviceProfile.ptToPx(176f, screenW)
+                FluidType.NOTIFICATION -> if (hasDrop) TapasDeviceProfile.ptToPx(182f, screenW) else TapasDeviceProfile.ptToPx(206f, screenW)
                 null -> cameraDia
             }
         } else {
             when (ev?.type) {
-                FluidType.PRIVACY -> TapasDeviceProfile.ptToPx(98f, screenW)
-                FluidType.UNLOCK -> TapasDeviceProfile.ptToPx(148f, screenW)
-                FluidType.TORCH -> TapasDeviceProfile.ptToPx(158f, screenW)
-                FluidType.MEDIA -> TapasDeviceProfile.ptToPx(172f, screenW)
-                FluidType.TIMER -> TapasDeviceProfile.ptToPx(174f, screenW)
-                FluidType.RECORDING -> TapasDeviceProfile.ptToPx(174f, screenW)
-                FluidType.HOTSPOT -> TapasDeviceProfile.ptToPx(174f, screenW)
-                FluidType.PROGRESS -> TapasDeviceProfile.ptToPx(174f, screenW)
-                FluidType.BLUETOOTH -> TapasDeviceProfile.ptToPx(176f, screenW)
-                FluidType.RINGER -> TapasDeviceProfile.ptToPx(182f, screenW)
-                FluidType.LOW_BATTERY -> TapasDeviceProfile.ptToPx(190f, screenW)
-                FluidType.CHARGING -> TapasDeviceProfile.ptToPx(190f, screenW)
-                FluidType.CALL -> TapasDeviceProfile.ptToPx(188f, screenW)
-                FluidType.NAVIGATION -> TapasDeviceProfile.ptToPx(186f, screenW)
-                FluidType.LIVE_UPDATE -> TapasDeviceProfile.ptToPx(186f, screenW)
-                FluidType.NOTIFICATION -> TapasDeviceProfile.ptToPx(210f, screenW)
+                FluidType.PRIVACY -> TapasDeviceProfile.ptToPx(82f, screenW)
+                FluidType.UNLOCK -> TapasDeviceProfile.ptToPx(128f, screenW)
+                FluidType.TORCH -> TapasDeviceProfile.ptToPx(138f, screenW)
+                FluidType.MEDIA -> TapasDeviceProfile.ptToPx(148f, screenW)
+                FluidType.TIMER -> TapasDeviceProfile.ptToPx(150f, screenW)
+                FluidType.RECORDING -> TapasDeviceProfile.ptToPx(150f, screenW)
+                FluidType.HOTSPOT -> TapasDeviceProfile.ptToPx(150f, screenW)
+                FluidType.PROGRESS -> TapasDeviceProfile.ptToPx(150f, screenW)
+                FluidType.BLUETOOTH -> TapasDeviceProfile.ptToPx(152f, screenW)
+                FluidType.RINGER -> TapasDeviceProfile.ptToPx(158f, screenW)
+                FluidType.LOW_BATTERY -> TapasDeviceProfile.ptToPx(164f, screenW)
+                FluidType.CHARGING -> TapasDeviceProfile.ptToPx(164f, screenW)
+                FluidType.CALL -> TapasDeviceProfile.ptToPx(164f, screenW)
+                FluidType.NAVIGATION -> TapasDeviceProfile.ptToPx(162f, screenW)
+                FluidType.LIVE_UPDATE -> TapasDeviceProfile.ptToPx(162f, screenW)
+                FluidType.NOTIFICATION -> TapasDeviceProfile.ptToPx(180f, screenW)
                 null -> cameraDia
             }
         }
         val cap = when {
-            hideSb && hasDrop -> (screenW - cfg.pillHeightPx - dp(38f)).coerceAtMost(dp(224f))
-            hideSb -> (screenW - dp(34f)).coerceAtMost(dp(270f))
-            ev?.type == FluidType.NOTIFICATION -> (screenW - dp(68f)).coerceIn(dp(180f), dp(260f))
-            else -> (screenW * 0.48f).coerceAtMost(dp(196f))
+            hideSb && hasDrop -> (screenW - cfg.pillHeightPx - dp(44f)).coerceAtMost(dp(194f))
+            hideSb -> (screenW - dp(44f)).coerceAtMost(dp(228f))
+            ev?.type == FluidType.NOTIFICATION -> (screenW - dp(76f)).coerceIn(dp(160f), dp(218f))
+            else -> (screenW * 0.44f).coerceAtMost(dp(174f))
         }
         return raw.coerceAtMost(cap)
     }
 
     private fun expandedHeightFor(ev: FluidEvent?): Float = when (ev?.type) {
-        FluidType.MEDIA -> dp(186f)
-        FluidType.NOTIFICATION -> dp(148f)
-        FluidType.NAVIGATION -> dp(140f)
-        FluidType.LIVE_UPDATE -> dp(146f)
-        FluidType.PROGRESS -> dp(138f)
-        FluidType.HOTSPOT -> dp(116f)
-        FluidType.CALL -> dp(96f)
-        FluidType.TIMER -> dp(96f)
-        FluidType.RECORDING -> dp(96f)
-        FluidType.BLUETOOTH -> dp(94f)
-        FluidType.TORCH -> dp(98f)
-        FluidType.LOW_BATTERY -> dp(92f)
-        FluidType.UNLOCK -> dp(88f)
-        FluidType.PRIVACY -> dp(88f)
-        FluidType.CHARGING -> dp(82f)
-        else -> dp(96f)
+        FluidType.MEDIA -> dp(168f)
+        FluidType.NOTIFICATION -> dp(134f)
+        FluidType.NAVIGATION -> dp(128f)
+        FluidType.LIVE_UPDATE -> dp(132f)
+        FluidType.PROGRESS -> dp(126f)
+        FluidType.HOTSPOT -> dp(104f)
+        FluidType.CALL -> dp(86f)
+        FluidType.TIMER -> dp(86f)
+        FluidType.RECORDING -> dp(86f)
+        FluidType.BLUETOOTH -> dp(84f)
+        FluidType.TORCH -> dp(88f)
+        FluidType.LOW_BATTERY -> dp(82f)
+        FluidType.UNLOCK -> dp(80f)
+        FluidType.PRIVACY -> dp(80f)
+        FluidType.CHARGING -> dp(74f)
+        else -> dp(86f)
     }
 
     private fun expandedRadiusFor(ev: FluidEvent?, expH: Float): Float {
@@ -1480,7 +1481,7 @@ class FluidCloudView(context: Context) : View(context) {
                 spShiftX.configure(390f, 0.84f)
 
                 val expH = expandedHeightFor(active)
-                spW.target = min(screenW - dp(22f), dp(390f))
+                spW.target = min(screenW - dp(30f), dp(354f))
                 spH.target = expH
                 spTop.target = compactTop
                 spRad.target = expandedRadiusFor(active, expH)
@@ -1978,20 +1979,20 @@ class FluidCloudView(context: Context) : View(context) {
 
     private fun drawCompact(canvas: Canvas, r: RectF, cameraCx: Float, ev: FluidEvent, alpha: Int) {
         val cy = r.centerY()
-        val pad = dp(8f)
-        val iconSz = (r.height() - dp(12f)).coerceIn(dp(18f), dp(25f))
+        val pad = dp(6.5f)
+        val iconSz = (r.height() - dp(9.5f)).coerceIn(dp(15.5f), dp(22f))
         val leftX = r.left + pad
         val iconTop = cy - iconSz / 2f
         val leftZoneEnd = cameraCx - cameraHalfClear
         val rightZoneStart = cameraCx + cameraHalfClear
-        val rightZoneEnd = r.right - pad - dp(2f)
+        val rightZoneEnd = r.right - pad - dp(1.5f)
 
         when (ev.type) {
             FluidType.MEDIA -> {
-                // 1:1 iPhone: скруглённая обложка 22dp слева + 6-полосный цветной iOS-эквалайзер справа
-                drawRoundedArtwork(canvas, ev, leftX, iconTop, iconSz, dp(6f), alpha)
-                val wfW = dp(21f)
-                drawVoiceprint(canvas, rightZoneEnd - wfW, cy, wfW, dp(13.5f), ev.accentColor, alpha, ev.isPlaying)
+                // 1:1 iPhone: скруглённая обложка слева + 6-полосный цветной iOS-эквалайзер справа
+                drawRoundedArtwork(canvas, ev, leftX, iconTop, iconSz, dp(5f), alpha)
+                val wfW = dp(18.5f)
+                drawVoiceprint(canvas, rightZoneEnd - wfW, cy, wfW, dp(12f), ev.accentColor, alpha, ev.isPlaying)
             }
 
             FluidType.CALL -> {

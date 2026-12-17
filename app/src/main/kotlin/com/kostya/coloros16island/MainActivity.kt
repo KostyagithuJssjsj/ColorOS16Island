@@ -180,11 +180,11 @@ class MainActivity : Activity() {
         }
         calCard.addView(hLabel)
         calCard.addView(SeekBar(this).apply {
-            max = 52
-            progress = (cfg.pillHeightPx - 72).coerceIn(0, 52)
+            max = 60
+            progress = (cfg.pillHeightPx - 56).coerceIn(0, 60)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    val v = p + 72
+                    val v = p + 56
                     hLabel.text = "Высота капсулы: ${v}px"
                     if (fromUser) putGlobal(FluidConfig.KEY_PILL_H, v)
                 }

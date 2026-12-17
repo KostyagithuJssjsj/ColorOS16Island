@@ -34,9 +34,9 @@ object TapasDeviceProfile {
     const val IOS_DROPLET_GAP_PT = 6.5f
     const val IOS_TOP_INSET_PT = 11.33f
 
-    // Tapas hardware fallback defaults (1080x2400)
-    const val TAPAS_DEFAULT_CENTER_Y_PX = 52
-    const val TAPAS_DEFAULT_PILL_HEIGHT_PX = 96
+    // Tapas hardware fallback defaults (1080x2400, компактная посадка под небольшой вырез камеры)
+    const val TAPAS_DEFAULT_CENTER_Y_PX = 48
+    const val TAPAS_DEFAULT_PILL_HEIGHT_PX = 76
 
     val isTapasDevice: Boolean
         get() {

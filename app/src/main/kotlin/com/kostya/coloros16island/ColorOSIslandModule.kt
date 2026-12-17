@@ -127,20 +127,19 @@ class ColorOSIslandModule : XposedModule() {
     private var currentSbAlpha = 1f
     private var sbAnimator: ValueAnimator? = null
 
-    private fun isMainSystemUiProcess(): Boolean {
+    private fun isSubprocess(): Boolean {
         val proc = runCatching { Application.getProcessName() }.getOrNull()
-        return proc.isNullOrEmpty() || proc == SYSTEMUI_PKG
+        return !proc.isNullOrEmpty() && proc.contains(':')
     }
 
     override fun onPackageLoaded(param: PackageLoadedParam) {
         if (param.packageName != SYSTEMUI_PKG || !param.isFirstPackage) return
-        // Критично: отсекаем подпроцессы com.android.systemui:screenshot, :recents, :aod и т.д.
-        // Иначе в момент создания скриншота/анимации поднимается второй дублирующий остров!
-        if (!isMainSystemUiProcess()) {
-            Log.i(TAG, "Skipping non-main SystemUI subprocess: ${runCatching { Application.getProcessName() }.getOrNull()}")
+        // Критично: отсекаем только дочерние подпроцессы com.android.systemui:screenshot, :recents, :aod и т.д.
+        if (isSubprocess()) {
+            Log.i(TAG, "Skipping SystemUI subprocess: ${runCatching { Application.getProcessName() }.getOrNull()}")
             return
         }
-        Log.i(TAG, "ColorOS16Island v5.0 loaded in $SYSTEMUI_PKG")
+        Log.i(TAG, "ColorOS16Island v5.0 loaded in $SYSTEMUI_PKG (proc=${runCatching { Application.getProcessName() }.getOrNull()})")
 
         val loader = param.defaultClassLoader
         val app = runCatching {
@@ -156,6 +155,18 @@ class ColorOSIslandModule : XposedModule() {
         val appCls = runCatching { loader.loadClass(Application::class.java.name) }.getOrNull()
         if (appCls != null) {
             runCatching {
+                val attach = appCls.getDeclaredMethod("attach", Context::class.java)
+                attach.isAccessible = true
+                hook(attach).intercept { chain ->
+                    val res = chain.proceed()
+                    (chain.thisObject as? Application)?.let { a ->
+                        main.post { safeBoot(a, loader) }
+                    }
+                    res
+                }
+            }.onFailure { Log.e(TAG, "Application#attach hook failed", it) }
+
+            runCatching {
                 val onCreate = appCls.getDeclaredMethod("onCreate")
                 onCreate.isAccessible = true
                 hook(onCreate).intercept { chain ->
@@ -166,20 +177,25 @@ class ColorOSIslandModule : XposedModule() {
             }.onFailure { Log.e(TAG, "Application#onCreate hook failed", it) }
         }
 
-        runCatching {
-            val sysAppCls = loader.loadClass("com.android.systemui.SystemUIApplication")
-            val onCreate = sysAppCls.getDeclaredMethod("onCreate")
-            onCreate.isAccessible = true
-            hook(onCreate).intercept { chain ->
-                val res = chain.proceed()
-                (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
-                res
+        for (sysAppName in arrayOf(
+            "com.android.systemui.SystemUIApplication",
+            "com.google.android.systemui.GoogleSystemUIApplication"
+        )) {
+            runCatching {
+                val sysAppCls = loader.loadClass(sysAppName)
+                val onCreate = sysAppCls.getDeclaredMethod("onCreate")
+                onCreate.isAccessible = true
+                hook(onCreate).intercept { chain ->
+                    val res = chain.proceed()
+                    (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
+                    res
+                }
             }
         }
     }
 
     private fun safeBoot(app: Application, loader: ClassLoader) {
-        if (!isMainSystemUiProcess()) return
+        if (isSubprocess()) return
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main.post { safeBoot(app, loader) }
             return
@@ -187,12 +203,15 @@ class ColorOSIslandModule : XposedModule() {
         try {
             bootOnce(app, loader)
         } catch (t: Throwable) {
+            // Если окно ещё не создано — разрешаем повторную попытку в onCreate;
+            // если уже создано — блокируем дубликат навсегда.
+            if (windowMgr == null) globalBooted.set(false)
             Log.e(TAG, "bootOnce crashed safely caught", t)
         }
     }
 
     private fun bootOnce(app: Application, loader: ClassLoader) {
-        if (!isMainSystemUiProcess()) return
+        if (isSubprocess()) return
         if (!globalBooted.compareAndSet(false, true)) return
         sysCtx = app
 

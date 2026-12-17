@@ -251,7 +251,7 @@ data class FluidConfig(
         const val KEY_TORCH = "cos16_island_torch"
         const val KEY_CONTROL_CENTER = "ios_control_center_enabled"
         const val KEY_CENTER_Y = "cos16_island_center_y"
-        const val KEY_PILL_H = "ios_island_pill_h"
+        const val KEY_PILL_H = "ios_island_pill_h_tapas"
 
         @Volatile var current = FluidConfig()
 
@@ -284,7 +284,7 @@ data class FluidConfig(
                     showTorch = Settings.Global.getInt(cr, KEY_TORCH, 1) == 1,
                     showControlCenter = Settings.Global.getInt(cr, KEY_CONTROL_CENTER, 1) == 1,
                     centerYPx = Settings.Global.getInt(cr, KEY_CENTER_Y, TapasDeviceProfile.TAPAS_DEFAULT_CENTER_Y_PX).coerceIn(24, 120),
-                    pillHeightPx = Settings.Global.getInt(cr, KEY_PILL_H, TapasDeviceProfile.TAPAS_DEFAULT_PILL_HEIGHT_PX).coerceIn(72, 124),
+                    pillHeightPx = Settings.Global.getInt(cr, KEY_PILL_H, TapasDeviceProfile.TAPAS_DEFAULT_PILL_HEIGHT_PX).coerceIn(56, 116),
                 )
             }.getOrDefault(FluidConfig())
             current = cfg
