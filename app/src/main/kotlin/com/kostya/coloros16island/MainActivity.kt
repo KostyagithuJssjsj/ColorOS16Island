@@ -60,7 +60,7 @@ class MainActivity : Activity() {
             typeface = fontBold
         })
         root.addView(TextView(this).apply {
-            text = "iOS 18 · 1:1 порт iPhone 15 Pro / 16 Pro (SystemUI LSPosed)"
+            text = "iOS Dynamic Island Port · Redmi Note 12 4G (tapas) · Apple CAML"
             textSize = 13.5f
             setTextColor(textSub)
             typeface = fontMed
@@ -69,6 +69,9 @@ class MainActivity : Activity() {
 
         val swCard = makeCard()
         addSwitch(swCard, "Включить Dynamic Island", cfg.enabled) { putGlobal(FluidConfig.KEY_ENABLED, if (it) 1 else 0) }
+        addSwitch(swCard, "Авто-посадка по вырезу камеры (tapas)", cfg.autoCutoutAlign) { putGlobal(FluidConfig.KEY_AUTO_CUTOUT, if (it) 1 else 0) }
+        addSwitch(swCard, "Анимация замка и FaceID при разблокировке", cfg.showUnlockAnim) { putGlobal(FluidConfig.KEY_UNLOCK_ANIM, if (it) 1 else 0) }
+        addSwitch(swCard, "Оповещение о низком заряде (iOS LPM)", cfg.showLowBattery) { putGlobal(FluidConfig.KEY_LOW_BATTERY, if (it) 1 else 0) }
         addSwitch(swCard, "Пункт управления iOS 18 (свайп справа сверху)", cfg.showControlCenter) { putGlobal(FluidConfig.KEY_CONTROL_CENTER, if (it) 1 else 0) }
         addSwitch(swCard, "Taptic Engine (отклик iPhone)", cfg.tapticHaptics) { putGlobal(FluidConfig.KEY_TAPTIC, if (it) 1 else 0) }
         addSwitch(swCard, "Индикаторы камеры и микрофона (iOS)", cfg.showPrivacyDots) { putGlobal(FluidConfig.KEY_PRIVACY_DOTS, if (it) 1 else 0) }
@@ -83,10 +86,10 @@ class MainActivity : Activity() {
         addSwitch(swCard, "Навигация и загрузки", cfg.showLiveExtras) { putGlobal(FluidConfig.KEY_LIVE_EXTRAS, if (it) 1 else 0) }
         addSwitch(swCard, "Медиаплеер iOS", cfg.showMedia) { putGlobal(FluidConfig.KEY_MEDIA, if (it) 1 else 0) }
         addSwitch(swCard, "Уведомления", cfg.showNotif) { putGlobal(FluidConfig.KEY_NOTIF, if (it) 1 else 0) }
-        addSwitch(swCard, "Зарядка", cfg.showCharging) { putGlobal(FluidConfig.KEY_CHARGING, if (it) 1 else 0) }
-        addSwitch(swCard, "Переключатель без звука", cfg.showRinger) { putGlobal(FluidConfig.KEY_RINGER, if (it) 1 else 0) }
+        addSwitch(swCard, "Зарядка (Apple Battery CAML)", cfg.showCharging) { putGlobal(FluidConfig.KEY_CHARGING, if (it) 1 else 0) }
+        addSwitch(swCard, "Переключатель без звука (Ringer CAML)", cfg.showRinger) { putGlobal(FluidConfig.KEY_RINGER, if (it) 1 else 0) }
         addSwitch(swCard, "AirPods / Bluetooth", cfg.showBluetooth) { putGlobal(FluidConfig.KEY_BLUETOOTH, if (it) 1 else 0) }
-        addSwitch(swCard, "Фонарик (быстрое выкл.)", cfg.showTorch) { putGlobal(FluidConfig.KEY_TORCH, if (it) 1 else 0) }
+        addSwitch(swCard, "Фонарик (Apple Torch CAML)", cfg.showTorch) { putGlobal(FluidConfig.KEY_TORCH, if (it) 1 else 0) }
         addSwitch(swCard, "Цветная тонировка обложкой (опция, не iOS)", cfg.liquidGlass) { putGlobal(FluidConfig.KEY_LIQUID_GLASS, if (it) 1 else 0) }
         addSwitch(swCard, "Кометы под музыку (опция, не iOS)", cfg.showMusicFireworks) { putGlobal(FluidConfig.KEY_MUSIC_FIREWORKS, if (it) 1 else 0) }
         root.addView(swCard)
@@ -126,6 +129,11 @@ class MainActivity : Activity() {
         testCard.addView(makeRow(
             makeChip("🎧 AirPods") { sendTest("bt") },
             makeChip("🔔 Без звука") { sendTest("ringer") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
+            makeChip("🔓 FaceID / Замок") { sendTest("unlock") },
+            makeChip("🪫 Низкий заряд") { sendTest("low_battery") },
             topPad = true
         ))
         testCard.addView(makeRow(

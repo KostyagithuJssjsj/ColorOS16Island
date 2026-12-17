@@ -108,6 +108,7 @@ class ColorOSIslandModule : XposedModule() {
 
     private var lastRingerMode = -1
     private var lastBatteryPlugged = -1
+    private var lastLowBatteryAlertPct = 100
     private var lastBtToastMs = 0L
     private var lastBtAddr: String? = null
     private var torchCameraId: String? = null
@@ -856,6 +857,12 @@ class ColorOSIslandModule : XposedModule() {
 
         activeRecordingKeysByPkg.getOrPut(sbn.packageName) { HashSet() }.add(sbn.key)
 
+        val isVoiceRec = sbn.packageName != SYSTEMUI_PKG && (
+            lower.contains("диктофон") || lower.contains("аудио") || lower.contains("голос") ||
+                lower.contains("voice") || lower.contains("audio") || lower.contains("recorder") ||
+                sbn.packageName.contains("soundrecorder", true) || sbn.packageName.contains("voicerecorder", true)
+            ) && !lower.contains("экран") && !lower.contains("screen")
+
         windowMgr?.upsertLive(
             FluidEvent(
                 key = sbn.key,
@@ -864,13 +871,14 @@ class ColorOSIslandModule : XposedModule() {
                 subtitle = body.ifBlank { if (isPaused) "На паузе" else "Идёт запись" },
                 badge = timeBadge,
                 packageName = sbn.packageName,
-                accentColor = ColorOSAssets.COLOR_RECORD_RED,
+                accentColor = if (isVoiceRec) ColorOSAssets.COLOR_TIMER_ORANGE else ColorOSAssets.COLOR_RECORD_RED,
                 icon = if (sbn.packageName == SYSTEMUI_PKG) null else loadNotifIcon(ctx, sbn, n),
                 openIntent = n.contentIntent,
                 persistent = true,
                 chronometerEnabled = !isPaused && (showChrono || timeBadge.isEmpty()),
                 chronometerCountDown = false,
                 chronometerBaseEpochMs = baseMs,
+                isVoiceRecording = isVoiceRec,
                 isPaused = isPaused,
                 actions = extractActions(n, maxCount = 2)
             )
@@ -2098,15 +2106,29 @@ class ColorOSIslandModule : XposedModule() {
                     when (intent?.action) {
                         Intent.ACTION_BATTERY_CHANGED -> {
                             val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+                            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                            val pct = if (level >= 0 && scale > 0) (level * 100 / scale) else -1
                             val prev = lastBatteryPlugged
                             lastBatteryPlugged = plugged
                             if (prev == 0 && plugged != 0) {
+                                lastLowBatteryAlertPct = 100
+                                windowMgr?.removeByKey("low_battery")
                                 triggerChargingFlow(ctx, intent)
                             } else if (prev > 0 && plugged == 0) {
                                 cancelChargingRefreshes()
                                 windowMgr?.removeByKey("charging")
                             } else if (plugged != 0) {
                                 refreshChargingWattsIfVisible(ctx, intent)
+                            } else if (pct in 1..20 && FluidConfig.current.showLowBattery) {
+                                val crossed20 = pct <= 20 && lastLowBatteryAlertPct > 20
+                                val crossed10 = pct <= 10 && lastLowBatteryAlertPct > 10
+                                if (crossed20 || crossed10) {
+                                    lastLowBatteryAlertPct = pct
+                                    showLowBatteryCapsule(ctx, pct)
+                                }
+                            } else if (pct > 25) {
+                                lastLowBatteryAlertPct = 100
                             }
                         }
                         Intent.ACTION_POWER_CONNECTED -> {
@@ -2171,6 +2193,9 @@ class ColorOSIslandModule : XposedModule() {
                             screenOn = true
                             windowMgr?.setKeyguardLocked(false)
                             syncAudioSpectrumState()
+                            if (FluidConfig.current.enabled && FluidConfig.current.showUnlockAnim) {
+                                showUnlockCapsule()
+                            }
                         }
                         TelephonyManager.ACTION_PHONE_STATE_CHANGED -> {
                             handleTelephonyStateChange(intent)
@@ -2327,13 +2352,18 @@ class ColorOSIslandModule : XposedModule() {
         val watts = curA * voltV
         val wattsLabel = if (watts in 1.0..250.0) String.format(Locale.US, "%.1fW", watts) else "VOOC"
 
+        val isPowerSave = runCatching {
+            ctx.getSystemService(android.os.PowerManager::class.java)?.isPowerSaveMode == true
+        }.getOrDefault(false)
+
         return FluidEvent(
             key = "charging",
             type = FluidType.CHARGING,
-            title = "Charging",
+            title = "Зарядка",
             batteryPct = pct,
             wattsLabel = wattsLabel,
-            accentColor = ColorOSAssets.COLOR_SUPERVOOC,
+            isLowPowerMode = isPowerSave,
+            accentColor = if (isPowerSave) ColorOSAssets.COLOR_TORCH_AMBER else ColorOSAssets.COLOR_SUPERVOOC,
             ttlMs = 4200L
         )
     }
@@ -2341,6 +2371,37 @@ class ColorOSIslandModule : XposedModule() {
     private fun showChargingCapsule(ctx: Context, batteryIntent: Intent? = null) {
         if (!FluidConfig.current.enabled || !FluidConfig.current.showCharging) return
         windowMgr?.showTransient(buildChargingEvent(ctx, batteryIntent))
+    }
+
+    private fun showLowBatteryCapsule(ctx: Context, pct: Int) {
+        if (!FluidConfig.current.enabled || !FluidConfig.current.showLowBattery) return
+        val isLpm = runCatching {
+            ctx.getSystemService(android.os.PowerManager::class.java)?.isPowerSaveMode == true
+        }.getOrDefault(false)
+        windowMgr?.showTransient(
+            FluidEvent(
+                key = "low_battery",
+                type = FluidType.LOW_BATTERY,
+                title = if (isLpm) "Энергосбережение" else "Заряд $pct%",
+                subtitle = if (isLpm) "Режим энергосбережения активен" else "Осталось $pct% заряда аккумулятора",
+                batteryPct = pct.coerceIn(1, 100),
+                isLowPowerMode = isLpm,
+                accentColor = if (isLpm) ColorOSAssets.COLOR_TORCH_AMBER else ColorOSAssets.COLOR_CALL_RED,
+                ttlMs = 4600L
+            )
+        )
+    }
+
+    private fun showUnlockCapsule() {
+        windowMgr?.showTransient(
+            FluidEvent(
+                key = "ios_unlock_anim",
+                type = FluidType.UNLOCK,
+                title = "Разблокировано",
+                accentColor = ColorOSAssets.COLOR_SUPERVOOC,
+                ttlMs = 1550L
+            )
+        )
     }
 
     private fun refreshChargingWattsIfVisible(ctx: Context, batteryIntent: Intent?) {
@@ -2483,7 +2544,17 @@ class ColorOSIslandModule : XposedModule() {
                 )
             }
             "charge" -> showChargingCapsule(ctx)
-            "ringer" -> showRingerCapsule(AudioManager.RINGER_MODE_VIBRATE)
+            "low_battery" -> showLowBatteryCapsule(ctx, 18)
+            "unlock" -> showUnlockCapsule()
+            "ringer" -> {
+                val nextMode = if (lastRingerMode == AudioManager.RINGER_MODE_SILENT) {
+                    AudioManager.RINGER_MODE_NORMAL
+                } else {
+                    AudioManager.RINGER_MODE_SILENT
+                }
+                lastRingerMode = nextMode
+                showRingerCapsule(nextMode)
+            }
             "stack" -> {
                 val mediaEv = FluidEvent(
                     key = "media_active",

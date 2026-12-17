@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<caml xmlns="http://www.apple.com/CoreAnimation/1.0">
+  <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 23 22" contentsFormat="RGBA8" name="Root Layer" position="11.5 11">
+    <sublayers>
+      <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 69 66" contentsFormat="RGBA8" name="scaler" position="11.5 11" transform="scale(0.33333, 0.33333, 1)">
+	<sublayers>
+	  <CALayer id="#1" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 57 66" contentsFormat="RGBA8" name="fader" opacity="1" position="28.5 33">
+	    <sublayers>
+	      <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 102.957412719727 75.6163" contentsFormat="RGBA8" hidden="0" name="videocall" position="48.215728759766 25.838882446289" transform="scale(1.403, 1.403, 1)">
+		<sublayers>
+		  <CAShapeLayer fillColor="0.2282 1.014 0.4261" path="14.409364973954 -1.3408203125 m 14.409364973955 -1.3408203125 27.0791015625 -1.3408203125 27.0791015625 -1.3408203125 c 34.802855081308 -1.3408203125 35.560458374909 2.432100686261 35.666015625 6.97323397253 c 35.666015625 6.97323397253 35.666015625 18.803953163979 35.666015625 18.803953163979 c 35.664369379677 22.878840625003 35.183493177786 27.296795729687 26.841113591619 27.2060546875 c 26.841113591619 27.2060546875 14.409364973954 27.2060546875 14.409364973954 27.2060546875 c 8.678489142469 27.158214798423 5.544854278109 25.746139028435 5.501953125 18.803953163979 c 5.501953125 18.803953163979 5.501953125 7.507802753713 5.501953125 7.507802753713 c 5.503599370323 1.237749704651 7.493950833492 -1.377136484319 14.409364973954 -1.3408203125 c h 38.056640625 7.7470703125 m 44.455078125 2.2099609375 l 45.052734375 1.6826171875 45.755859375 1.3486328125 46.388671875 1.3486328125 c 47.759765625 1.3486328125 48.65625 2.3505859375 48.65625 3.7919921875 c 48.65625 22.0732421875 l 48.65625 23.5146484375 47.759765625 24.5166015625 46.388671875 24.5166015625 c 45.755859375 24.5166015625 45.052734375 24.1826171875 44.455078125 23.6552734375 c 38.056640625 18.1357421875 l h" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" anchorPoint="0.5 0.04696907498632" bounds="5.501953125 -1.3408203125 43.154296875 28.546875" contentsFormat="RGBA8" hidden="0" position="42.9791 30.9227" transform="scale(1.014, 1.014, 1)"/>
+		</sublayers>
+	      </CALayer>
+	    </sublayers>
+	  </CALayer>
+	</sublayers>
+      </CALayer>
+    </sublayers>
+    <states>
+      <LKState name="breathe">
+	<elements>
+	  <LKStateSetValue targetId="#1" keyPath="opacity">
+	    <value type="real" value="0.7"/>
+	  </LKStateSetValue>
+	</elements>
+      </LKState>
+    </states>
+    <stateTransitions>
+      <LKStateTransition fromState="*" toState="breathe">
+	<elements>
+	  <LKStateTransitionElement key="opacity" targetId="#1">
+	    <animation type="CABasicAnimation" keyPath="opacity" autoreverses="1" duration="1" fillMode="backwards" repeatCount="inf" timingFunction="easeInEaseOut" CUI_autoreversingDuration="2">
+	      <animationType/>
+	    </animation>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="breathe" toState="*">
+	<elements>
+	  <LKStateTransitionElement key="opacity" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="opacity" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+    </stateTransitions>
+  </CALayer>
+</caml>

@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<caml xmlns="http://www.apple.com/CoreAnimation/1.0">
+  <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 23 22" contentsFormat="RGBA8" name="Root Layer" position="11.5 11">
+    <sublayers>
+      <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 69 66" contentsFormat="RGBA8" name="scaler" position="11.5 11" transform="scale(0.33333, 0.33333, 1)">
+	<sublayers>
+	  <CALayer id="#1" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 57 66" contentsFormat="RGBA8" name="fader" opacity="1" position="28.5 33">
+	    <sublayers>
+	      <CATransformLayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 -254.72509765625 1179 179.666015625" contentsFormat="RGBA8" hidden="0" name="hotspot" position="257.351092529297 30.782592773438" sortsSublayers="0" sublayerTransform="perspective(2150.57)" transform="scale(1.023, 1.023, 1)">
+		<sublayers>
+		  <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 55.7216796875 31.757507324219" contentsFormat="RGBA8" hidden="0" name="Layer 2" position="353.2424 -157.9883" sortsSublayers="0">
+		    <sublayers>
+		      <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" anchorPoint="1 0.5" borderColor="0.2282 1.014 0.4261" borderWidth="6" bounds="0 0 48.577651977539 37.607971191406" contentsFormat="RGBA8" continuousCorners="1" cornerRadius="18.2258" hidden="0" name="Top" position="79.310661315917 4.453552246094">
+			<compositingFilter type="CAFilter" filter="screenBlendMode" name="screenBlendMode"/>
+		      </CALayer>
+		      <CAShapeLayer lineWidth="14.7" path="57.183218958431 9.21801126593 m 57.183218958431 9.21801126593 62.865093958999 14.716599976158 57.549791539113 28.463071751726 c" strokeColor="0 0 0" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 55.7216796875 31.757507324219" contentsFormat="RGBA8" name="TopBlackShape" position="27.86083984375 15.878753662109">
+			<fillColor opacity="0" value="0 0 0"/>
+		      </CAShapeLayer>
+		    </sublayers>
+		  </CALayer>
+		  <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 55.7216796875 31.757507324219" contentsFormat="RGBA8" hidden="0" name="Layer 1" position="353.2424 -157.9883" sortsSublayers="0">
+		    <compositingFilter type="CAFilter" filter="plusL" name="plusL"/>
+		    <sublayers>
+		      <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" anchorPoint="1 0.5" borderColor="0.2282 1.014 0.4261" borderWidth="6" bounds="0 0 49.674026489258 37.205123901367" contentsFormat="RGBA8" continuousCorners="1" cornerRadius="18.2258" hidden="0" name="Bottom" position="63.190422058106 18.602554321289">
+			<compositingFilter type="CAFilter" filter="plusL" name="plusL"/>
+		      </CALayer>
+		      <CAShapeLayer lineWidth="14.7" path="37.021727020931 -5.994750832365 m 37.021727020931 -5.994750832365 30.973279439681 0.6035556199079 35.555436698204 13.250309653431 c" strokeColor="0 0 0" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 55.7216796875 31.757507324219" contentsFormat="RGBA8" name="TopBlackShape" position="27.86083984375 15.878753662109">
+			<fillColor opacity="0" value="0 0 0"/>
+		      </CAShapeLayer>
+		    </sublayers>
+		  </CALayer>
+		</sublayers>
+	      </CATransformLayer>
+	    </sublayers>
+	  </CALayer>
+	</sublayers>
+      </CALayer>
+    </sublayers>
+    <states>
+      <LKState name="breathe">
+	<elements>
+	  <LKStateSetValue targetId="#1" keyPath="opacity">
+	    <value type="real" value="0.7"/>
+	  </LKStateSetValue>
+	</elements>
+      </LKState>
+    </states>
+    <stateTransitions>
+      <LKStateTransition fromState="*" toState="breathe">
+	<elements>
+	  <LKStateTransitionElement key="opacity" targetId="#1">
+	    <animation type="CABasicAnimation" keyPath="opacity" autoreverses="1" duration="1" fillMode="backwards" repeatCount="inf" timingFunction="easeInEaseOut" CUI_autoreversingDuration="2">
+	      <animationType/>
+	    </animation>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+      <LKStateTransition fromState="breathe" toState="*">
+	<elements>
+	  <LKStateTransitionElement key="opacity" targetId="#1">
+	    <animation type="CASpringAnimation" damping="50" mass="2" stiffness="300" velocity="0" mica_autorecalculatesDuration="1" keyPath="opacity" duration="0.8" fillMode="backwards"/>
+	  </LKStateTransitionElement>
+	</elements>
+      </LKStateTransition>
+    </stateTransitions>
+  </CALayer>
+</caml>

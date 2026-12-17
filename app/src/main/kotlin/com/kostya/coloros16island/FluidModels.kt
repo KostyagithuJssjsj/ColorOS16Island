@@ -14,6 +14,8 @@ enum class FluidType(val priority: Int) {
     MEDIA(40),
     HOTSPOT(25),
     TORCH(20),
+    LOW_BATTERY(15),
+    UNLOCK(15),
     NOTIFICATION(10),
     CHARGING(10),
     RINGER(10),
@@ -64,6 +66,9 @@ data class FluidEvent(
     val chronometerCountDown: Boolean = false,
     val chronometerBaseEpochMs: Long = 0L,
     val isIncomingCall: Boolean = false,
+    val isVideoCall: Boolean = false,
+    val isVoiceRecording: Boolean = false,
+    val isLowPowerMode: Boolean = false,
     val isStopwatch: Boolean = false,
     val isPaused: Boolean = false,
     // Прогресс (загрузки / Bluetooth батарея / Android 17 Live Updates)

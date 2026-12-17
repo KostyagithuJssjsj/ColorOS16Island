@@ -36,16 +36,78 @@ object ColorOSAssets {
     @Volatile var sansBold: Typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
     @Volatile var chargeFont: Typeface = Typeface.create(Typeface.SANS_SERIF, 600, false)
 
+    // Реестр портированных Apple CoreAnimation (.ca/main.caml) пакетов из дампа iOS 24C69 (D73/D83)
+    const val CA_DIR = "ios_ca"
+    const val CA_AIRPLAY = "AirPlay-D73.ca"
+    const val CA_AUDIO_RECORDING = "AudioRecording-D73.ca"
+    const val CA_BATTERY = "Battery-D73.ca"
+    const val CA_BATTERY_MINIMAL = "Battery-Minimal-D73.ca"
+    const val CA_FACE_ID = "FaceID-Trailing.ca"
+    const val CA_FLASHLIGHT_LEADING = "Flashlight-Leading-D83.ca"
+    const val CA_FLASHLIGHT_EXPANDED = "Flashlight-Leading-Expanded-D83.ca"
+    const val CA_IN_CALL = "InCall-D73.ca"
+    const val CA_NAVIGATION = "Navigation-D73.ca"
+    const val CA_RINGER_LEADING_D73 = "Ringer-Leading-D73.ca"
+    const val CA_RINGER_LEADING_D83 = "Ringer-Leading-D83.ca"
+    const val CA_RINGER_MINIMAL = "Ringer-Minimal-D73.ca"
+    const val CA_TETHERING = "Tethering-D73.ca"
+    const val CA_VIDEO_CALL = "VideoCall-D73.ca"
+    const val CA_LPM = "lpm-asset-v1.ca"
+    const val CA_LOCK = "lock-3x-d73.ca"
+
+    private val camlCache = java.util.concurrent.ConcurrentHashMap<String, AppleCamlEngine.CamlPackageDef>()
+    @Volatile private var moduleAssetManager: android.content.res.AssetManager? = null
+
     fun loadFromModule(sysuiContext: Context) {
         runCatching {
-            val modCtx = sysuiContext.createPackageContext(MODULE_PKG, Context.CONTEXT_IGNORE_SECURITY)
+            val modCtx = if (sysuiContext.packageName == MODULE_PKG) {
+                sysuiContext
+            } else {
+                sysuiContext.createPackageContext(MODULE_PKG, Context.CONTEXT_IGNORE_SECURITY)
+            }
             val assets = modCtx.assets
-            val baseSans = Typeface.createFromAsset(assets, "fonts/OPlusSans3_NoGX.ttf")
-            sansRegular = baseSans
-            sansMedium = Typeface.create(baseSans, 500, false)
-            sansBold = Typeface.create(baseSans, 600, false)
-            chargeFont = Typeface.create(baseSans, 600, false)
+            moduleAssetManager = assets
+            runCatching {
+                val baseSans = Typeface.createFromAsset(assets, "fonts/OPlusSans3_NoGX.ttf")
+                sansRegular = baseSans
+                sansMedium = Typeface.create(baseSans, 500, false)
+                sansBold = Typeface.create(baseSans, 600, false)
+                chargeFont = Typeface.create(baseSans, 600, false)
+            }
+            // Предзагрузка ключевых .ca пакетов в память для 0-лагового отображения на 120 Гц tapas
+            preloadCamlPackages(assets)
         }
+    }
+
+    private fun preloadCamlPackages(assets: android.content.res.AssetManager) {
+        val pkgs = arrayOf(
+            CA_BATTERY, CA_BATTERY_MINIMAL, CA_RINGER_LEADING_D83, CA_RINGER_LEADING_D73,
+            CA_RINGER_MINIMAL, CA_FLASHLIGHT_LEADING, CA_FLASHLIGHT_EXPANDED,
+            CA_IN_CALL, CA_VIDEO_CALL, CA_AUDIO_RECORDING, CA_NAVIGATION,
+            CA_TETHERING, CA_AIRPLAY, CA_FACE_ID, CA_LOCK, CA_LPM
+        )
+        for (name in pkgs) {
+            if (!camlCache.containsKey(name)) {
+                AppleCamlEngine.loadPackage(assets, CA_DIR, name)?.let { camlCache[name] = it }
+            }
+        }
+    }
+
+    /** Возвращает новый живой экземпляр Apple CoreAnimation пакета или null если недоступен. */
+    fun createCamlInstance(packageName: String, fallbackContext: Context? = null): AppleCamlEngine.CamlInstance? {
+        var def = camlCache[packageName]
+        if (def == null) {
+            val am = moduleAssetManager ?: runCatching {
+                fallbackContext?.let {
+                    if (it.packageName == MODULE_PKG) it.assets
+                    else it.createPackageContext(MODULE_PKG, Context.CONTEXT_IGNORE_SECURITY).assets
+                }
+            }.getOrNull()?.also { moduleAssetManager = it }
+            if (am != null) {
+                def = AppleCamlEngine.loadPackage(am, CA_DIR, packageName)?.also { camlCache[packageName] = it }
+            }
+        }
+        return def?.let { AppleCamlEngine.CamlInstance(it) }
     }
 
     // Палитра X (Twitter) монохром для опциональных комет (выключено по умолчанию для 1:1 iOS)
@@ -143,6 +205,9 @@ data class FluidConfig(
     val tapticHaptics: Boolean = true,      // Apple Taptic Engine через VibrationEffect.Composition
     val showPrivacyDots: Boolean = true,    // iOS-индикаторы камеры (зелёный) и микрофона (оранжевый)
     val showOnLockscreen: Boolean = true,   // Отображение Dynamic Island на экране блокировки
+    val showUnlockAnim: Boolean = true,     // Apple lock@3x-d73 + FaceID-Trailing анимация при разблокировке
+    val showLowBattery: Boolean = true,     // Apple lpm-asset-v1 уведомление о низком заряде (<=20%)
+    val autoCutoutAlign: Boolean = true,    // Авто-калибровка выреза камеры Redmi Note 12 4G (tapas)
     val showMusicFireworks: Boolean = false,// Выключено по умолчанию для 1:1 точности iPhone Dynamic Island
     val alwaysShowOnAudio: Boolean = true,  // Показывать остров при воспроизведении аудио
     val showLiveUpdates: Boolean = true,    // Live Activities + точка доступа
@@ -156,9 +221,9 @@ data class FluidConfig(
     val showRinger: Boolean = true,
     val showBluetooth: Boolean = true,
     val showTorch: Boolean = true,
-    val showControlCenter: Boolean = true,  // Шаг 2: iOS 18 Control Center по свайпу справа сверху
-    val centerYPx: Int = 52,                // Центр выреза камеры
-    val pillHeightPx: Int = 92              // Аутентичная высота капсулы iPhone Dynamic Island (~36.5pt)
+    val showControlCenter: Boolean = true,  // iOS 18 Control Center по свайпу справа сверху
+    val centerYPx: Int = TapasDeviceProfile.TAPAS_DEFAULT_CENTER_Y_PX,
+    val pillHeightPx: Int = TapasDeviceProfile.TAPAS_DEFAULT_PILL_HEIGHT_PX
 ) {
     companion object {
         const val KEY_ENABLED = "cos16_island_enabled"
@@ -168,6 +233,9 @@ data class FluidConfig(
         const val KEY_TAPTIC = "ios_island_taptic"
         const val KEY_PRIVACY_DOTS = "ios_island_privacy_dots"
         const val KEY_LOCKSCREEN = "ios_island_lockscreen"
+        const val KEY_UNLOCK_ANIM = "ios_island_unlock_anim"
+        const val KEY_LOW_BATTERY = "ios_island_low_battery"
+        const val KEY_AUTO_CUTOUT = "ios_island_auto_cutout"
         const val KEY_MUSIC_FIREWORKS = "ios_island_comets_fx"
         const val KEY_ALWAYS_AUDIO = "cos16_island_always_audio"
         const val KEY_LIVE_UPDATES = "cos17_island_live_updates"
@@ -198,6 +266,9 @@ data class FluidConfig(
                     tapticHaptics = Settings.Global.getInt(cr, KEY_TAPTIC, 1) == 1,
                     showPrivacyDots = Settings.Global.getInt(cr, KEY_PRIVACY_DOTS, 1) == 1,
                     showOnLockscreen = Settings.Global.getInt(cr, KEY_LOCKSCREEN, 1) == 1,
+                    showUnlockAnim = Settings.Global.getInt(cr, KEY_UNLOCK_ANIM, 1) == 1,
+                    showLowBattery = Settings.Global.getInt(cr, KEY_LOW_BATTERY, 1) == 1,
+                    autoCutoutAlign = Settings.Global.getInt(cr, KEY_AUTO_CUTOUT, 1) == 1,
                     showMusicFireworks = Settings.Global.getInt(cr, KEY_MUSIC_FIREWORKS, 0) == 1,
                     alwaysShowOnAudio = Settings.Global.getInt(cr, KEY_ALWAYS_AUDIO, 1) == 1,
                     showLiveUpdates = Settings.Global.getInt(cr, KEY_LIVE_UPDATES, 1) == 1,
@@ -212,8 +283,8 @@ data class FluidConfig(
                     showBluetooth = Settings.Global.getInt(cr, KEY_BLUETOOTH, 1) == 1,
                     showTorch = Settings.Global.getInt(cr, KEY_TORCH, 1) == 1,
                     showControlCenter = Settings.Global.getInt(cr, KEY_CONTROL_CENTER, 1) == 1,
-                    centerYPx = Settings.Global.getInt(cr, KEY_CENTER_Y, 52).coerceIn(28, 120),
-                    pillHeightPx = Settings.Global.getInt(cr, KEY_PILL_H, 92).coerceIn(72, 124),
+                    centerYPx = Settings.Global.getInt(cr, KEY_CENTER_Y, TapasDeviceProfile.TAPAS_DEFAULT_CENTER_Y_PX).coerceIn(24, 120),
+                    pillHeightPx = Settings.Global.getInt(cr, KEY_PILL_H, TapasDeviceProfile.TAPAS_DEFAULT_PILL_HEIGHT_PX).coerceIn(72, 124),
                 )
             }.getOrDefault(FluidConfig())
             current = cfg

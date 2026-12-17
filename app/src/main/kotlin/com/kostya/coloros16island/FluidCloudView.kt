@@ -148,9 +148,180 @@ class FluidCloudView(context: Context) : View(context) {
     private val dropletRect = RectF()
     private val dropletHitRect = RectF()
     private val tmpRect = RectF()
+    private val camlRect = RectF()
+    private val bodySquirclePath = Path()
     private val clipPath = Path()
     private val artPath = Path()
     private val liquidPath = Path()
+
+    // Автоматически измеренный аппаратный вырез камеры Redmi Note 12 4G (tapas)
+    private var measuredCutoutY = -1f
+    private fun effectiveCenterY(): Float =
+        if (cfg.autoCutoutAlign && measuredCutoutY > 0f) measuredCutoutY else cfg.centerYPx.toFloat()
+
+    // Портированные живые экземпляры Apple CoreAnimation (.ca/main.caml) из iOS 24C69 (D73/D83)
+    private var caBattery: AppleCamlEngine.CamlInstance? = null
+    private var caBatteryMinimal: AppleCamlEngine.CamlInstance? = null
+    private var caLpm: AppleCamlEngine.CamlInstance? = null
+    private var caRingerLeading: AppleCamlEngine.CamlInstance? = null
+    private var caRingerMinimal: AppleCamlEngine.CamlInstance? = null
+    private var caFlashlightLeading: AppleCamlEngine.CamlInstance? = null
+    private var caFlashlightExpanded: AppleCamlEngine.CamlInstance? = null
+    private var caInCall: AppleCamlEngine.CamlInstance? = null
+    private var caVideoCall: AppleCamlEngine.CamlInstance? = null
+    private var caAudioRecording: AppleCamlEngine.CamlInstance? = null
+    private var caNavigation: AppleCamlEngine.CamlInstance? = null
+    private var caTethering: AppleCamlEngine.CamlInstance? = null
+    private var caAirPlay: AppleCamlEngine.CamlInstance? = null
+    private var caLock: AppleCamlEngine.CamlInstance? = null
+    private var caFaceId: AppleCamlEngine.CamlInstance? = null
+    private var lastRingerModeForCa = -1
+    private var unlockTransitionPosted = false
+
+    private fun obtainCaml(
+        current: AppleCamlEngine.CamlInstance?,
+        pkgName: String,
+        initialState: String? = null,
+        setter: (AppleCamlEngine.CamlInstance?) -> Unit
+    ): AppleCamlEngine.CamlInstance? {
+        if (current != null) return current
+        val created = ColorOSAssets.createCamlInstance(pkgName, context)
+        if (created != null && !initialState.isNullOrEmpty()) {
+            created.setState(initialState, animated = false)
+        }
+        setter(created)
+        return created
+    }
+
+    private fun syncCamlForEvent(ev: FluidEvent?) {
+        if (ev == null) return
+        when (ev.type) {
+            FluidType.CHARGING -> {
+                val pct = ev.batteryPct.coerceIn(1, 100)
+                val st = when {
+                    ev.isLowPowerMode -> "yellow"
+                    pct <= 10 -> "red-low"
+                    pct <= 20 -> "red"
+                    else -> "green"
+                }
+                obtainCaml(caBattery, ColorOSAssets.CA_BATTERY, st) { caBattery = it }?.let { inst ->
+                    inst.setState(st, animated = true)
+                    inst.setDynamicValue("Fill", "bounds.size.width", 103.5f * (pct.coerceAtLeast(6) / 100f))
+                }
+                obtainCaml(caBatteryMinimal, ColorOSAssets.CA_BATTERY_MINIMAL, st) { caBatteryMinimal = it }?.let { inst ->
+                    inst.setState(st, animated = true)
+                    inst.setDynamicValue("Fill", "bounds.size.width", 103.5f * (pct.coerceAtLeast(6) / 100f))
+                    inst.setDynamicValue("battery percentage", "string", "$pct")
+                }
+            }
+            FluidType.LOW_BATTERY -> {
+                val st = if (ev.isLowPowerMode) "lpm" else "lowbattery"
+                obtainCaml(caLpm, ColorOSAssets.CA_LPM, st) { caLpm = it }?.setState(st, animated = true)
+            }
+            FluidType.RINGER -> {
+                val isSilent = (ev.ringerMode == 0)
+                val targetSt = if (isSilent) "silent" else "ringer"
+                val initSt = if (isSilent) "ringer" else "silent"
+                val lead = obtainCaml(caRingerLeading, ColorOSAssets.CA_RINGER_LEADING_D83, initSt) { caRingerLeading = it }
+                val mini = obtainCaml(caRingerMinimal, ColorOSAssets.CA_RINGER_MINIMAL, initSt) { caRingerMinimal = it }
+                if (lastRingerModeForCa != ev.ringerMode) {
+                    lastRingerModeForCa = ev.ringerMode
+                    lead?.setState(initSt, animated = false)
+                    lead?.setState(targetSt, animated = true)
+                    mini?.setState(initSt, animated = false)
+                    mini?.setState(targetSt, animated = true)
+                }
+            }
+            FluidType.TORCH -> {
+                val lead = obtainCaml(caFlashlightLeading, ColorOSAssets.CA_FLASHLIGHT_LEADING, "OFF") { caFlashlightLeading = it }
+                lead?.setState("ON", animated = true)
+                val exp = obtainCaml(caFlashlightExpanded, ColorOSAssets.CA_FLASHLIGHT_EXPANDED, "OFF") { caFlashlightExpanded = it }
+                exp?.setState("ON", animated = true)
+            }
+            FluidType.CALL -> {
+                if (ev.isVideoCall) {
+                    obtainCaml(caVideoCall, ColorOSAssets.CA_VIDEO_CALL, "breathe") { caVideoCall = it }
+                } else {
+                    obtainCaml(caInCall, ColorOSAssets.CA_IN_CALL, "breathe") { caInCall = it }
+                }
+            }
+            FluidType.RECORDING -> {
+                if (ev.isVoiceRecording) {
+                    obtainCaml(caAudioRecording, ColorOSAssets.CA_AUDIO_RECORDING, "breathe") { caAudioRecording = it }
+                }
+            }
+            FluidType.NAVIGATION -> {
+                obtainCaml(caNavigation, ColorOSAssets.CA_NAVIGATION, "breathe") { caNavigation = it }
+            }
+            FluidType.HOTSPOT -> {
+                obtainCaml(caTethering, ColorOSAssets.CA_TETHERING, "breathe") { caTethering = it }
+            }
+            FluidType.MEDIA -> {
+                obtainCaml(caAirPlay, ColorOSAssets.CA_AIRPLAY, "breathe") { caAirPlay = it }
+            }
+            FluidType.UNLOCK -> {
+                val lockInst = obtainCaml(caLock, ColorOSAssets.CA_LOCK, "Locked") { caLock = it }
+                val faceInst = obtainCaml(caFaceId, ColorOSAssets.CA_FACE_ID, "Faceid") { caFaceId = it }
+                lockInst?.setState("Locked", animated = false)
+                faceInst?.setState("Faceid", animated = false)
+                if (!unlockTransitionPosted) {
+                    unlockTransitionPosted = true
+                    postDelayed({
+                        unlockTransitionPosted = false
+                        caLock?.setState("Unlocked", animated = true)
+                        caFaceId?.setState("success", animated = true)
+                        driver.wake()
+                    }, 180L)
+                }
+            }
+            else -> {}
+        }
+    }
+
+    private fun stepActiveCaml(dt: Float): Boolean {
+        var any = false
+        val ev = active ?: renderEvent
+        val sec = secondary ?: renderSecondary
+        fun tickFor(e: FluidEvent?) {
+            if (e == null) return
+            when (e.type) {
+                FluidType.CHARGING -> {
+                    if (caBattery?.step(dt) == true) any = true
+                    if (caBatteryMinimal?.step(dt) == true) any = true
+                }
+                FluidType.LOW_BATTERY -> if (caLpm?.step(dt) == true) any = true
+                FluidType.RINGER -> {
+                    if (caRingerLeading?.step(dt) == true) any = true
+                    if (caRingerMinimal?.step(dt) == true) any = true
+                }
+                FluidType.TORCH -> {
+                    if (caFlashlightLeading?.step(dt) == true) any = true
+                    if (caFlashlightExpanded?.step(dt) == true) any = true
+                }
+                FluidType.CALL -> {
+                    if (e.isVideoCall) {
+                        if (caVideoCall?.step(dt) == true) any = true
+                    } else {
+                        if (caInCall?.step(dt) == true) any = true
+                    }
+                }
+                FluidType.RECORDING -> {
+                    if (e.isVoiceRecording && caAudioRecording?.step(dt) == true) any = true
+                }
+                FluidType.NAVIGATION -> if (caNavigation?.step(dt) == true) any = true
+                FluidType.HOTSPOT -> if (caTethering?.step(dt) == true) any = true
+                FluidType.MEDIA -> if (mode == FluidMode.EXPANDED && caAirPlay?.step(dt) == true) any = true
+                FluidType.UNLOCK -> {
+                    if (caLock?.step(dt) == true) any = true
+                    if (caFaceId?.step(dt) == true) any = true
+                }
+                else -> {}
+            }
+        }
+        tickFor(ev)
+        if (sec != null && sec.type != ev?.type) tickFor(sec)
+        return any
+    }
 
     // Hit-зоны в раскрытой карточке
     private val btnPrev = RectF()
@@ -311,6 +482,7 @@ class FluidCloudView(context: Context) : View(context) {
         busy = spShiftX.step(dt) or busy
         busy = spPressScale.step(dt) or busy
         stepAudioAndFibers(dt)
+        val camlBusy = if (mode != FluidMode.HIDDEN) stepActiveCaml(dt) else false
         invalidate()
 
         if (secondary == null && spDrop.value <= 0.01f) {
@@ -341,10 +513,13 @@ class FluidCloudView(context: Context) : View(context) {
         val ev = active
         val sec = secondary
         val liveAnim = mode != FluidMode.HIDDEN && (
+            camlBusy ||
             (ev != null && (
                 (ev.type == FluidType.MEDIA && ev.isPlaying) ||
                     ev.type == FluidType.CALL ||
                     ev.type == FluidType.PRIVACY ||
+                    ev.type == FluidType.UNLOCK ||
+                    ev.type == FluidType.LOW_BATTERY ||
                     (ev.type == FluidType.RECORDING && !ev.isPaused)
                 )) ||
                 (mode == FluidMode.COMPACT && sec != null && (
@@ -355,10 +530,10 @@ class FluidCloudView(context: Context) : View(context) {
                     ))
             )
 
-        // Адаптивный FPS: 120 Гц для пружин/жестов/волн, 60 Гц для комет, 30 Гц для фонового эквалайзера
+        // Адаптивный FPS: 120 Гц для пружин/жестов/волн, 60 Гц для CAML-анимаций и комет, 30 Гц для фонового эквалайзера
         driver.minFrameIntervalNs = when {
             busy || dragging || touchGlowAlpha > 0.01f || waveRippleActive -> 0L
-            hasActiveFibers -> 16_000_000L
+            camlBusy || hasActiveFibers -> 16_000_000L
             liveAnim -> 32_000_000L
             else -> 0L
         }
@@ -378,7 +553,7 @@ class FluidCloudView(context: Context) : View(context) {
     }
 
     fun recommendedWindowHeight(): Int {
-        val topBase = (cfg.centerYPx - cfg.pillHeightPx / 2).coerceAtLeast(8)
+        val topBase = (effectiveCenterY().toInt() - cfg.pillHeightPx / 2).coerceAtLeast(8)
         return topBase + 880
     }
 
@@ -772,9 +947,34 @@ class FluidCloudView(context: Context) : View(context) {
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         touchableRegionSupported = installTouchableInsetsListener()
+        measureHardwareCutout()
         updateTouchableRegion(forceLayout = true)
         syncWindowBounds()
         syncClockTicker()
+    }
+
+    override fun onApplyWindowInsets(insets: android.view.WindowInsets): android.view.WindowInsets {
+        val res = super.onApplyWindowInsets(insets)
+        val m = TapasDeviceProfile.measureCutout(insets.displayCutout, screenW, cfg.centerYPx)
+        if (m.detected && abs(measuredCutoutY - m.centerYPx) > 0.5f) {
+            measuredCutoutY = m.centerYPx
+            if (cfg.autoCutoutAlign) {
+                if (mode != FluidMode.HIDDEN) applyTargets(previousMode = mode)
+                else spTop.snapTo(effectiveCenterY() - cameraDia / 2f)
+                updateTouchableRegion(forceLayout = true)
+            }
+        }
+        return res
+    }
+
+    private fun measureHardwareCutout() {
+        runCatching {
+            val m = TapasDeviceProfile.measureCutout(rootWindowInsets?.displayCutout, screenW, cfg.centerYPx)
+            if (m.detected) {
+                measuredCutoutY = m.centerYPx
+                Log.i(TAG, "Tapas cutout auto-aligned: centerY=${m.centerYPx}px (cutout=${m.cutoutWidthPx}x${m.cutoutHeightPx})")
+            }
+        }
     }
 
     override fun onDetachedFromWindow() {
@@ -863,7 +1063,7 @@ class FluidCloudView(context: Context) : View(context) {
     private fun updateTouchableRegion(forceLayout: Boolean = false) {
         val centerX = (if (width > 0) width else screenW) / 2f
         val compactH = cfg.pillHeightPx.toFloat()
-        val topBase = (cfg.centerYPx - compactH / 2f).coerceAtLeast(dp(4f))
+        val topBase = (effectiveCenterY() - compactH / 2f).coerceAtLeast(dp(4f))
 
         when (mode) {
             FluidMode.HIDDEN -> nextTouchRect.setEmpty()
@@ -914,7 +1114,7 @@ class FluidCloudView(context: Context) : View(context) {
         if (mode != FluidMode.HIDDEN) {
             applyTargets(previousMode = mode)
         } else {
-            spTop.snapTo(cfg.centerYPx - cameraDia / 2f)
+            spTop.snapTo(effectiveCenterY() - cameraDia / 2f)
         }
     }
 
@@ -971,7 +1171,7 @@ class FluidCloudView(context: Context) : View(context) {
         if (wasFullyHidden) {
             spW.snapTo(cameraDia)
             spH.snapTo(cameraDia)
-            spTop.snapTo(cfg.centerYPx - cameraDia / 2f)
+            spTop.snapTo(effectiveCenterY() - cameraDia / 2f)
             spRad.snapTo(cameraDia / 2f)
             spAlpha.snapTo(0f)
             spExp.snapTo(0f)
@@ -991,6 +1191,8 @@ class FluidCloudView(context: Context) : View(context) {
 
         active = event
         renderEvent = event
+        syncCamlForEvent(event)
+        syncCamlForEvent(secondary)
         hidingFromExpanded = false
         mode = nextMode
         shrinkOnSettle = false
@@ -1013,6 +1215,7 @@ class FluidCloudView(context: Context) : View(context) {
         val prevAccent = active?.accentColor
         active = event
         renderEvent = event
+        syncCamlForEvent(event)
         if (prevTitle != null && prevTitle != event.title && event.type == FluidType.MEDIA && !bodyRect.isEmpty) {
             triggerWaveRipple(bodyRect.centerX(), bodyRect.centerY(), event.accentColor)
         }
@@ -1043,7 +1246,7 @@ class FluidCloudView(context: Context) : View(context) {
 
     fun setExpanded(expand: Boolean) {
         val ev = active ?: return
-        if (ev.type == FluidType.RINGER) return
+        if (ev.type == FluidType.RINGER || ev.type == FluidType.UNLOCK) return
         val next = if (expand) FluidMode.EXPANDED else FluidMode.COMPACT
         if (mode == next) return
         val prevMode = mode
@@ -1073,38 +1276,42 @@ class FluidCloudView(context: Context) : View(context) {
         val hasDrop = (secondary != null)
         val raw = if (hideSb) {
             when (ev?.type) {
-                FluidType.PRIVACY -> dp(104f)
-                FluidType.TORCH -> dp(172f)
-                FluidType.MEDIA -> dp(192f)
-                FluidType.TIMER -> dp(192f)
-                FluidType.RECORDING -> dp(192f)
-                FluidType.HOTSPOT -> dp(190f)
-                FluidType.PROGRESS -> dp(190f)
-                FluidType.BLUETOOTH -> dp(194f)
-                FluidType.RINGER -> dp(198f)
-                FluidType.CHARGING -> dp(210f)
-                FluidType.CALL -> dp(212f)
-                FluidType.NAVIGATION -> dp(208f)
-                FluidType.LIVE_UPDATE -> dp(210f)
-                FluidType.NOTIFICATION -> if (hasDrop) dp(216f) else dp(246f)
+                FluidType.PRIVACY -> TapasDeviceProfile.ptToPx(104f, screenW)
+                FluidType.UNLOCK -> TapasDeviceProfile.ptToPx(156f, screenW)
+                FluidType.TORCH -> TapasDeviceProfile.ptToPx(176f, screenW)
+                FluidType.MEDIA -> TapasDeviceProfile.ptToPx(194f, screenW)
+                FluidType.TIMER -> TapasDeviceProfile.ptToPx(194f, screenW)
+                FluidType.RECORDING -> TapasDeviceProfile.ptToPx(194f, screenW)
+                FluidType.HOTSPOT -> TapasDeviceProfile.ptToPx(192f, screenW)
+                FluidType.PROGRESS -> TapasDeviceProfile.ptToPx(192f, screenW)
+                FluidType.BLUETOOTH -> TapasDeviceProfile.ptToPx(196f, screenW)
+                FluidType.RINGER -> TapasDeviceProfile.ptToPx(204f, screenW)
+                FluidType.LOW_BATTERY -> TapasDeviceProfile.ptToPx(214f, screenW)
+                FluidType.CHARGING -> TapasDeviceProfile.ptToPx(214f, screenW)
+                FluidType.CALL -> TapasDeviceProfile.ptToPx(216f, screenW)
+                FluidType.NAVIGATION -> TapasDeviceProfile.ptToPx(210f, screenW)
+                FluidType.LIVE_UPDATE -> TapasDeviceProfile.ptToPx(212f, screenW)
+                FluidType.NOTIFICATION -> if (hasDrop) TapasDeviceProfile.ptToPx(218f, screenW) else TapasDeviceProfile.ptToPx(248f, screenW)
                 null -> cameraDia
             }
         } else {
             when (ev?.type) {
-                FluidType.PRIVACY -> dp(98f)
-                FluidType.TORCH -> dp(156f)
-                FluidType.MEDIA -> dp(170f)
-                FluidType.TIMER -> dp(172f)
-                FluidType.RECORDING -> dp(172f)
-                FluidType.HOTSPOT -> dp(172f)
-                FluidType.PROGRESS -> dp(172f)
-                FluidType.BLUETOOTH -> dp(174f)
-                FluidType.RINGER -> dp(180f)
-                FluidType.CHARGING -> dp(188f)
-                FluidType.CALL -> dp(186f)
-                FluidType.NAVIGATION -> dp(184f)
-                FluidType.LIVE_UPDATE -> dp(184f)
-                FluidType.NOTIFICATION -> dp(210f)
+                FluidType.PRIVACY -> TapasDeviceProfile.ptToPx(98f, screenW)
+                FluidType.UNLOCK -> TapasDeviceProfile.ptToPx(148f, screenW)
+                FluidType.TORCH -> TapasDeviceProfile.ptToPx(158f, screenW)
+                FluidType.MEDIA -> TapasDeviceProfile.ptToPx(172f, screenW)
+                FluidType.TIMER -> TapasDeviceProfile.ptToPx(174f, screenW)
+                FluidType.RECORDING -> TapasDeviceProfile.ptToPx(174f, screenW)
+                FluidType.HOTSPOT -> TapasDeviceProfile.ptToPx(174f, screenW)
+                FluidType.PROGRESS -> TapasDeviceProfile.ptToPx(174f, screenW)
+                FluidType.BLUETOOTH -> TapasDeviceProfile.ptToPx(176f, screenW)
+                FluidType.RINGER -> TapasDeviceProfile.ptToPx(182f, screenW)
+                FluidType.LOW_BATTERY -> TapasDeviceProfile.ptToPx(190f, screenW)
+                FluidType.CHARGING -> TapasDeviceProfile.ptToPx(190f, screenW)
+                FluidType.CALL -> TapasDeviceProfile.ptToPx(188f, screenW)
+                FluidType.NAVIGATION -> TapasDeviceProfile.ptToPx(186f, screenW)
+                FluidType.LIVE_UPDATE -> TapasDeviceProfile.ptToPx(186f, screenW)
+                FluidType.NOTIFICATION -> TapasDeviceProfile.ptToPx(210f, screenW)
                 null -> cameraDia
             }
         }
@@ -1128,9 +1335,11 @@ class FluidCloudView(context: Context) : View(context) {
         FluidType.TIMER -> dp(96f)
         FluidType.RECORDING -> dp(96f)
         FluidType.BLUETOOTH -> dp(94f)
-        FluidType.TORCH -> dp(94f)
+        FluidType.TORCH -> dp(98f)
+        FluidType.LOW_BATTERY -> dp(92f)
+        FluidType.UNLOCK -> dp(88f)
         FluidType.PRIVACY -> dp(88f)
-        FluidType.CHARGING -> dp(78f)
+        FluidType.CHARGING -> dp(82f)
         else -> dp(96f)
     }
 
@@ -1141,9 +1350,11 @@ class FluidCloudView(context: Context) : View(context) {
             FluidType.RECORDING,
             FluidType.BLUETOOTH,
             FluidType.TORCH,
+            FluidType.LOW_BATTERY,
+            FluidType.UNLOCK,
             FluidType.PRIVACY,
-            FluidType.CHARGING -> min(expH * 0.5f, dp(46f))
-            else -> dp(44f)
+            FluidType.CHARGING -> min(expH * 0.5f, TapasDeviceProfile.ptToPx(44f, screenW))
+            else -> TapasDeviceProfile.ptToPx(TapasDeviceProfile.IOS_EXPANDED_CORNER_RADIUS_PT, screenW)
         }
     }
 
@@ -1158,7 +1369,7 @@ class FluidCloudView(context: Context) : View(context) {
             return
         }
 
-        val topBase = (cfg.centerYPx - cfg.pillHeightPx / 2).coerceAtLeast(8)
+        val topBase = (effectiveCenterY().toInt() - cfg.pillHeightPx / 2).coerceAtLeast(8)
         when (mode) {
             FluidMode.HIDDEN -> onRequestWindowBounds?.invoke(2, 2, false, false)
             FluidMode.COMPACT -> {
@@ -1176,7 +1387,8 @@ class FluidCloudView(context: Context) : View(context) {
 
     private fun applyTargets(previousMode: FluidMode = mode) {
         val compactH = cfg.pillHeightPx.toFloat()
-        val compactTop = (cfg.centerYPx - compactH / 2f).coerceAtLeast(dp(4f))
+        val cyHardware = effectiveCenterY()
+        val compactTop = (cyHardware - compactH / 2f).coerceAtLeast(dp(4f))
 
         when (mode) {
             FluidMode.HIDDEN -> {
@@ -1193,7 +1405,7 @@ class FluidCloudView(context: Context) : View(context) {
 
                 spW.target = cameraDia
                 spH.target = cameraDia
-                spTop.target = cfg.centerYPx - cameraDia / 2f
+                spTop.target = cyHardware - cameraDia / 2f
                 spRad.target = cameraDia / 2f
                 spAlpha.target = 0f
                 spExp.target = 0f
@@ -1402,7 +1614,9 @@ class FluidCloudView(context: Context) : View(context) {
         }
         val acrylicAlpha = if (glassOn) (255f - 14f * exp) else 255f
         bodyPaint.alpha = (acrylicAlpha * bodyA).toInt().coerceIn(0, 255)
-        canvas.drawRoundRect(bodyRect, rad, rad, bodyPaint)
+        // Оригинальная кривизна Apple cornerCurve="continuous" (G2 squircle)
+        TapasDeviceProfile.buildIosSquirclePath(bodySquirclePath, bodyRect.left, bodyRect.top, bodyRect.right, bodyRect.bottom, rad)
+        canvas.drawPath(bodySquirclePath, bodyPaint)
         bodyPaint.shader = null
 
         if (drawDroplet && secEv != null) {
@@ -1420,9 +1634,7 @@ class FluidCloudView(context: Context) : View(context) {
 
         val clipSave = if (needOuterClip) {
             canvas.save().also {
-                clipPath.reset()
-                clipPath.addRoundRect(bodyRect, rad, rad, Path.Direction.CW)
-                canvas.clipPath(clipPath)
+                canvas.clipPath(bodySquirclePath)
             }
         } else -1
 
@@ -1525,7 +1737,8 @@ class FluidCloudView(context: Context) : View(context) {
             rimPaint.strokeWidth = if (glassOn && tintMix > 0.15f) 1.5f else 1.1f
             rimPaint.color = Color.argb(rimA, Color.red(rimBase), Color.green(rimBase), Color.blue(rimBase))
             tmpRect.set(bodyRect.left + 0.6f, bodyRect.top + 0.6f, bodyRect.right - 0.6f, bodyRect.bottom - 0.6f)
-            canvas.drawRoundRect(tmpRect, rad, rad, rimPaint)
+            TapasDeviceProfile.buildIosSquirclePath(clipPath, tmpRect.left, tmpRect.top, tmpRect.right, tmpRect.bottom, rad)
+            canvas.drawPath(clipPath, rimPaint)
         }
 
         if (jellySave != -1) {
@@ -1626,18 +1839,36 @@ class FluidCloudView(context: Context) : View(context) {
                 }
             }
             FluidType.CALL -> {
-                val pulse = 0.5f + 0.5f * sin((animTime * 6.0f).toDouble()).toFloat()
-                drawPhoneBadge(canvas, cx, cy, r, ev.isIncomingCall, pulse, alpha)
+                val ca = if (ev.isVideoCall) caVideoCall else caInCall
+                if (ca != null) {
+                    camlRect.set(cx - r, cy - r, cx + r, cy + r)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    val pulse = 0.5f + 0.5f * sin((animTime * 6.0f).toDouble()).toFloat()
+                    drawPhoneBadge(canvas, cx, cy, r, ev.isIncomingCall, pulse, alpha)
+                }
             }
             FluidType.RECORDING -> {
-                val pulse = if (ev.isPaused) 0.35f else (0.5f + 0.5f * sin((animTime * 5.2f).toDouble()).toFloat())
-                drawRecordDotIcon(canvas, cx, cy, r, pulse, alpha)
+                val ca = if (ev.isVoiceRecording) caAudioRecording else null
+                if (ca != null) {
+                    camlRect.set(cx - r, cy - r, cx + r, cy + r)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    val pulse = if (ev.isPaused) 0.35f else (0.5f + 0.5f * sin((animTime * 5.2f).toDouble()).toFloat())
+                    drawRecordDotIcon(canvas, cx, cy, r, pulse, alpha)
+                }
             }
             FluidType.TIMER -> {
                 drawTimerIcon(canvas, cx, cy, r, ev.isStopwatch, ev.accentColor, alpha)
             }
             FluidType.NAVIGATION -> {
-                drawNavigationIcon(canvas, cx, cy, r, ev.accentColor, alpha)
+                val ca = caNavigation
+                if (ca != null) {
+                    camlRect.set(cx - r, cy - r, cx + r, cy + r)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    drawNavigationIcon(canvas, cx, cy, r, ev.accentColor, alpha)
+                }
             }
             FluidType.PROGRESS -> {
                 val frac = if (ev.progressMax > 0) (ev.progress.toFloat() / ev.progressMax).coerceIn(0f, 1f) else 0.25f
@@ -1651,19 +1882,63 @@ class FluidCloudView(context: Context) : View(context) {
                 canvas.drawCircle(cx, cy, r * 0.28f, fillPaint)
             }
             FluidType.HOTSPOT -> {
-                drawHotspotIcon(canvas, cx, cy, r, ev.accentColor, alpha)
+                val ca = caTethering
+                if (ca != null) {
+                    camlRect.set(cx - r * 1.15f, cy - r * 1.15f, cx + r * 1.15f, cy + r * 1.15f)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    drawHotspotIcon(canvas, cx, cy, r, ev.accentColor, alpha)
+                }
             }
             FluidType.TORCH -> {
-                drawTorchIcon(canvas, cx, cy, r, alpha)
+                val ca = caFlashlightLeading
+                if (ca != null) {
+                    camlRect.set(cx - r * 1.25f, cy - r * 1.25f, cx + r * 1.25f, cy + r * 1.25f)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    drawTorchIcon(canvas, cx, cy, r, alpha)
+                }
             }
             FluidType.BLUETOOTH -> {
                 drawBluetoothIcon(canvas, cx, cy, r, alpha)
             }
             FluidType.CHARGING -> {
-                drawBoltIcon(canvas, cx, cy, r * 0.85f, ColorOSAssets.COLOR_SUPERVOOC, alpha)
+                val ca = caBatteryMinimal
+                if (ca != null) {
+                    camlRect.set(cx - r * 1.15f, cy - r * 1.15f, cx + r * 1.15f, cy + r * 1.15f)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    drawBoltIcon(canvas, cx, cy, r * 0.85f, ColorOSAssets.COLOR_SUPERVOOC, alpha)
+                }
+            }
+            FluidType.LOW_BATTERY -> {
+                val ca = caLpm
+                if (ca != null) {
+                    camlRect.set(cx - r * 1.2f, cy - r * 0.9f, cx + r * 1.2f, cy + r * 0.9f)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    drawBatteryGlyph(canvas, cx - r * 0.9f, cy - r * 0.45f, r * 1.8f, r * 0.9f, ev.batteryPct.coerceAtLeast(10), false, alpha)
+                }
+            }
+            FluidType.UNLOCK -> {
+                val ca = caLock
+                if (ca != null) {
+                    camlRect.set(cx - r * 0.85f, cy - r * 0.95f, cx + r * 0.85f, cy + r * 0.95f)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    fillPaint.color = ColorOSAssets.COLOR_SUPERVOOC
+                    fillPaint.alpha = alpha
+                    canvas.drawCircle(cx, cy, r * 0.5f, fillPaint)
+                }
             }
             FluidType.RINGER -> {
-                drawRingerIcon(canvas, cx, cy, r * 0.72f, ev.ringerMode, ev.accentColor, alpha)
+                val ca = caRingerMinimal
+                if (ca != null) {
+                    camlRect.set(cx - r * 1.15f, cy - r * 1.15f, cx + r * 1.15f, cy + r * 1.15f)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    drawRingerIcon(canvas, cx, cy, r * 0.72f, ev.ringerMode, ev.accentColor, alpha)
+                }
             }
             FluidType.NOTIFICATION -> {
                 drawRoundedArtwork(canvas, ev, cx - r, cy - r, r * 2f, r, alpha)
@@ -1699,9 +1974,15 @@ class FluidCloudView(context: Context) : View(context) {
             }
 
             FluidType.CALL -> {
-                // 1:1 iPhone: зелёная трубка + таймер слева, живая зелёная волна справа
-                drawPhoneHandsetGlyph(canvas, leftX + iconSz * 0.42f, cy, iconSz * 0.34f, ColorOSAssets.COLOR_CALL_GREEN, decline = false, alpha = alpha)
-                val leftTextX = leftX + iconSz * 0.86f + dp(3f)
+                // Порт Apple InCall-D73.ca / VideoCall-D73.ca + таймер слева, живая зелёная волна справа
+                val ca = if (ev.isVideoCall) caVideoCall else caInCall
+                if (ca != null) {
+                    camlRect.set(leftX, cy - iconSz * 0.44f, leftX + iconSz * 0.90f, cy + iconSz * 0.44f)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    drawPhoneHandsetGlyph(canvas, leftX + iconSz * 0.42f, cy, iconSz * 0.34f, ColorOSAssets.COLOR_CALL_GREEN, decline = false, alpha = alpha)
+                }
+                val leftTextX = leftX + iconSz * 0.92f + dp(3f)
                 val leftAvail = (leftZoneEnd - leftTextX).coerceAtLeast(0f)
                 if (leftAvail > dp(16f)) {
                     val leftTxt = if (ev.isIncomingCall) "Вызов" else liveClockText(ev)
@@ -1738,12 +2019,22 @@ class FluidCloudView(context: Context) : View(context) {
             }
 
             FluidType.RECORDING -> {
-                val pulse = if (ev.isPaused) 0.35f else (0.5f + 0.5f * sin((animTime * 5.2f).toDouble()).toFloat())
-                drawRecordDotIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.44f, pulse, alpha)
+                val ca = if (ev.isVoiceRecording) caAudioRecording else null
+                if (ca != null) {
+                    camlRect.set(leftX, cy - iconSz * 0.46f, leftX + iconSz * 0.92f, cy + iconSz * 0.46f)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    val pulse = if (ev.isPaused) 0.35f else (0.5f + 0.5f * sin((animTime * 5.2f).toDouble()).toFloat())
+                    drawRecordDotIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.44f, pulse, alpha)
+                }
 
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
                 if (rightAvail > dp(14f)) {
-                    chargePaint.color = if (ev.isPaused) ColorOSAssets.COLOR_TIMER_ORANGE else ColorOSAssets.COLOR_RECORD_RED
+                    chargePaint.color = when {
+                        ev.isPaused -> ColorOSAssets.COLOR_TIMER_ORANGE
+                        ev.isVoiceRecording -> ColorOSAssets.COLOR_TIMER_ORANGE
+                        else -> ColorOSAssets.COLOR_RECORD_RED
+                    }
                     chargePaint.alpha = alpha
                     chargePaint.textSize = dp(13.5f)
                     chargePaint.textAlign = Paint.Align.RIGHT
@@ -1755,7 +2046,14 @@ class FluidCloudView(context: Context) : View(context) {
             }
 
             FluidType.NAVIGATION -> {
-                drawNavigationIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.46f, ev.accentColor, alpha)
+                // Порт Apple Navigation-D73.ca
+                val ca = caNavigation
+                if (ca != null) {
+                    camlRect.set(leftX, cy - iconSz * 0.46f, leftX + iconSz * 0.92f, cy + iconSz * 0.46f)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    drawNavigationIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.46f, ev.accentColor, alpha)
+                }
 
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
                 if (rightAvail > dp(14f)) {
@@ -1787,7 +2085,15 @@ class FluidCloudView(context: Context) : View(context) {
             }
 
             FluidType.TORCH -> {
-                drawTorchIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.46f, alpha)
+                // Порт Apple Flashlight-Leading-D83.ca (оригинальный torch-baked-110px.png + CGPaths)
+                val ca = caFlashlightLeading
+                if (ca != null) {
+                    val sz = iconSz * 1.24f
+                    camlRect.set(leftX - dp(2f), cy - sz * 0.5f, leftX - dp(2f) + sz, cy + sz * 0.5f)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    drawTorchIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.46f, alpha)
+                }
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
                 if (rightAvail > dp(14f)) {
                     titlePaint.color = ColorOSAssets.COLOR_TORCH_AMBER
@@ -1801,7 +2107,6 @@ class FluidCloudView(context: Context) : View(context) {
             }
 
             FluidType.BLUETOOTH -> {
-                // 1:1 iPhone AirPods: силуэт наушников слева + зелёное кольцо заряда справа
                 drawHeadphonesGlyph(canvas, leftX + iconSz / 2f, cy, iconSz * 0.42f, Color.WHITE, alpha)
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
                 if (rightAvail > dp(16f)) {
@@ -1821,7 +2126,7 @@ class FluidCloudView(context: Context) : View(context) {
             }
 
             FluidType.CHARGING -> {
-                // 1:1 iPhone Charging: "Зарядка" слева, "84%" + оригинальная iOS-батарея справа
+                // Порт Apple Battery-D73.ca: "Зарядка" слева, "84%" + оригинальный CAML-аккумулятор справа
                 val leftAvail = (leftZoneEnd - (leftX + dp(4f))).coerceAtLeast(0f)
                 if (leftAvail > dp(18f)) {
                     titlePaint.color = Color.WHITE
@@ -1833,13 +2138,23 @@ class FluidCloudView(context: Context) : View(context) {
                 }
 
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
-                val batW = dp(24f)
-                val batH = dp(11.5f)
+                val batW = dp(28f)
+                val batH = dp(14f)
                 if (rightAvail >= batW + dp(4f)) {
-                    drawBatteryGlyph(canvas, rightZoneEnd - batW, cy - batH / 2f, batW, batH, ev.batteryPct, charging = true, alpha = alpha)
+                    val ca = caBattery
+                    if (ca != null) {
+                        camlRect.set(rightZoneEnd - batW, cy - batH / 2f, rightZoneEnd, cy + batH / 2f)
+                        ca.draw(canvas, camlRect, alpha / 255f)
+                    } else {
+                        drawBatteryGlyph(canvas, rightZoneEnd - batW, cy - batH / 2f, batW, batH, ev.batteryPct, charging = true, alpha = alpha)
+                    }
                     val pctAvail = (rightZoneEnd - batW - dp(5f) - rightZoneStart).coerceAtLeast(0f)
                     if (pctAvail > dp(14f)) {
-                        chargePaint.color = ColorOSAssets.COLOR_SUPERVOOC
+                        chargePaint.color = when {
+                            ev.isLowPowerMode -> ColorOSAssets.COLOR_TORCH_AMBER
+                            ev.batteryPct <= 20 -> ColorOSAssets.COLOR_CALL_RED
+                            else -> ColorOSAssets.COLOR_SUPERVOOC
+                        }
                         chargePaint.alpha = alpha
                         chargePaint.textSize = dp(12.5f)
                         chargePaint.textAlign = Paint.Align.RIGHT
@@ -1850,17 +2165,67 @@ class FluidCloudView(context: Context) : View(context) {
                 }
             }
 
+            FluidType.LOW_BATTERY -> {
+                // Порт Apple lpm-asset-v1.ca (пульсирующая батарея + расширяющееся кольцо)
+                val leftAvail = (leftZoneEnd - (leftX + dp(4f))).coerceAtLeast(0f)
+                if (leftAvail > dp(18f)) {
+                    titlePaint.color = if (ev.isLowPowerMode) ColorOSAssets.COLOR_TORCH_AMBER else ColorOSAssets.COLOR_CALL_RED
+                    titlePaint.alpha = alpha
+                    titlePaint.textSize = dp(12f)
+                    titlePaint.textAlign = Paint.Align.LEFT
+                    val lbl = TextUtils.ellipsize(ev.title.ifBlank { "Заряд ${ev.batteryPct}%" }, titlePaint, leftAvail, TextUtils.TruncateAt.END)
+                    canvas.drawText(lbl, 0, lbl.length, leftX + dp(4f), cy + dp(4.5f), titlePaint)
+                }
+
+                val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
+                val batW = dp(32f)
+                val batH = dp(21f)
+                if (rightAvail >= batW) {
+                    val ca = caLpm
+                    if (ca != null) {
+                        camlRect.set(rightZoneEnd - batW, cy - batH / 2f, rightZoneEnd, cy + batH / 2f)
+                        ca.draw(canvas, camlRect, alpha / 255f)
+                    } else {
+                        drawBatteryGlyph(canvas, rightZoneEnd - batW, cy - dp(6f), batW, dp(12f), ev.batteryPct.coerceAtLeast(10), false, alpha)
+                    }
+                }
+            }
+
+            FluidType.UNLOCK -> {
+                // Порт Apple lock@3x-d73.ca (левый замок с морфом дужки) + FaceID-Trailing.ca (3D-кольца справа)
+                val lockCa = caLock
+                if (lockCa != null) {
+                    val lh = iconSz * 0.88f
+                    val lw = lh * (12f / 17f)
+                    camlRect.set(leftX + dp(4f), cy - lh * 0.5f, leftX + dp(4f) + lw, cy + lh * 0.5f)
+                    lockCa.draw(canvas, camlRect, alpha / 255f)
+                }
+                val faceCa = caFaceId
+                if (faceCa != null) {
+                    val fsz = iconSz * 1.05f
+                    camlRect.set(rightZoneEnd - fsz, cy - fsz * 0.5f, rightZoneEnd, cy + fsz * 0.5f)
+                    faceCa.draw(canvas, camlRect, alpha / 255f)
+                }
+            }
+
             FluidType.RINGER -> {
-                // 1:1 iPhone Silent/Ring: красная/серая капсула с колокольчиком слева + подпись справа
+                // Порт Apple Ringer-Leading-D83.ca (реальная физика маятника колокольчика + destOut полоса + красная пилюля)
                 val isSilent = (ev.ringerMode == 0)
-                val badgeW = dp(28f)
-                val badgeH = dp(18f)
-                val bx = leftX + dp(2f)
-                fillPaint.color = if (isSilent) ColorOSAssets.COLOR_CALL_RED else ColorOSAssets.COLOR_IOS_BUTTON_DARK
-                fillPaint.alpha = alpha
-                tmpRect.set(bx, cy - badgeH / 2f, bx + badgeW, cy + badgeH / 2f)
-                canvas.drawRoundRect(tmpRect, badgeH / 2f, badgeH / 2f, fillPaint)
-                drawRingerIcon(canvas, bx + badgeW / 2f, cy, dp(5.5f), ev.ringerMode, Color.WHITE, alpha)
+                val ca = caRingerLeading
+                if (ca != null) {
+                    val sz = iconSz * 1.24f
+                    camlRect.set(leftX, cy - sz * 0.5f, leftX + sz, cy + sz * 0.5f)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    val badgeW = dp(28f)
+                    val badgeH = dp(18f)
+                    val bx = leftX + dp(2f)
+                    fillPaint.color = if (isSilent) ColorOSAssets.COLOR_CALL_RED else ColorOSAssets.COLOR_IOS_BUTTON_DARK
+                    fillPaint.alpha = alpha
+                    tmpRect.set(bx, cy - badgeH / 2f, bx + badgeW, cy + badgeH / 2f)
+                    canvas.drawRoundRect(tmpRect, badgeH / 2f, badgeH / 2f, fillPaint)
+                    drawRingerIcon(canvas, bx + badgeW / 2f, cy, dp(5.5f), ev.ringerMode, Color.WHITE, alpha)
+                }
 
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
                 if (rightAvail > dp(14f)) {
@@ -1921,7 +2286,14 @@ class FluidCloudView(context: Context) : View(context) {
             }
 
             FluidType.HOTSPOT -> {
-                drawHotspotIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.46f, ev.accentColor, alpha)
+                // Порт Apple Tethering-D73.ca
+                val ca = caTethering
+                if (ca != null) {
+                    camlRect.set(leftX, cy - iconSz * 0.46f, leftX + iconSz * 0.96f, cy + iconSz * 0.46f)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    drawHotspotIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.46f, ev.accentColor, alpha)
+                }
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
                 if (rightAvail > dp(14f)) {
                     chargePaint.color = ev.accentColor
@@ -1936,7 +2308,6 @@ class FluidCloudView(context: Context) : View(context) {
             }
 
             FluidType.PRIVACY -> {
-                // 1:1 iPhone: чёткая чистая точка приватности (#30D158 / #FF9F0A) без размытого гало
                 val showCam = privacyCameraActive || ev.accentColor == ColorOSAssets.COLOR_PRIVACY_CAMERA
                 val showMic = privacyMicActive || ev.accentColor == ColorOSAssets.COLOR_PRIVACY_MIC
                 val primaryCol = if (showCam) ColorOSAssets.COLOR_PRIVACY_CAMERA else ColorOSAssets.COLOR_PRIVACY_MIC
@@ -2000,7 +2371,7 @@ class FluidCloudView(context: Context) : View(context) {
     private fun drawExpanded(canvas: Canvas, r: RectF, ev: FluidEvent, alpha: Int) {
         val pad = dp(20f)
         // Зазор сверху: аккуратно огибаем физический вырез камеры без лишней пустоты
-        val camClearY = (cfg.centerYPx + dp(9f) - r.top).coerceIn(dp(18f), dp(28f))
+        val camClearY = (effectiveCenterY() + dp(9f) - r.top).coerceIn(dp(18f), dp(28f))
         val topY = r.top + camClearY
 
         btnPrev.setEmpty()
@@ -2105,7 +2476,14 @@ class FluidCloudView(context: Context) : View(context) {
                 drawSkipGlyph(canvas, btnPrev.centerX(), ctrlY, next = false, alpha = alpha, pressed = (pressedCtrl == 1))
                 drawPlayPauseGlyph(canvas, btnPlay.centerX(), ctrlY, playing = ev.isPlaying, alpha = alpha, pressed = (pressedCtrl == 2))
                 drawSkipGlyph(canvas, btnNext.centerX(), ctrlY, next = true, alpha = alpha, pressed = (pressedCtrl == 3))
-                drawAirPlayGlyph(canvas, airX, ctrlY, dp(10.5f), alpha)
+                val airCa = caAirPlay
+                if (airCa != null) {
+                    val asz = dp(21f)
+                    camlRect.set(airX - asz * 0.5f, ctrlY - asz * 0.5f, airX + asz * 0.5f, ctrlY + asz * 0.5f)
+                    airCa.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    drawAirPlayGlyph(canvas, airX, ctrlY, dp(10.5f), alpha)
+                }
             }
 
             FluidType.CALL -> {
@@ -2286,26 +2664,67 @@ class FluidCloudView(context: Context) : View(context) {
             }
 
             FluidType.CHARGING -> {
-                // ── 1:1 iPhone Charging Capsule: "Зарядка"  ····  84% [===]⚡ ──
+                // Порт Apple Battery-D73.ca в раскрытой капсуле зарядки
                 val cy = r.centerY()
                 titlePaint.color = Color.WHITE
                 titlePaint.alpha = alpha
                 titlePaint.textSize = dp(16f)
                 titlePaint.textAlign = Paint.Align.LEFT
-                canvas.drawText("Зарядка", r.left + dp(24f), cy + dp(6f), titlePaint)
+                canvas.drawText(ev.title.ifBlank { "Зарядка" }, r.left + dp(24f), cy + dp(6f), titlePaint)
 
-                val batW = dp(34f)
-                val batH = dp(16f)
+                val batW = dp(38f)
+                val batH = dp(19f)
                 val batX = r.right - dp(24f) - batW
-                drawBatteryGlyph(canvas, batX, cy - batH / 2f, batW, batH, ev.batteryPct, charging = true, alpha = alpha)
+                val ca = caBattery
+                if (ca != null) {
+                    camlRect.set(batX, cy - batH / 2f, batX + batW, cy + batH / 2f)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    drawBatteryGlyph(canvas, batX, cy - batH / 2f, batW, batH, ev.batteryPct, charging = true, alpha = alpha)
+                }
 
-                chargePaint.color = ColorOSAssets.COLOR_SUPERVOOC
+                chargePaint.color = when {
+                    ev.isLowPowerMode -> ColorOSAssets.COLOR_TORCH_AMBER
+                    ev.batteryPct <= 20 -> ColorOSAssets.COLOR_CALL_RED
+                    else -> ColorOSAssets.COLOR_SUPERVOOC
+                }
                 chargePaint.alpha = alpha
                 chargePaint.textSize = dp(17f)
                 chargePaint.textAlign = Paint.Align.RIGHT
                 canvas.drawText("${ev.batteryPct}%", batX - dp(8f), cy + dp(6f), chargePaint)
                 chargePaint.textAlign = Paint.Align.LEFT
             }
+
+            FluidType.LOW_BATTERY -> {
+                // Порт Apple lpm-asset-v1.ca в раскрытой капсуле низкого заряда
+                val cy = r.centerY()
+                val batW = dp(52f)
+                val batH = dp(34f)
+                val batX = r.left + dp(18f)
+                val ca = caLpm
+                if (ca != null) {
+                    camlRect.set(batX, cy - batH / 2f, batX + batW, cy + batH / 2f)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    drawBatteryGlyph(canvas, batX, cy - dp(9f), dp(36f), dp(18f), ev.batteryPct.coerceAtLeast(10), false, alpha)
+                }
+
+                val tx = batX + batW + dp(10f)
+                val maxW = (r.right - dp(20f) - tx).coerceAtLeast(dp(40f))
+                titlePaint.color = Color.WHITE
+                titlePaint.alpha = alpha
+                titlePaint.textSize = dp(15.5f)
+                val tShown = TextUtils.ellipsize(ev.title.ifBlank { "Низкий заряд" }, titlePaint, maxW, TextUtils.TruncateAt.END)
+                canvas.drawText(tShown, 0, tShown.length, tx, cy - dp(2f), titlePaint)
+
+                subPaint.color = if (ev.isLowPowerMode) ColorOSAssets.COLOR_TORCH_AMBER else ColorOSAssets.COLOR_CALL_RED
+                subPaint.alpha = alpha
+                subPaint.textSize = dp(13f)
+                val sShown = TextUtils.ellipsize(ev.subtitle.ifBlank { "Осталось ${ev.batteryPct}% заряда" }, subPaint, maxW, TextUtils.TruncateAt.END)
+                canvas.drawText(sShown, 0, sShown.length, tx, cy + dp(16f), subPaint)
+            }
+
+            FluidType.UNLOCK -> {}
 
             FluidType.BLUETOOTH -> {
                 // ── 1:1 iPhone AirPods/BT Capsule: [🎧] Подключено / AirPods   (85%) ──
@@ -2346,13 +2765,19 @@ class FluidCloudView(context: Context) : View(context) {
             }
 
             FluidType.TORCH -> {
-                // ── 1:1 iOS 18 Dynamic Island Flashlight Capsule ──
+                // Порт Apple Flashlight-Leading-Expanded-D83.ca (реальные слои фонарика + baked glow)
                 val cy = r.centerY()
-                val btnR = dp(24f)
+                val btnR = dp(26f)
                 val bx = r.left + dp(16f) + btnR
-                fillPaint.color = Color.argb((54 * alpha / 255f).toInt(), 255, 214, 10)
-                canvas.drawCircle(bx, cy, btnR, fillPaint)
-                drawTorchIcon(canvas, bx, cy, btnR * 0.85f, alpha)
+                val ca = caFlashlightExpanded
+                if (ca != null) {
+                    camlRect.set(bx - btnR * 1.15f, cy - btnR * 1.15f, bx + btnR * 1.15f, cy + btnR * 1.15f)
+                    ca.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    fillPaint.color = Color.argb((54 * alpha / 255f).toInt(), 255, 214, 10)
+                    canvas.drawCircle(bx, cy, btnR, fillPaint)
+                    drawTorchIcon(canvas, bx, cy, btnR * 0.85f, alpha)
+                }
 
                 val offW = dp(86f)
                 val offH = dp(38f)
@@ -2418,7 +2843,13 @@ class FluidCloudView(context: Context) : View(context) {
 
             FluidType.NAVIGATION -> {
                 val avSz = dp(44f)
-                drawNavigationIcon(canvas, r.left + pad + avSz / 2f, topY + avSz / 2f, avSz * 0.48f, ev.accentColor, alpha)
+                val navCa = caNavigation
+                if (navCa != null) {
+                    camlRect.set(r.left + pad, topY, r.left + pad + avSz, topY + avSz)
+                    navCa.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    drawNavigationIcon(canvas, r.left + pad + avSz / 2f, topY + avSz / 2f, avSz * 0.48f, ev.accentColor, alpha)
+                }
                 cardHeaderHit.set(r.left + pad, topY, r.right - pad, topY + avSz + dp(6f))
 
                 val tx = r.left + pad + avSz + dp(12f)
@@ -2572,7 +3003,13 @@ class FluidCloudView(context: Context) : View(context) {
                 val cy = r.centerY()
                 val iconR = dp(22f)
                 val iconCx = r.left + dp(18f) + iconR
-                drawHotspotIcon(canvas, iconCx, cy, iconR, ev.accentColor, alpha)
+                val hsCa = caTethering
+                if (hsCa != null) {
+                    camlRect.set(iconCx - iconR * 1.1f, cy - iconR * 1.1f, iconCx + iconR * 1.1f, cy + iconR * 1.1f)
+                    hsCa.draw(canvas, camlRect, alpha / 255f)
+                } else {
+                    drawHotspotIcon(canvas, iconCx, cy, iconR, ev.accentColor, alpha)
+                }
                 cardHeaderHit.set(r.left + pad, r.top, r.right - pad, r.bottom)
 
                 val statusStr = ev.badge.ifBlank { "Активна" }

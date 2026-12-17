@@ -451,6 +451,8 @@ class FluidWindowManager(private val context: Context) {
         FluidType.NAVIGATION, FluidType.PROGRESS -> cfg.showLiveExtras
         FluidType.MEDIA -> cfg.showMedia
         FluidType.TORCH -> cfg.showTorch
+        FluidType.LOW_BATTERY -> cfg.showLowBattery
+        FluidType.UNLOCK -> cfg.showUnlockAnim
         FluidType.NOTIFICATION -> cfg.showNotif
         FluidType.CHARGING -> cfg.showCharging
         FluidType.RINGER -> cfg.showRinger
