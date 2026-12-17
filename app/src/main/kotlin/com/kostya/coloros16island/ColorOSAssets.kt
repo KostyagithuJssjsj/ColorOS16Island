@@ -62,7 +62,7 @@ object ColorOSAssets {
     private val accentLock = Any()
     private val accentHsv = FloatArray(3)
 
-    /** Извлечение сочного акцентного цвета из обложки альбома (10×10 сетка + кэш по Bitmap). */
+    /** Извлечение сочного акцентного цвета из обложки альбома (15×15 центрированная сетка + кэш по Bitmap). */
     fun extractAccentColor(bmp: Bitmap?): Int {
         if (bmp == null || bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return COLOR_RING_ACCENT
         val id = System.identityHashCode(bmp)
@@ -75,41 +75,40 @@ object ColorOSAssets {
             }
         }
         val computed = runCatching {
-            val stepX = (bmp.width / 10).coerceAtLeast(1)
-            val stepY = (bmp.height / 10).coerceAtLeast(1)
+            val w = bmp.width
+            val h = bmp.height
+            val grid = 15 // Нечётная сетка гарантированно попадает ровно в центр (50%) обложки
             var bestColor = COLOR_RING_ACCENT
             var bestScore = -1f
             var fallbackColor = COLOR_RING_ACCENT
             var fallbackBright = -1f
             synchronized(accentLock) {
-                var y = stepY / 2
-                while (y < bmp.height) {
-                    var x = stepX / 2
-                    while (x < bmp.width) {
+                for (gy in 0 until grid) {
+                    val y = ((gy + 0.5f) * h / grid).toInt().coerceIn(0, h - 1)
+                    for (gx in 0 until grid) {
+                        val x = ((gx + 0.5f) * w / grid).toInt().coerceIn(0, w - 1)
                         val c = bmp.getPixel(x, y)
                         if (Color.alpha(c) > 180) {
                             Color.colorToHSV(c, accentHsv)
                             val sat = accentHsv[1]
                             val valB = accentHsv[2]
-                            if (sat > 0.18f && valB > 0.22f) {
-                                val score = sat * 0.82f + valB * 0.18f
+                            if (sat > 0.16f && valB > 0.18f) {
+                                val score = sat * 0.85f + valB * 0.15f
                                 if (score > bestScore) {
                                     bestScore = score
                                     bestColor = c
                                 }
-                            } else if (valB in 0.20f..0.88f && valB > fallbackBright) {
+                            } else if (valB in 0.18f..0.90f && valB > fallbackBright) {
                                 fallbackBright = valB
                                 fallbackColor = c
                             }
                         }
-                        x += stepX
                     }
-                    y += stepY
                 }
                 val chosen = if (bestScore > 0f) bestColor else fallbackColor
                 Color.colorToHSV(chosen, accentHsv)
-                accentHsv[1] = if (bestScore > 0f) accentHsv[1].coerceIn(0.52f, 0.96f) else accentHsv[1].coerceIn(0.18f, 0.45f)
-                accentHsv[2] = accentHsv[2].coerceIn(0.72f, 1.0f)
+                accentHsv[1] = if (bestScore > 0f) accentHsv[1].coerceIn(0.62f, 0.98f) else accentHsv[1].coerceIn(0.14f, 0.38f)
+                accentHsv[2] = accentHsv[2].coerceIn(0.76f, 1.0f)
                 Color.HSVToColor(accentHsv)
             }
         }.getOrDefault(COLOR_RING_ACCENT)

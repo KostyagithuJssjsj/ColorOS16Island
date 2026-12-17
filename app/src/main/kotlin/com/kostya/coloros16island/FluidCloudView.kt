@@ -243,6 +243,7 @@ class FluidCloudView(context: Context) : View(context) {
     private var curTintB = 248f
     private var curTintMix = 0f
     private var tintInitialized = false
+    private var tintAnimating = false
 
     // Кисти (чистый плоский AMOLED без 3D-теней и цветных рамок)
     private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -289,7 +290,7 @@ class FluidCloudView(context: Context) : View(context) {
             dropletHitRect.setEmpty()
         }
 
-        val fxBusy = hasActiveFibers || touchGlowAlpha > 0.01f || waveRippleActive
+        val fxBusy = hasActiveFibers || touchGlowAlpha > 0.01f || waveRippleActive || tintAnimating
         if (!busy && !fxBusy) {
             if (mode == FluidMode.HIDDEN) {
                 renderEvent = null
@@ -337,7 +338,7 @@ class FluidCloudView(context: Context) : View(context) {
 
     fun recommendedWindowHeight(): Int {
         val topBase = (cfg.centerYPx - cfg.pillHeightPx / 2).coerceAtLeast(8)
-        return topBase + 660
+        return topBase + 880
     }
 
     private fun triggerWaveRipple(x: Float, y: Float, color: Int) {
@@ -456,6 +457,7 @@ class FluidCloudView(context: Context) : View(context) {
             else -> 0f
         }
         curTintMix += (tgtMix - curTintMix) * tintK
+        var tintMoving = abs(tgtMix - curTintMix) > 0.012f
         if ((wantMediaTint || wantGlassAccent) && tintEv != null) {
             val acc = tintEv.accentColor
             val tr = Color.red(acc).toFloat()
@@ -470,8 +472,12 @@ class FluidCloudView(context: Context) : View(context) {
                 curTintR += (tr - curTintR) * tintK
                 curTintG += (tg - curTintG) * tintK
                 curTintB += (tb - curTintB) * tintK
+                if (abs(tr - curTintR) > 1.5f || abs(tg - curTintG) > 1.5f || abs(tb - curTintB) > 1.5f) {
+                    tintMoving = true
+                }
             }
         }
+        tintAnimating = tintMoving
 
         // Лёгкая физика длинных X-комет (стремительный диагональный полёт + плавное затухание)
         var anyAlive = false
@@ -572,13 +578,16 @@ class FluidCloudView(context: Context) : View(context) {
         var envSum = 0f
         var avgWidth = 0f
 
+        val viewH = height.toFloat().coerceAtLeast(600f)
         for (st in comets) {
             if (!st.active) continue
             val u = (st.age / st.life).coerceIn(0f, 1f)
             val fadeIn = (u / 0.09f).coerceIn(0f, 1f)
             val inv = (1f - u).coerceIn(0f, 1f)
             val fadeOut = inv * inv * (0.40f + 0.60f * inv)
-            val env = fadeIn * fadeOut * st.bright * masterAlpha
+            // Плавное затухание у нижней границы окна, чтобы хвосты комет НИКОГДА не обрезались резко
+            val edgeFade = ((viewH - 24f - st.y) / 110f).coerceIn(0f, 1f)
+            val env = fadeIn * fadeOut * edgeFade * st.bright * masterAlpha
             if (env <= 0.015f) continue
 
             // Хвост постепенно вытягивается в начале и мягко тает в конце полёта
@@ -588,13 +597,13 @@ class FluidCloudView(context: Context) : View(context) {
             val ty = st.vy * tailFactor
 
             val x0 = st.x
-            val y0 = st.y
+            val y0 = st.y.coerceAtMost(viewH - 12f)
             val x1 = x0 - tx * 0.24f
-            val y1 = y0 - ty * 0.24f
+            val y1 = (y0 - ty * 0.24f).coerceAtMost(viewH - 12f)
             val x2 = x0 - tx * 0.58f
-            val y2 = y0 - ty * 0.58f
+            val y2 = (y0 - ty * 0.58f).coerceAtMost(viewH - 12f)
             val x3 = x0 - tx
-            val y3 = y0 - ty
+            val y3 = (y0 - ty).coerceAtMost(viewH - 12f)
 
             val base = count shl 2
             // 1) Контрастная чёрная X-подложка под передней частью кометы (чтобы сияла даже на белом фоне!)
@@ -655,18 +664,19 @@ class FluidCloudView(context: Context) : View(context) {
         fiberPaint.strokeWidth = wBase * 1.12f
         canvas.drawLines(cometHotLines, 0, pts, fiberPaint)
 
-        // Яркие чисто-белые головки комет с тонким чёрным ободком X
+        // Яркие чисто-белые головки комет с плавным затуханием
         for (st in comets) {
             if (!st.active) continue
             val u = (st.age / st.life).coerceIn(0f, 1f)
             val fadeIn = (u / 0.09f).coerceIn(0f, 1f)
             val inv = (1f - u).coerceIn(0f, 1f)
-            val env = fadeIn * (inv * inv * (0.40f + 0.60f * inv)) * st.bright * masterAlpha
+            val edgeFade = ((viewH - 24f - st.y) / 110f).coerceIn(0f, 1f)
+            val env = fadeIn * (inv * inv * (0.40f + 0.60f * inv)) * edgeFade * st.bright * masterAlpha
             if (env <= 0.015f) continue
             val headR = st.width * (0.55f + 0.50f * inv)
             fillPaint.color = ColorOSAssets.COLOR_X_WHITE
             fillPaint.alpha = (env * 255f).toInt().coerceIn(0, 255)
-            canvas.drawCircle(st.x, st.y, headR, fillPaint)
+            canvas.drawCircle(st.x, st.y.coerceAtMost(viewH - 12f), headR, fillPaint)
         }
     }
 
@@ -928,6 +938,13 @@ class FluidCloudView(context: Context) : View(context) {
             spDrop.snapTo(0f)
             spShiftX.snapTo(0f)
             spPressScale.snapTo(1f)
+            if (event != null && event.type == FluidType.MEDIA) {
+                curTintR = Color.red(event.accentColor).toFloat()
+                curTintG = Color.green(event.accentColor).toFloat()
+                curTintB = Color.blue(event.accentColor).toFloat()
+                curTintMix = 1f
+                tintInitialized = true
+            }
         }
 
         active = event
@@ -951,6 +968,7 @@ class FluidCloudView(context: Context) : View(context) {
 
     fun updateInPlace(event: FluidEvent) {
         val prevTitle = active?.title
+        val prevAccent = active?.accentColor
         active = event
         renderEvent = event
         if (prevTitle != null && prevTitle != event.title && event.type == FluidType.MEDIA && !bodyRect.isEmpty) {
@@ -972,6 +990,9 @@ class FluidCloudView(context: Context) : View(context) {
             }
         }
         syncClockTicker()
+        if (prevAccent != null && prevAccent != event.accentColor) {
+            driver.minFrameIntervalNs = 0L
+        }
         driver.wake()
         invalidate()
     }
@@ -1051,7 +1072,7 @@ class FluidCloudView(context: Context) : View(context) {
     }
 
     private fun expandedHeightFor(ev: FluidEvent?): Float = when (ev?.type) {
-        FluidType.MEDIA -> 468f
+        FluidType.MEDIA -> 478f
         FluidType.CALL -> 368f
         FluidType.LIVE_UPDATE -> 354f
         FluidType.NAVIGATION -> 352f
@@ -1270,15 +1291,16 @@ class FluidCloudView(context: Context) : View(context) {
                 ((tintMix * 12f).toInt() shl 24) or
                 (if (glassOn) 1 else 0)
             if (cachedGrad == null || cachedGradAccent != quantAccent || cachedGradExpStep != expStep) {
-                val baseDark = if (glassOn && exp > 0.1f) 0xFF0B0E14.toInt() else ColorOSAssets.COLOR_BG_AMOLED
-                val cStart = blendColor(baseDark, trackAccent, (0.36f + 0.15f * exp) * tintMix)
-                val cMid = blendColor(baseDark, trackAccent, (0.21f + 0.07f * exp) * tintMix)
-                val cEnd = blendColor(ColorOSAssets.COLOR_BG_AMOLED, trackAccent, (0.11f + 0.04f * exp) * tintMix)
+                val baseDark = if (glassOn && exp > 0.1f) 0xFF10131A.toInt() else 0xFF0A0B0F.toInt()
+                // Насыщенная, чётко заметная окраска корпуса под обложку трека в компактном и раскрытом режимах
+                val cStart = blendColor(baseDark, trackAccent, (0.56f + 0.14f * exp) * tintMix)
+                val cMid = blendColor(baseDark, trackAccent, (0.38f + 0.10f * exp) * tintMix)
+                val cEnd = blendColor(ColorOSAssets.COLOR_BG_AMOLED, trackAccent, (0.22f + 0.08f * exp) * tintMix)
                 // Единичный градиент — никогда не пересоздаётся при изменении размеров/позиции во время пружин!
                 cachedGrad = LinearGradient(
                     0f, 0f, 1f, 1f,
                     intArrayOf(cStart, cMid, cEnd),
-                    floatArrayOf(0f, 0.48f, 1f),
+                    floatArrayOf(0f, 0.52f, 1f),
                     Shader.TileMode.CLAMP
                 )
                 cachedGradAccent = quantAccent
@@ -1402,21 +1424,21 @@ class FluidCloudView(context: Context) : View(context) {
             canvas.restoreToCount(clipSave)
         }
 
-        // 3. Светящаяся стеклянная кайма Liquid Acrylic (1.25px) поверх клипа
-        val rimVis = max(exp, max(tintMix * 0.85f, if (glassOn) 0.45f else 0f))
+        // 3. Светящаяся стеклянная кайма Liquid Acrylic (1.5px) поверх клипа — подчёркивает окраску под трек
+        val rimVis = max(exp, max(tintMix * 0.95f, if (glassOn) 0.48f else 0f))
         if (rimVis > 0.05f) {
             val rimBaseA = when {
-                glassOn && tintMix > 0.15f -> 64f
-                glassOn -> 40f
-                tintMix > 0.1f -> 46f
-                else -> 24f
+                glassOn && tintMix > 0.15f -> 112f
+                glassOn -> 48f
+                tintMix > 0.1f -> 86f
+                else -> 28f
             }
             val rimA = (rimBaseA * rimVis * chromeA).toInt().coerceIn(0, 255)
             if (rimA > 0) {
-                val rimBase = if (tintMix > 0.1f) blendColor(trackAccent, Color.WHITE, 0.48f) else Color.WHITE
-                rimPaint.strokeWidth = if (glassOn) 1.35f else 1f
+                val rimBase = if (tintMix > 0.1f) blendColor(trackAccent, Color.WHITE, 0.35f) else Color.WHITE
+                rimPaint.strokeWidth = if (glassOn || tintMix > 0.15f) 1.5f else 1f
                 rimPaint.color = Color.argb(rimA, Color.red(rimBase), Color.green(rimBase), Color.blue(rimBase))
-                tmpRect.set(bodyRect.left + 0.7f, bodyRect.top + 0.7f, bodyRect.right - 0.7f, bodyRect.bottom - 0.7f)
+                tmpRect.set(bodyRect.left + 0.8f, bodyRect.top + 0.8f, bodyRect.right - 0.8f, bodyRect.bottom - 0.8f)
                 canvas.drawRoundRect(tmpRect, rad, rad, rimPaint)
             }
         }
