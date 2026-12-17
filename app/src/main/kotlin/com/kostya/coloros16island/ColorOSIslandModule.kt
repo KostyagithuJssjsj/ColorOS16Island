@@ -293,22 +293,8 @@ class ColorOSIslandModule : XposedModule() {
             ccMgr.onMediaNext = nextAction
             ccMgr.onRequestMediaSnapshot = { currentMediaEvent }
             ccMgr.onOpenMediaApp = {
-                val ev = currentMediaEvent
-                val pi = ev?.openIntent
-                if (pi != null) {
-                    if (!startPendingIntentViaActivityStarter(pi)) {
-                        runCatching { pi.send() }
-                    }
-                } else {
-                    val pkg = ev?.packageName
-                    if (!pkg.isNullOrBlank()) {
-                        runCatching {
-                            app.packageManager.getLaunchIntentForPackage(pkg)?.let { li ->
-                                li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                app.startActivity(li)
-                            }
-                        }
-                    }
+                currentMediaEvent?.let { ev ->
+                    mgr.launchEventExternal(ev)
                 }
             }
             ccMgr.attachEdgeHandle()
@@ -1571,6 +1557,7 @@ class ColorOSIslandModule : XposedModule() {
                         val loaded = decodeSampledArtwork(ctx, Uri.parse(uriStr), 256)
                         if (loaded != null) {
                             main.post {
+                                if (lastArtUri != uriStr) return@post
                                 cachedUriArt = loaded
                                 if (activeMediaController?.sessionToken == controller.sessionToken) {
                                     currentMediaEvent?.let { cur ->
@@ -1580,6 +1567,7 @@ class ColorOSIslandModule : XposedModule() {
                                         )
                                         currentMediaEvent = updated
                                         windowMgr?.updateMedia(updated)
+                                        controlCenterMgr?.notifyMediaUpdated()
                                     }
                                 }
                             }
@@ -2459,8 +2447,13 @@ class ColorOSIslandModule : XposedModule() {
                             }
                         }
                         Intent.ACTION_POWER_CONNECTED -> {
+                            val wasUnplugged = lastBatteryPlugged <= 0
                             lastBatteryPlugged = 1
-                            triggerChargingFlow(ctx, null)
+                            lastLowBatteryAlertPct = 100
+                            windowMgr?.removeByKey("low_battery")
+                            if (wasUnplugged) {
+                                triggerChargingFlow(ctx, null)
+                            }
                         }
                         Intent.ACTION_POWER_DISCONNECTED -> {
                             lastBatteryPlugged = 0

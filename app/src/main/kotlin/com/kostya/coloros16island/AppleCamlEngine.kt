@@ -338,6 +338,107 @@ object AppleCamlEngine {
         }.getOrNull()
     }
 
+    /**
+     * Extracts a single genuine Apple CAShapeLayer by [layerName] from a loaded Apple .ca package
+     * (e.g. "brightness" or "volume" directly from ControlCenter-PressToExpand.ca) and wraps it
+     * as a standalone CamlPackageDef with configurable fillColor states.
+     */
+    fun extractNamedShapePackage(
+        pkg: CamlPackageDef,
+        layerName: String,
+        stateFillColors: Map<String, Int>
+    ): CamlPackageDef? {
+        fun findByName(layer: LayerDef): LayerDef? {
+            if (layer.kind == LayerKind.SHAPE && layer.name == layerName && layer.path != null) {
+                return layer
+            }
+            for (c in layer.sublayers) {
+                findByName(c)?.let { return it }
+            }
+            return null
+        }
+        val found = findByName(pkg.root) ?: return null
+        val w = found.boundsW.coerceAtLeast(1f)
+        val h = found.boundsH.coerceAtLeast(1f)
+        val shapeLayer = found.copy(
+            id = "#glyph",
+            posX = found.boundsX + w * 0.5f,
+            posY = found.boundsY + h * 0.5f,
+            anchorX = 0.5f,
+            anchorY = 0.5f,
+            opacity = 1f,
+            hidden = false,
+            transform = TransformSpec(),
+            sublayers = emptyList(),
+            staticAnimations = emptyList()
+        )
+        val rootLayer = LayerDef(
+            kind = LayerKind.CALAYER,
+            id = "",
+            name = "Root Layer",
+            boundsX = found.boundsX,
+            boundsY = found.boundsY,
+            boundsW = w,
+            boundsH = h,
+            posX = found.boundsX + w * 0.5f,
+            posY = found.boundsY + h * 0.5f,
+            anchorX = 0.5f,
+            anchorY = 0.5f,
+            opacity = 1f,
+            hidden = false,
+            masksToBounds = false,
+            geometryFlipped = false,
+            cornerRadius = 0f,
+            continuousCorners = false,
+            backgroundColor = null,
+            borderColor = null,
+            borderWidth = 0f,
+            transform = TransformSpec(),
+            compositingFilter = null,
+            contentsSrc = null,
+            contentsMultiplyColor = null,
+            beginTime = 0f,
+            gaussianBlurRadius = 0f,
+            biasAmount = 0f,
+            path = null,
+            fillColor = null,
+            strokeColor = null,
+            lineWidth = 0f,
+            lineCap = null,
+            lineJoin = null,
+            fillRule = null,
+            gradientColors = emptyList(),
+            startX = 0.5f,
+            startY = 0f,
+            endX = 0.5f,
+            endY = 1f,
+            textString = null,
+            fontSize = 12f,
+            foregroundColor = null,
+            alignmentMode = null,
+            portalSourceId = null,
+            mask = null,
+            sublayers = listOf(shapeLayer),
+            staticAnimations = emptyList()
+        )
+        val states = LinkedHashMap<String, StateDef>(stateFillColors.size)
+        for ((stateName, col) in stateFillColors) {
+            states[stateName] = StateDef(
+                name = stateName,
+                basedOn = null,
+                setValues = listOf(StateSetValueDef("#glyph", "fillColor", col)),
+                addAnimations = emptyList()
+            )
+        }
+        return CamlPackageDef(
+            packageName = "${pkg.packageName}#$layerName",
+            root = rootLayer,
+            states = states,
+            transitions = emptyList(),
+            bitmaps = emptyMap()
+        )
+    }
+
     private fun collectImages(layer: LayerDef, out: MutableSet<String>) {
         if (!layer.contentsSrc.isNullOrBlank()) out.add(layer.contentsSrc)
         layer.mask?.let { collectImages(it, out) }
@@ -1563,7 +1664,7 @@ object AppleCamlEngine {
             canvas.scale(scale, -scale) // CoreAnimation root is Y-up unless geometryFlipped=true
             canvas.translate(-(rootRt.def.boundsX + rootW * 0.5f), -(rootRt.def.boundsY + rootH * 0.5f))
 
-            drawLayerTree(canvas, rootRt, a, isRoot = true, yUp = true)
+            drawLayerTree(canvas, rootRt, a, isRoot = true, yUp = true, portalDepth = 0)
             canvas.restore()
         }
 
@@ -1572,7 +1673,8 @@ object AppleCamlEngine {
             rt: LayerRuntime,
             parentAlpha: Float,
             isRoot: Boolean,
-            yUp: Boolean
+            yUp: Boolean,
+            portalDepth: Int = 0
         ) {
             if (rt.hidden) return
             val effAlpha = (parentAlpha * rt.opacity).coerceIn(0f, 1f)
@@ -1671,11 +1773,11 @@ object AppleCamlEngine {
             }
 
             // 1. Render this layer's own content
-            drawLayerSelf(canvas, rt, drawAlpha, childYUp)
+            drawLayerSelf(canvas, rt, drawAlpha, childYUp, portalDepth)
 
             // 2. Render sublayers in CAML order
             for (child in rt.sublayers) {
-                drawLayerTree(canvas, child, drawAlpha, isRoot = false, yUp = childYUp)
+                drawLayerTree(canvas, child, drawAlpha, isRoot = false, yUp = childYUp, portalDepth = portalDepth)
             }
 
             // 3. Apply <mask> via DST_IN offscreen pass
@@ -1687,7 +1789,7 @@ object AppleCamlEngine {
                     rt.def.boundsX + rt.boundsW + pad, rt.def.boundsY + rt.boundsH + pad
                 )
                 val maskSave = canvas.saveLayer(tmpRect, maskPaint)
-                drawLayerTree(canvas, maskRt, 1f, isRoot = false, yUp = childYUp)
+                drawLayerTree(canvas, maskRt, 1f, isRoot = false, yUp = childYUp, portalDepth = portalDepth)
                 canvas.restoreToCount(maskSave)
             }
 
@@ -1724,7 +1826,7 @@ object AppleCamlEngine {
             }
         }
 
-        private fun drawLayerSelf(canvas: Canvas, rt: LayerRuntime, alpha: Float, yUp: Boolean) {
+        private fun drawLayerSelf(canvas: Canvas, rt: LayerRuntime, alpha: Float, yUp: Boolean, portalDepth: Int = 0) {
             val bx = rt.def.boundsX
             val by = rt.def.boundsY
             val bw = rt.boundsW
@@ -1751,6 +1853,7 @@ object AppleCamlEngine {
 
             // CAPortalLayer: mirror target sourceLayer including transform & sublayers (e.g. StyleMode.ca #7 -> #1)
             if (rt.def.kind == LayerKind.PORTAL) {
+                if (portalDepth >= 4) return
                 val srcId = rt.def.portalSourceId
                 val src = if (!srcId.isNullOrEmpty()) byId[srcId] else null
                 if (src != null && src !== rt) {
@@ -1786,9 +1889,9 @@ object AppleCamlEngine {
                     } else {
                         pAlpha = alpha
                     }
-                    drawLayerSelf(canvas, src, pAlpha, yUp)
+                    drawLayerSelf(canvas, src, pAlpha, yUp, portalDepth + 1)
                     for (child in src.sublayers) {
-                        drawLayerTree(canvas, child, pAlpha, isRoot = false, yUp = yUp)
+                        drawLayerTree(canvas, child, pAlpha, isRoot = false, yUp = yUp, portalDepth = portalDepth + 1)
                     }
                     if (pSave >= 0) canvas.restoreToCount(pSave)
                     canvas.restore()

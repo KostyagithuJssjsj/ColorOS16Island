@@ -98,8 +98,7 @@ object ColorOSAssets {
             }
         }
         val ccPkgs = arrayOf(
-            CA_CC_STYLE_MODE, CA_CC_SPATIAL_AUDIO,
-            CA_CC_BRIGHTNESS_GLYPH, CA_CC_VOLUME_GLYPH
+            CA_CC_STYLE_MODE, CA_CC_SPATIAL_AUDIO, CA_CC_PRESS_TO_EXPAND
         )
         for (name in ccPkgs) {
             val cacheKey = "$CA_CC_DIR/$name"
@@ -107,6 +106,7 @@ object ColorOSAssets {
                 AppleCamlEngine.loadPackage(assets, CA_CC_DIR, name)?.let { camlCache[cacheKey] = it }
             }
         }
+        extractControlCenterGlyphsFromAppleBundle()
     }
 
     /** Возвращает новый живой экземпляр Apple CoreAnimation пакета или null если недоступен. */
@@ -114,8 +114,38 @@ object ColorOSAssets {
         return createCamlInstanceFromDir(CA_DIR, packageName, packageName, fallbackContext)
     }
 
+    private fun extractControlCenterGlyphsFromAppleBundle() {
+        val ccPkg = camlCache["$CA_CC_DIR/$CA_CC_PRESS_TO_EXPAND"] ?: return
+        val darkCol = Color.rgb(28, 28, 30)
+        val brightKey = "$CA_CC_DIR/$CA_CC_BRIGHTNESS_GLYPH"
+        if (!camlCache.containsKey(brightKey)) {
+            AppleCamlEngine.extractNamedShapePackage(
+                ccPkg,
+                "brightness",
+                mapOf("dark" to darkCol, "light" to Color.WHITE, "accent" to 0xFFFFCC00.toInt())
+            )?.let { camlCache[brightKey] = it }
+        }
+        val volKey = "$CA_CC_DIR/$CA_CC_VOLUME_GLYPH"
+        if (!camlCache.containsKey(volKey)) {
+            AppleCamlEngine.extractNamedShapePackage(
+                ccPkg,
+                "volume",
+                mapOf("dark" to darkCol, "light" to Color.WHITE, "accent" to 0xFF55BEF0.toInt())
+            )?.let { camlCache[volKey] = it }
+        }
+    }
+
     /** Возвращает живой экземпляр Apple Control Center CoreAnimation пакета из ios_cc/. */
     fun createControlCenterCamlInstance(packageName: String, fallbackContext: Context? = null): AppleCamlEngine.CamlInstance? {
+        if (packageName == CA_CC_BRIGHTNESS_GLYPH || packageName == CA_CC_VOLUME_GLYPH) {
+            val cacheKey = "$CA_CC_DIR/$packageName"
+            if (!camlCache.containsKey(cacheKey)) {
+                // Загружаем оригинальный Apple ControlCenter-PressToExpand.ca и извлекаем векторный слой напрямую
+                createCamlInstanceFromDir(CA_CC_DIR, CA_CC_PRESS_TO_EXPAND, "$CA_CC_DIR/$CA_CC_PRESS_TO_EXPAND", fallbackContext)
+                extractControlCenterGlyphsFromAppleBundle()
+            }
+            return camlCache[cacheKey]?.let { AppleCamlEngine.CamlInstance(it) }
+        }
         return createCamlInstanceFromDir(CA_CC_DIR, packageName, "$CA_CC_DIR/$packageName", fallbackContext)
     }
 
@@ -172,8 +202,11 @@ object ColorOSAssets {
             }
         }
         val computed = runCatching {
-            val w = bmp.width
-            val h = bmp.height
+            val isHw = bmp.config == Bitmap.Config.HARDWARE
+            val sampleBmp = if (isHw) bmp.copy(Bitmap.Config.ARGB_8888, false) ?: bmp else bmp
+            try {
+            val w = sampleBmp.width
+            val h = sampleBmp.height
             val grid = 15
             var bestColor = COLOR_TEXT_PRIMARY
             var bestScore = -1f
@@ -184,7 +217,7 @@ object ColorOSAssets {
                     val y = ((gy + 0.5f) * h / grid).toInt().coerceIn(0, h - 1)
                     for (gx in 0 until grid) {
                         val x = ((gx + 0.5f) * w / grid).toInt().coerceIn(0, w - 1)
-                        val c = bmp.getPixel(x, y)
+                        val c = sampleBmp.getPixel(x, y)
                         if (Color.alpha(c) > 180) {
                             Color.colorToHSV(c, accentHsv)
                             val sat = accentHsv[1]
@@ -207,6 +240,9 @@ object ColorOSAssets {
                 accentHsv[1] = if (bestScore > 0f) accentHsv[1].coerceIn(0.45f, 0.92f) else accentHsv[1].coerceIn(0.05f, 0.25f)
                 accentHsv[2] = accentHsv[2].coerceIn(0.84f, 1.0f)
                 Color.HSVToColor(accentHsv)
+            }
+            } finally {
+                if (sampleBmp !== bmp) sampleBmp.recycle()
             }
         }.getOrDefault(COLOR_TEXT_PRIMARY)
 

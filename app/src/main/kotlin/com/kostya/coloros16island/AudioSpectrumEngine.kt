@@ -41,6 +41,7 @@ class AudioSpectrumEngine(
 
     // Адаптивная нормализация и детектор битов (раздельные переиспользуемые буферы, 0 аллокаций)
     private val rawBands = FloatArray(5)
+    private val fftWorkBands = FloatArray(5)
     private val fftNormBands = FloatArray(5)
     private val dispatchBands = FloatArray(5)
     private val fallbackBands = FloatArray(5)
@@ -132,8 +133,10 @@ class AudioSpectrumEngine(
 
     private fun attachVisualizer() {
         releaseVisualizer()
+        var created: Visualizer? = null
         val ok = runCatching {
             val v = Visualizer(0)
+            created = v
             v.setEnabled(false)
             val range = Visualizer.getCaptureSizeRange()
             val size = 128.coerceIn(range[0], range[1])
@@ -161,6 +164,8 @@ class AudioSpectrumEngine(
             Log.i(TAG, "AudioSpectrumEngine: Visualizer(0) attached (size=$size, rate=${rate / 1000}Hz)")
             true
         }.onFailure {
+            runCatching { created?.setEnabled(false) }
+            runCatching { created?.release() }
             realVisualizerAttached = false
             Log.w(TAG, "AudioSpectrumEngine: Visualizer(0) unavailable (${it.message}), using organic fallback")
         }.getOrDefault(false)
@@ -230,13 +235,13 @@ class AudioSpectrumEngine(
             val nextPeak = max(v, max(6.5f, prevPeak * 0.965f))
             bandPeaks[b] = nextPeak
             val scaled = sqrt((v / nextPeak).coerceIn(0f, 1.35f)).coerceIn(0f, 1f)
-            fftNormBands[b] = scaled
+            fftWorkBands[b] = scaled
             energySum += scaled
         }
         val energy = (energySum * 0.2f).coerceIn(0f, 1f)
 
         // Строгий детектор реального бита (кик / бас-удар — без ложных срабатываний)
-        val bassNow = fftNormBands[0] * 0.65f + fftNormBands[1] * 0.35f
+        val bassNow = fftWorkBands[0] * 0.65f + fftWorkBands[1] * 0.35f
         val bassFlux = (bassNow - avgBass * 1.24f).coerceAtLeast(0f)
         avgBass = avgBass * 0.86f + bassNow * 0.14f
 
@@ -246,7 +251,7 @@ class AudioSpectrumEngine(
             lastBeatMs = now
         }
 
-        val trebleNow = fftNormBands[3] * 0.45f + fftNormBands[4] * 0.55f
+        val trebleNow = fftWorkBands[3] * 0.45f + fftWorkBands[4] * 0.55f
         val trebleFlux = (trebleNow - avgTreble * 1.22f).coerceAtLeast(0f)
         avgTreble = avgTreble * 0.85f + trebleNow * 0.15f
 
@@ -258,6 +263,9 @@ class AudioSpectrumEngine(
 
         var shouldPost = false
         synchronized(dispatchLock) {
+            for (b in 0 until 5) {
+                fftNormBands[b] = fftWorkBands[b]
+            }
             pendingEnergy = energy
             if (beatImpulse > pendingBeat) pendingBeat = beatImpulse
             if (trebleSpark > pendingSpark) pendingSpark = trebleSpark

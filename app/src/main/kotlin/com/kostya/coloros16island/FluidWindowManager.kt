@@ -155,6 +155,8 @@ class FluidWindowManager(private val context: Context) {
         }.getOrDefault(false)
     }
 
+    fun launchEventExternal(ev: FluidEvent): Boolean = launchEvent(ev)
+
     private fun launchEvent(ev: FluidEvent): Boolean {
         val pi = ev.openIntent
         if (pi != null) {
@@ -541,6 +543,7 @@ class FluidWindowManager(private val context: Context) {
         main.post {
             val cfg = FluidConfig.current
             if (!cfg.enabled || !isTypeEnabled(event.type, cfg) || fullscreenHidden) return@post
+            if (keyguardLocked && !cfg.showOnLockscreen) return@post
             val curTop = pickTopLive()
             if (curTop != null && curTop.type == FluidType.CALL && curTop.isIncomingCall) return@post
 

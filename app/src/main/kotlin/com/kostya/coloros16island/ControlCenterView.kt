@@ -409,36 +409,38 @@ class ControlCenterView(context: Context) : View(context) {
 
     private fun onDriverTick(dt: Float, @Suppress("UNUSED_PARAMETER") t: Float): Boolean {
         return try {
-            var busy = false
-            busy = spOpen.step(dt) or busy
-            busy = spDismissY.step(dt) or busy
-            busy = spConnExpand.step(dt) or busy
-            busy = spBrightOver.step(dt) or busy
-            busy = spVolOver.step(dt) or busy
+            var springsBusy = false
+            springsBusy = spOpen.step(dt) or springsBusy
+            springsBusy = spDismissY.step(dt) or springsBusy
+            springsBusy = spConnExpand.step(dt) or springsBusy
+            springsBusy = spBrightOver.step(dt) or springsBusy
+            springsBusy = spVolOver.step(dt) or springsBusy
 
-            // Шаг всех живых Apple CAML пакетов на 120 Гц
-            if (camlInitialized && visibility == View.VISIBLE) {
-                busy = (styleModeCaml?.step(dt) == true) or busy
-                busy = (flashlightCaml?.step(dt) == true) or busy
-                busy = (ringerCaml?.step(dt) == true) or busy
-                busy = (lpmCaml?.step(dt) == true) or busy
-                if (state.mediaPlaying) {
-                    busy = (spatialAudioCaml?.step(dt) == true) or busy
-                    busy = (airplayCaml?.step(dt) == true) or busy
-                }
-            }
-
-            notifyBlur(spOpen.value)
-            invalidate()
-
-            if (!busy && !openTarget && !interactiveDragging && spOpen.value <= 0.01f) {
+            // Завершаем закрытие независимо от бесконечных CAML-циклов (AirPlay/SpatialAudio)
+            if (!springsBusy && !openTarget && !interactiveDragging && spOpen.value <= 0.01f) {
                 spOpen.snapTo(0f)
                 notifyBlur(0f)
                 visibility = View.GONE
                 onDismissed?.invoke()
                 return false
             }
-            busy
+
+            // Шаг всех живых Apple CAML пакетов на 120 Гц только пока панель видима и не закрыта
+            var camlBusy = false
+            if (camlInitialized && visibility == View.VISIBLE && (openTarget || spOpen.value > 0.01f)) {
+                camlBusy = (styleModeCaml?.step(dt) == true) or camlBusy
+                camlBusy = (flashlightCaml?.step(dt) == true) or camlBusy
+                camlBusy = (ringerCaml?.step(dt) == true) or camlBusy
+                camlBusy = (lpmCaml?.step(dt) == true) or camlBusy
+                if (state.mediaPlaying) {
+                    camlBusy = (spatialAudioCaml?.step(dt) == true) or camlBusy
+                    camlBusy = (airplayCaml?.step(dt) == true) or camlBusy
+                }
+            }
+
+            notifyBlur(spOpen.value)
+            invalidate()
+            springsBusy || camlBusy
         } catch (err: Throwable) {
             Log.e(TAG, "ControlCenter onDriverTick caught", err)
             false

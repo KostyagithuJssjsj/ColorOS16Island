@@ -51,6 +51,9 @@ class ControlCenterWindowManager(private val context: Context) {
         private const val PRIVATE_FLAG_NO_MOVE_ANIMATION = 0x00000040
         private const val BAL_ALLOW_ALWAYS_API36 = 3
         private const val MAX_BLUR_RADIUS_PX = 72
+        private const val BRIGHTNESS_THROTTLE_MS = 40L
+        @Volatile private var activePanelViewRef: java.lang.ref.WeakReference<View>? = null
+        @Volatile private var activeEdgeViewRef: java.lang.ref.WeakReference<View>? = null
     }
 
     private val wm = context.getSystemService(WindowManager::class.java)
@@ -74,6 +77,15 @@ class ControlCenterWindowManager(private val context: Context) {
     private var torchCameraId: String? = null
     private var torchEnabledNow = false
     private var lastAppliedBlur = -1
+    private var lastBrightnessWriteMs = 0L
+    private var pendingBrightnessFrac = -1f
+    private val brightnessWriteTask = Runnable {
+        val frac = pendingBrightnessFrac
+        if (frac >= 0f) {
+            pendingBrightnessFrac = -1f
+            writeSystemBrightnessNow(frac)
+        }
+    }
 
     private val density: Float get() = context.resources.displayMetrics.density
     private fun dp(v: Float): Float = v * density
@@ -187,6 +199,13 @@ class ControlCenterWindowManager(private val context: Context) {
 
     private fun installEdgeHandleInternal() {
         if (edgeAttached || wm == null) return
+        activeEdgeViewRef?.get()?.let { oldEdge ->
+            if (oldEdge !== edgeView && oldEdge.isAttachedToWindow) {
+                runCatching { wm.removeViewImmediate(oldEdge) }
+                    .onFailure { runCatching { wm.removeView(oldEdge) } }
+                Log.w(TAG, "Removed stale duplicate IOSControlCenterEdge before attaching new one")
+            }
+        }
         val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat().coerceAtLeast(18f)
         val screenW = context.resources.displayMetrics.widthPixels
         val handleW = (screenW * 0.36f).toInt().coerceAtLeast(dp(110f).toInt())
@@ -282,6 +301,7 @@ class ControlCenterWindowManager(private val context: Context) {
                 edgeView = handle
                 edgeParams = lp
                 edgeAttached = true
+                activeEdgeViewRef = java.lang.ref.WeakReference(handle)
                 Log.i(TAG, "iOS Control Center top-right edge trigger attached (w=$handleW, h=$statusBarH, type=$type)")
             }
             if (ok.isSuccess) return
@@ -306,6 +326,13 @@ class ControlCenterWindowManager(private val context: Context) {
 
     private fun ensurePanelAttached() {
         if (panelAttached || wm == null) return
+        activePanelViewRef?.get()?.let { oldPanel ->
+            if (oldPanel !== view && oldPanel.isAttachedToWindow) {
+                runCatching { wm.removeViewImmediate(oldPanel) }
+                    .onFailure { runCatching { wm.removeView(oldPanel) } }
+                Log.w(TAG, "Removed stale duplicate IOSControlCenterPanel before attaching new one")
+            }
+        }
         val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -342,6 +369,7 @@ class ControlCenterWindowManager(private val context: Context) {
                 wm.addView(view, lp)
                 panelParams = lp
                 panelAttached = true
+                activePanelViewRef = java.lang.ref.WeakReference(view)
                 Log.i(TAG, "iOS Control Center panel attached (type=$type, Android 12+ blurBehind ready)")
             }
             if (ok.isSuccess) return
@@ -528,9 +556,17 @@ class ControlCenterWindowManager(private val context: Context) {
     private fun toggleAirplaneMode() {
         val cr = context.contentResolver
         val cur = runCatching { Settings.Global.getInt(cr, Settings.Global.AIRPLANE_MODE_ON, 0) == 1 }.getOrDefault(false)
+        val next = !cur
         val ok = runCatching {
-            Settings.Global.putInt(cr, Settings.Global.AIRPLANE_MODE_ON, if (cur) 0 else 1)
-            context.sendBroadcast(Intent(Intent.ACTION_AIRPLANE_MODE_CHANGED).putExtra("state", !cur))
+            val cm = context.getSystemService(android.net.ConnectivityManager::class.java)
+            if (cm != null) {
+                val m = android.net.ConnectivityManager::class.java.getMethod("setAirplaneMode", Boolean::class.javaPrimitiveType)
+                m.invoke(cm, next)
+                true
+            } else false
+        }.getOrDefault(false) || runCatching {
+            Settings.Global.putInt(cr, Settings.Global.AIRPLANE_MODE_ON, if (next) 1 else 0)
+            context.sendBroadcast(Intent(Intent.ACTION_AIRPLANE_MODE_CHANGED).putExtra("state", next))
             true
         }.getOrDefault(false)
         if (!ok) {
@@ -594,6 +630,21 @@ class ControlCenterWindowManager(private val context: Context) {
     }
 
     private fun setSystemBrightness(frac: Float) {
+        val clamped = frac.coerceIn(0f, 1f)
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastBrightnessWriteMs >= BRIGHTNESS_THROTTLE_MS) {
+            main.removeCallbacks(brightnessWriteTask)
+            pendingBrightnessFrac = -1f
+            writeSystemBrightnessNow(clamped)
+        } else {
+            pendingBrightnessFrac = clamped
+            main.removeCallbacks(brightnessWriteTask)
+            main.postDelayed(brightnessWriteTask, BRIGHTNESS_THROTTLE_MS)
+        }
+    }
+
+    private fun writeSystemBrightnessNow(frac: Float) {
+        lastBrightnessWriteMs = SystemClock.elapsedRealtime()
         val cr = context.contentResolver
         runCatching {
             Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
