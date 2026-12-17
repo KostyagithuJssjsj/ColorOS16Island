@@ -1317,7 +1317,7 @@ class ControlCenterView(context: Context) : View(context) {
                 val bState = brightnessStateFor(v)
                 if (bCaml.currentState != bState) {
                     bCaml.setState(bState, animated = true)
-                    driver.start()
+                    driver.wake()
                 }
                 val bHalf = r.width() * 0.34f
                 camlRect.set(r.centerX() - bHalf, iconCy - bHalf, r.centerX() + bHalf, iconCy + bHalf)
