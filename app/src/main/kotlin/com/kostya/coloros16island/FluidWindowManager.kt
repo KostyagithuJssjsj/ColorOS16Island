@@ -351,15 +351,27 @@ class FluidWindowManager(private val context: Context) {
     }
 
     private fun cycleStack(delta: Int) {
+        val keepExp = (view.currentMode() == FluidMode.EXPANDED)
+        val liveList = orderedLiveList()
+        if (transientStack.isEmpty()) {
+            if (liveList.size < 2) return
+            val curKey = view.currentEvent()?.key ?: pinnedLiveKey
+            val curIdx = liveList.indexOfFirst { it.key == curKey }.coerceAtLeast(0)
+            val nextIdx = ((curIdx + delta) % liveList.size + liveList.size) % liveList.size
+            pinnedLiveKey = liveList[nextIdx].key
+            renderTopEvent(allowExpandIncoming = false, keepExpanded = keepExp)
+            return
+        }
+
         val stack = buildDisplayStack()
         if (stack.size < 2) {
-            if (transientStack.isNotEmpty()) dismissTransientByKey(transientStack[0].event.key)
+            dismissTransientByKey(transientStack[0].event.key)
             return
         }
         val curKey = view.currentEvent()?.key
         val curIdx = stack.indexOfFirst { it.key == curKey }.coerceAtLeast(0)
-        val nextIdx = (curIdx + delta + stack.size) % stack.size
-        selectStackedByKey(stack[nextIdx].key, keepExpanded = false)
+        val nextIdx = ((curIdx + delta) % stack.size + stack.size) % stack.size
+        selectStackedByKey(stack[nextIdx].key, keepExpanded = keepExp)
     }
 
     private fun dismissTransientByKey(key: String) {

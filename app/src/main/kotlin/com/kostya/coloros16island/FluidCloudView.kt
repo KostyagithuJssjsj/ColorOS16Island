@@ -24,9 +24,7 @@ import android.view.ViewConfiguration
 import android.view.ViewTreeObserver
 import java.lang.reflect.Proxy
 import java.util.Random
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
@@ -130,6 +128,7 @@ class FluidCloudView(context: Context) : View(context) {
     private var dragging = false
     private var moved = false
     private var touchOnDroplet = false
+    private var downOnSlider = false
     private var shrinkOnSettle = false
     private var pressedCtrl = 0 // 1=prev, 2=play, 3=next
     private var pressedActionIdx = -1
@@ -186,86 +185,34 @@ class FluidCloudView(context: Context) : View(context) {
         }
     }
 
-    // Аудиоспектр (5 полос) + ультрабыстрый батч-фейерверк (Canvas.drawLines/drawPoints: ~10 вызовов GPU вместо 780!)
-    private class FiberRay {
+    // Аудиоспектр (5 полос) + падающие ярко-белые угасающие звёзды (0 аллокаций, 120 Гц без лагов)
+    private class FallingStar {
         var active = false
         var age = 0f
-        var life = 0.56f
-        var ox = 0f
-        var oy = 0f
-        var dirX = 0f
-        var dirY = 1f
-        var perpX = 1f
-        var perpY = 0f
-        var reach = 120f
-        var curl = 0f
-        var droop = 22f
-        var tailSpan = 0.42f
-        var bucket = 0
-        var strength = 0.7f
-        var willBurst = true
-        var burstDone = false
-    }
-
-    private class TipSpark {
-        var active = false
-        var age = 0f
-        var life = 0.42f
+        var life = 0.90f
         var x = 0f
         var y = 0f
         var vx = 0f
-        var vy = 0f
-        var bucket = 0
+        var vy = 150f
+        var tailTime = 0.19f
+        var size = 2.8f
         var twinklePhase = 0f
-    }
-
-    private class TipFlash {
-        var active = false
-        var age = 0f
-        var life = 0.22f
-        var x = 0f
-        var y = 0f
-        var maxRadius = 22f
-        var bucket = 0
-        var angleOffset = 0f
     }
 
     private val targetBands = FloatArray(5)
     private val smoothBands = FloatArray(5)
     private var targetAudioEnergy = 0f
     private var smoothAudioEnergy = 0f
+    private var starDriftAccum = 0f
     private var beatSideFlip = false
     private var hasActiveFibers = false
-    // Жёсткий лимит: максимум 2 луча одновременно и ТОЛЬКО в такт удару!
-    private val fibers = Array(2) { FiberRay() }
-    private val tipSparks = Array(24) { TipSpark() }
-    private val tipFlashes = Array(6) { TipFlash() }
-
-    // Предвыделенные вершинные буферы для GPU-батчинга (0 аллокаций, 0 Path tessellation на 120 Гц)
-    private val bucketRayLines = Array(3) { FloatArray(2 * 3 * 4) }
-    private val bucketRayCount = IntArray(3)
-    private val bucketTipPts = Array(3) { FloatArray(2 * 2) }
-    private val bucketTipCount = IntArray(3)
-    private val sparkLineBuf = Array(3) { FloatArray(24 * 4) }
-    private val sparkLineCount = IntArray(3)
-    private val sparkPtBuf = Array(3) { FloatArray(24 * 2) }
-    private val sparkPtCount = IntArray(3)
-    private val sparkCoreBuf = FloatArray(24 * 2)
-    private val flashLineBuf = FloatArray(6 * 8)
-    private val flashPtBuf = FloatArray(6 * 2)
-    private val bucketColors = IntArray(3)
-    private val bucketHotColors = IntArray(3)
+    private val fallingStars = Array(10) { FallingStar() }
 
     private val fiberPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-    private val pointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val hsvTmp = FloatArray(3)
     private val rng = Random()
 
     // Плавная окраска корпуса острова под цвет обложки играющего трека / активной карточки
@@ -395,10 +342,10 @@ class FluidCloudView(context: Context) : View(context) {
             val sourceEv = musicEv ?: dropMusicEv
             val fromDroplet = (musicEv == null && dropMusicEv != null)
 
-            if (hostRect != null && sourceEv != null && beatImpulse > 0.22f) {
-                // Строго в такт: 1 луч на мягкий удар, максимум 2 симметричных луча на сильный бит
-                val count = if (beatImpulse >= 0.55f) 2 else 1
-                spawnFiberBurst(hostRect, count, beatImpulse, isSpark = false, fromDroplet = fromDroplet)
+            if (hostRect != null && sourceEv != null && beatImpulse > 0.20f) {
+                // В такт музыке падают 1–2 ярко-белые звёздочки
+                val count = if (beatImpulse >= 0.56f) 2 else 1
+                spawnFallingStarBurst(hostRect, count, beatImpulse, fromDroplet = fromDroplet)
             }
         }
         if (mode != FluidMode.HIDDEN) {
@@ -441,7 +388,25 @@ class FluidCloudView(context: Context) : View(context) {
         val ek = if (tgtE > smoothAudioEnergy) attackK else decayK
         smoothAudioEnergy += (tgtE - smoothAudioEnergy) * ek
 
-        // Никаких фоновых линий между битами — лучи вылетают ТОЛЬКО в такт музыке!
+        // Редкое мягкое падение одиночной белой звёздочки в спокойных моментах трека
+        if (musicPlaying && cfg.showMusicFireworks && smoothAudioEnergy > 0.10f && spAlpha.value > 0.35f) {
+            val interval = (0.85f - smoothAudioEnergy * 0.28f).coerceIn(0.55f, 0.85f)
+            starDriftAccum += dt
+            if (starDriftAccum >= interval) {
+                starDriftAccum = 0f
+                val primaryMusic = ev?.takeIf { it.type == FluidType.MEDIA && it.isPlaying }
+                val dropMusic = if (primaryMusic == null && mode == FluidMode.COMPACT) {
+                    sec?.takeIf { it.type == FluidType.MEDIA && it.isPlaying }
+                } else null
+                val rect = if (primaryMusic != null) bodyRect else dropletRect
+                val src = primaryMusic ?: dropMusic
+                if (src != null && !rect.isEmpty) {
+                    spawnFallingStar(rect, strength = 0.45f, fromDroplet = (primaryMusic == null), preferRight = null)
+                }
+            }
+        } else {
+            starDriftAccum = 0f
+        }
 
         // Плавная интерполяция окраски острова под обложку трека (или лёгкий стеклянный акцент ColorOS 17)
         val tintEv = active ?: renderEvent
@@ -477,431 +442,158 @@ class FluidCloudView(context: Context) : View(context) {
             }
         }
 
-        // Обновление активных лучей + взрыв огоньков на кончике
+        // Плавная физика падающих звёзд (лёгкое замедление + мягкая гравитация вниз)
         var anyAlive = false
-        for (ray in fibers) {
-            if (!ray.active) continue
-            ray.age += dt
-            val u = (ray.age / ray.life).coerceIn(0f, 1f)
-            if (ray.willBurst && !ray.burstDone && u >= 0.68f) {
-                ray.burstDone = true
-                val invH = 1f - u
-                val sHead = 1f - invH * invH * invH
-                val hx = ray.ox + ray.dirX * ray.reach * sHead + ray.perpX * ray.curl * sHead * sHead
-                val hy = ray.oy + ray.dirY * ray.reach * sHead + (ray.perpY * ray.curl + ray.droop) * sHead * sHead
-                spawnTipExplosion(hx, hy, ray.dirX, ray.dirY, ray.bucket, ray.strength)
-            }
-            if (ray.age >= ray.life) {
-                ray.active = false
-            } else {
-                anyAlive = true
-            }
-        }
-
-        // Обновление взорвавшихся искр-огоньков
-        val drag = exp(-dt * 4.4f)
-        for (sp in tipSparks) {
-            if (!sp.active) continue
-            sp.age += dt
-            if (sp.age >= sp.life) {
-                sp.active = false
+        val drag = exp(-dt * 1.25f)
+        for (st in fallingStars) {
+            if (!st.active) continue
+            st.age += dt
+            if (st.age >= st.life) {
+                st.active = false
                 continue
             }
-            sp.vx *= drag
-            sp.vy = sp.vy * drag + 145f * dt
-            sp.x += sp.vx * dt
-            sp.y += sp.vy * dt
+            st.vx *= drag
+            st.vy = st.vy * drag + 58f * dt
+            st.x += st.vx * dt
+            st.y += st.vy * dt
             anyAlive = true
         }
-
-        // Обновление вспышек-звёздочек
-        for (fl in tipFlashes) {
-            if (!fl.active) continue
-            fl.age += dt
-            if (fl.age >= fl.life) {
-                fl.active = false
-            } else {
-                anyAlive = true
-            }
-        }
-
         hasActiveFibers = anyAlive
     }
 
-    private fun spawnTipExplosion(
-        x: Float,
-        y: Float,
-        dirX: Float,
-        dirY: Float,
-        bucket: Int,
-        strength: Float
-    ) {
-        // 1. Вспышка-звёздочка в точке взрыва кончика
-        var flashSlot: TipFlash? = null
-        var oldestFlash = tipFlashes[0]
-        for (f in tipFlashes) {
-            if (!f.active) {
-                flashSlot = f
-                break
-            }
-            if (f.age / f.life > oldestFlash.age / oldestFlash.life) oldestFlash = f
-        }
-        val fl = flashSlot ?: oldestFlash
-        fl.active = true
-        fl.age = 0f
-        fl.life = 0.19f + rng.nextFloat() * 0.09f
-        fl.x = x
-        fl.y = y
-        fl.maxRadius = (16f + rng.nextFloat() * 12f) * (0.75f + 0.40f * strength)
-        fl.bucket = bucket
-        fl.angleOffset = rng.nextFloat() * (PI.toFloat() * 0.5f)
-
-        // 2. Радиальный салют из 5–7 ярких искрящихся огоньков (оптимизировано для 120 Гц без лагов!)
-        val sparkCount = (5 + (strength * 2.5f).toInt()).coerceIn(5, 7)
-        val angleStep = (PI * 2.0) / sparkCount
-        val baseOffset = rng.nextDouble() * PI * 2.0
-        for (i in 0 until sparkCount) {
-            var spSlot: TipSpark? = null
-            var oldestSp = tipSparks[0]
-            for (s in tipSparks) {
-                if (!s.active) {
-                    spSlot = s
-                    break
-                }
-                if (s.age / s.life > oldestSp.age / oldestSp.life) oldestSp = s
-            }
-            val sp = spSlot ?: oldestSp
-            val ang = baseOffset + i * angleStep + (rng.nextDouble() - 0.5) * angleStep * 0.52
-            val speed = (95f + rng.nextFloat() * 145f) * (0.72f + 0.45f * strength)
-            sp.active = true
-            sp.age = 0f
-            sp.life = 0.28f + rng.nextFloat() * 0.22f
-            sp.x = x
-            sp.y = y
-            sp.vx = cos(ang).toFloat() * speed + dirX * 22f
-            sp.vy = sin(ang).toFloat() * speed + dirY * 22f
-            sp.bucket = if (rng.nextFloat() < 0.35f) rng.nextInt(3) else bucket
-            sp.twinklePhase = rng.nextFloat() * 6.28f
-        }
-    }
-
-    private fun refreshFireworkPalette(baseAccent: Int) {
-        Color.colorToHSV(baseAccent, hsvTmp)
-        val baseH = hsvTmp[0]
-        val baseS = hsvTmp[1].coerceIn(0.65f, 0.96f)
-        val shifts = floatArrayOf(0f, 30f, -26f)
-        for (b in 0 until 3) {
-            hsvTmp[0] = (baseH + shifts[b] + 360f) % 360f
-            hsvTmp[1] = if (b == 2) (baseS * 0.78f).coerceIn(0.45f, 0.90f) else baseS
-            hsvTmp[2] = 1f
-            val c = Color.HSVToColor(hsvTmp)
-            bucketColors[b] = c
-            bucketHotColors[b] = blendColor(c, Color.WHITE, 0.56f)
-        }
-    }
-
-    private fun spawnFiberBurst(
+    private fun spawnFallingStarBurst(
         rect: RectF,
         count: Int,
         strength: Float,
-        isSpark: Boolean,
         fromDroplet: Boolean
     ) {
         val clamped = count.coerceIn(1, 2)
         if (clamped == 2) {
-            // 2 аккуратных луча в такт: слева-вниз и справа-вниз от острова
-            val rightAng = 18f + rng.nextFloat() * 46f
-            val leftAng = 116f + rng.nextFloat() * 46f
-            spawnSingleFiber(rect, strength, isSpark, fromDroplet, rightAng)
-            spawnSingleFiber(rect, strength, isSpark, fromDroplet, leftAng)
+            spawnFallingStar(rect, strength, fromDroplet, preferRight = false)
+            spawnFallingStar(rect, strength, fromDroplet, preferRight = true)
         } else {
-            // 1 луч в такт: поочерёдно с левой и правой стороны
             beatSideFlip = !beatSideFlip
-            val ang = if (beatSideFlip) (18f + rng.nextFloat() * 48f) else (114f + rng.nextFloat() * 48f)
-            spawnSingleFiber(rect, strength, isSpark, fromDroplet, ang)
+            spawnFallingStar(rect, strength, fromDroplet, preferRight = beatSideFlip)
         }
     }
 
-    private fun spawnSingleFiber(
+    private fun spawnFallingStar(
         rect: RectF,
         strength: Float,
-        isSpark: Boolean,
         fromDroplet: Boolean,
-        forcedAngleDeg: Float?
+        preferRight: Boolean?
     ) {
-        var slot: FiberRay? = null
-        var oldest: FiberRay = fibers[0]
-        for (r in fibers) {
-            if (!r.active) {
-                slot = r
+        var slot: FallingStar? = null
+        var oldest = fallingStars[0]
+        for (s in fallingStars) {
+            if (!s.active) {
+                slot = s
                 break
             }
-            if (r.age / r.life > oldest.age / oldest.life) {
-                oldest = r
-            }
+            if (s.age / s.life > oldest.age / oldest.life) oldest = s
         }
-        val ray = slot ?: oldest
+        val st = slot ?: oldest
 
-        val angleDeg = forcedAngleDeg ?: (-10f + rng.nextFloat() * 200f)
-        val rad = (angleDeg * PI / 180.0)
-        val dx = cos(rad).toFloat()
-        val dy = sin(rad).toFloat()
-
-        val cornerR = min(rect.width(), rect.height()) / 2f
-        val ox: Float
-        val oy: Float
-        if (fromDroplet || rect.width() <= rect.height() * 1.15f) {
-            val rIn = (cornerR - 3f).coerceAtLeast(8f)
-            ox = rect.centerX() + dx * rIn
-            oy = rect.centerY() + dy * rIn
+        val rightSide = preferRight ?: rng.nextBoolean()
+        val padX = (rect.width() * 0.14f).coerceAtLeast(10f)
+        val halfSpan = (rect.width() * 0.5f - padX).coerceAtLeast(8f)
+        val startX = if (fromDroplet) {
+            rect.centerX() + (if (rightSide) 1f else -1f) * rng.nextFloat() * (rect.width() * 0.35f)
+        } else if (rightSide) {
+            rect.centerX() + rng.nextFloat() * halfSpan
         } else {
-            val flatHalf = (rect.width() / 2f - cornerR).coerceAtLeast(0f)
-            when {
-                angleDeg < 42f -> {
-                    val rIn = (cornerR - 3f).coerceAtLeast(8f)
-                    ox = (rect.right - cornerR) + dx * rIn
-                    oy = rect.centerY() + dy * rIn
-                }
-                angleDeg > 138f -> {
-                    val rIn = (cornerR - 3f).coerceAtLeast(8f)
-                    ox = (rect.left + cornerR) + dx * rIn
-                    oy = rect.centerY() + dy * rIn
-                }
-                else -> {
-                    val u = ((138f - angleDeg) / 96f).coerceIn(0f, 1f)
-                    ox = (rect.centerX() - flatHalf) + u * (flatHalf * 2f)
-                    oy = rect.bottom - 3f
-                }
-            }
+            rect.centerX() - rng.nextFloat() * halfSpan
         }
+        val startY = rect.bottom - 4f
 
         val scale = when {
-            fromDroplet -> 0.52f
-            mode == FluidMode.EXPANDED -> 1.10f
-            else -> 0.94f
+            fromDroplet -> 0.65f
+            mode == FluidMode.EXPANDED -> 1.12f
+            else -> 1.0f
         }
-        val baseReach = if (isSpark) {
-            (48f + rng.nextFloat() * 54f) * (0.72f + 0.52f * strength)
-        } else {
-            (84f + rng.nextFloat() * 94f) * (0.74f + 0.54f * strength)
-        }
+        val dirSign = if (rightSide) 1f else -1f
+        val speedBoost = 0.85f + 0.35f * strength.coerceIn(0f, 1f)
 
-        ray.active = true
-        ray.age = 0f
-        ray.life = if (isSpark) (0.30f + rng.nextFloat() * 0.18f) else (0.44f + rng.nextFloat() * 0.26f)
-        ray.ox = ox
-        ray.oy = oy
-        ray.dirX = dx
-        ray.dirY = dy
-        ray.perpX = -dy
-        ray.perpY = dx
-        ray.reach = baseReach * scale
-        ray.curl = (rng.nextFloat() - 0.5f) * (if (isSpark) 22f else 46f) * scale
-        ray.droop = (14f + rng.nextFloat() * 26f) * scale
-        ray.tailSpan = if (isSpark) (0.34f + rng.nextFloat() * 0.14f) else (0.40f + rng.nextFloat() * 0.18f)
-        ray.bucket = rng.nextInt(3)
-        ray.strength = strength.coerceIn(0.3f, 1f)
-        ray.willBurst = !isSpark || rng.nextFloat() < 0.52f
-        ray.burstDone = false
+        st.active = true
+        st.age = 0f
+        st.life = 0.72f + rng.nextFloat() * 0.42f
+        st.x = startX
+        st.y = startY
+        // Лёгкий красивый диагональный полёт падающей звезды вниз-вбок
+        st.vx = dirSign * (32f + rng.nextFloat() * 68f) * scale * speedBoost
+        st.vy = (128f + rng.nextFloat() * 88f) * scale * speedBoost
+        st.tailTime = (0.14f + rng.nextFloat() * 0.09f) * scale
+        st.size = (2.3f + rng.nextFloat() * 1.4f) * (if (fromDroplet) 0.82f else 1f)
+        st.twinklePhase = rng.nextFloat() * 6.28f
         hasActiveFibers = true
     }
 
     /**
-     * Ультра-оптимизированная отрисовка оптоволоконного фейерверка (ColorOS 17 Engine):
-     * Вместо 780 отдельных вызовов drawPath/drawCircle на кадр вся геометрия пакуется в предвыделенные
-     * FloatArray-буферы и рисуется за ~10-14 нативных батч-вызовов GPU (drawLines + drawPoints).
+     * Падающие ярко-белые звёзды (всегда чисто белые #FFFFFF, с мягким угасающим шлейфом
+     * и плавным затуханием звёздочки в конце падения).
      */
-    private fun drawFiberFireworks(canvas: Canvas, masterAlpha: Float, accentColor: Int) {
+    private fun drawFallingStars(canvas: Canvas, masterAlpha: Float) {
         if (!hasActiveFibers || masterAlpha <= 0.01f) return
-        refreshFireworkPalette(accentColor)
 
-        for (b in 0 until 3) {
-            bucketRayCount[b] = 0
-            bucketTipCount[b] = 0
-            sparkLineCount[b] = 0
-            sparkPtCount[b] = 0
-        }
-        var sparkCoreCount = 0
-        var flashLineCount = 0
-        var flashPtCount = 0
+        for (st in fallingStars) {
+            if (!st.active) continue
+            val u = (st.age / st.life).coerceIn(0f, 1f)
+            val fadeIn = (u / 0.11f).coerceIn(0f, 1f)
+            val inv = (1f - u).coerceIn(0f, 1f)
+            // Долго горит ярко-белым, затем мягко и естественно угасает в конце падения
+            val fadeOut = inv * inv * (0.35f + 0.65f * inv)
+            val twinkle = 0.84f + 0.16f * sin((st.age * 24f + st.twinklePhase).toDouble()).toFloat()
+            val env = fadeIn * fadeOut * twinkle * masterAlpha
+            if (env <= 0.01f) continue
 
-        // 1. Упаковываем изогнутые оптоволоконные нити (по 3 состыкованных отрезка на кривую) в 3 цветовых батча
-        for (ray in fibers) {
-            if (!ray.active) continue
-            val u = (ray.age / ray.life).coerceIn(0f, 1f)
-            if (u > 0.94f) continue
+            // Хвост кометы тянется назад против вектора падения и плавно угасает в 3 ступени
+            val tailFactor = st.tailTime * (0.45f + 0.55f * inv)
+            val tx = st.vx * tailFactor
+            val ty = st.vy * tailFactor
 
-            val uTail = (u - ray.tailSpan).coerceAtLeast(0f)
-            val invH = 1f - u
-            val s3 = 1f - invH * invH * invH
-            val invT = 1f - uTail
-            val s0 = 1f - invT * invT * invT
-            val s1 = s0 + (s3 - s0) * 0.333f
-            val s2 = s0 + (s3 - s0) * 0.667f
+            val x0 = st.x
+            val y0 = st.y
+            val x1 = x0 - tx * 0.30f
+            val y1 = y0 - ty * 0.30f
+            val x2 = x0 - tx * 0.65f
+            val y2 = y0 - ty * 0.65f
+            val x3 = x0 - tx
+            val y3 = y0 - ty
 
-            val x0 = ray.ox + ray.dirX * ray.reach * s0 + ray.perpX * ray.curl * s0 * s0
-            val y0 = ray.oy + ray.dirY * ray.reach * s0 + (ray.perpY * ray.curl + ray.droop) * s0 * s0
-            val x1 = ray.ox + ray.dirX * ray.reach * s1 + ray.perpX * ray.curl * s1 * s1
-            val y1 = ray.oy + ray.dirY * ray.reach * s1 + (ray.perpY * ray.curl + ray.droop) * s1 * s1
-            val x2 = ray.ox + ray.dirX * ray.reach * s2 + ray.perpX * ray.curl * s2 * s2
-            val y2 = ray.oy + ray.dirY * ray.reach * s2 + (ray.perpY * ray.curl + ray.droop) * s2 * s2
-            val x3 = ray.ox + ray.dirX * ray.reach * s3 + ray.perpX * ray.curl * s3 * s3
-            val y3 = ray.oy + ray.dirY * ray.reach * s3 + (ray.perpY * ray.curl + ray.droop) * s3 * s3
+            fiberPaint.color = Color.WHITE
+            // Дальний край хвоста (еле заметный белый след)
+            fiberPaint.alpha = (env * 48f).toInt().coerceIn(0, 255)
+            fiberPaint.strokeWidth = st.size * 0.34f
+            canvas.drawLine(x3, y3, x2, y2, fiberPaint)
 
-            val b = ray.bucket
-            val buf = bucketRayLines[b]
-            var idx = bucketRayCount[b]
-            if (idx + 12 <= buf.size) {
-                buf[idx++] = x0; buf[idx++] = y0; buf[idx++] = x1; buf[idx++] = y1
-                buf[idx++] = x1; buf[idx++] = y1; buf[idx++] = x2; buf[idx++] = y2
-                buf[idx++] = x2; buf[idx++] = y2; buf[idx++] = x3; buf[idx++] = y3
-                bucketRayCount[b] = idx
-            }
+            // Средняя часть хвоста
+            fiberPaint.alpha = (env * 128f).toInt().coerceIn(0, 255)
+            fiberPaint.strokeWidth = st.size * 0.60f
+            canvas.drawLine(x2, y2, x1, y1, fiberPaint)
 
-            if (!ray.burstDone) {
-                val pBuf = bucketTipPts[b]
-                var pIdx = bucketTipCount[b]
-                if (pIdx + 2 <= pBuf.size) {
-                    pBuf[pIdx++] = x3
-                    pBuf[pIdx++] = y3
-                    bucketTipCount[b] = pIdx
-                }
-            }
-        }
+            // Яркая часть хвоста сразу за головой звезды
+            fiberPaint.alpha = (env * 230f).toInt().coerceIn(0, 255)
+            fiberPaint.strokeWidth = st.size * 0.88f
+            canvas.drawLine(x1, y1, x0, y0, fiberPaint)
 
-        // Отрисовка всех оптоволоконных нитей: 2 вызова drawLines + 2 вызова drawPoints на цвет!
-        for (b in 0 until 3) {
-            val cnt = bucketRayCount[b]
-            if (cnt > 0) {
-                val col = bucketColors[b]
-                fiberPaint.color = col
-                fiberPaint.alpha = (masterAlpha * 54f).toInt().coerceIn(0, 255)
-                fiberPaint.strokeWidth = 4.2f
-                canvas.drawLines(bucketRayLines[b], 0, cnt, fiberPaint)
+            // Мягкое чисто-белое свечение вокруг головки звезды
+            val headScale = 0.45f + 0.55f * inv
+            fillPaint.color = Color.WHITE
+            fillPaint.alpha = (env * 82f).toInt().coerceIn(0, 255)
+            canvas.drawCircle(x0, y0, st.size * 2.8f * headScale, fillPaint)
 
-                fiberPaint.color = bucketHotColors[b]
-                fiberPaint.alpha = (masterAlpha * 215f).toInt().coerceIn(0, 255)
-                fiberPaint.strokeWidth = 1.45f
-                canvas.drawLines(bucketRayLines[b], 0, cnt, fiberPaint)
-            }
-            val tCnt = bucketTipCount[b]
-            if (tCnt > 0) {
-                pointPaint.color = bucketColors[b]
-                pointPaint.alpha = (masterAlpha * 115f).toInt().coerceIn(0, 255)
-                pointPaint.strokeWidth = 6.2f
-                canvas.drawPoints(bucketTipPts[b], 0, tCnt, pointPaint)
+            // Тонкая 4-лучевая ярко-белая звёздочка-блик на кончике
+            val arm = st.size * (2.6f + 0.9f * twinkle) * headScale
+            fiberPaint.color = Color.WHITE
+            fiberPaint.alpha = (env * 240f).toInt().coerceIn(0, 255)
+            fiberPaint.strokeWidth = 1.25f
+            canvas.drawLine(x0 - arm, y0, x0 + arm, y0, fiberPaint)
+            canvas.drawLine(x0, y0 - arm, x0, y0 + arm, fiberPaint)
 
-                pointPaint.color = Color.WHITE
-                pointPaint.alpha = (masterAlpha * 245f).toInt().coerceIn(0, 255)
-                pointPaint.strokeWidth = 2.6f
-                canvas.drawPoints(bucketTipPts[b], 0, tCnt, pointPaint)
-            }
-        }
-
-        // 2. Упаковываем вспышки-звёздочки в 1 батч линий (4-лучевые звёзды) + 1 батч центров
-        for (fl in tipFlashes) {
-            if (!fl.active) continue
-            val u = (fl.age / fl.life).coerceIn(0f, 1f)
-            val inv = 1f - u
-            if (inv <= 0.05f) continue
-            val rad = fl.maxRadius * (0.28f + 0.72f * (1f - inv * inv))
-            val arm = rad * (0.50f + 0.50f * inv)
-
-            val a0 = fl.angleOffset.toDouble()
-            val c0 = cos(a0).toFloat() * arm
-            val s0 = sin(a0).toFloat() * arm
-            val c1 = -s0
-            val s1 = c0
-
-            if (flashLineCount + 8 <= flashLineBuf.size) {
-                flashLineBuf[flashLineCount++] = fl.x - c0
-                flashLineBuf[flashLineCount++] = fl.y - s0
-                flashLineBuf[flashLineCount++] = fl.x + c0
-                flashLineBuf[flashLineCount++] = fl.y + s0
-                flashLineBuf[flashLineCount++] = fl.x - c1
-                flashLineBuf[flashLineCount++] = fl.y - s1
-                flashLineBuf[flashLineCount++] = fl.x + c1
-                flashLineBuf[flashLineCount++] = fl.y + s1
-            }
-            if (flashPtCount + 2 <= flashPtBuf.size) {
-                flashPtBuf[flashPtCount++] = fl.x
-                flashPtBuf[flashPtCount++] = fl.y
-            }
-        }
-
-        if (flashLineCount > 0) {
-            fiberPaint.color = bucketHotColors[0]
-            fiberPaint.alpha = (masterAlpha * 225f).toInt().coerceIn(0, 255)
-            fiberPaint.strokeWidth = 1.65f
-            canvas.drawLines(flashLineBuf, 0, flashLineCount, fiberPaint)
-        }
-        if (flashPtCount > 0) {
-            pointPaint.color = bucketColors[0]
-            pointPaint.alpha = (masterAlpha * 110f).toInt().coerceIn(0, 255)
-            pointPaint.strokeWidth = 15f
-            canvas.drawPoints(flashPtBuf, 0, flashPtCount, pointPaint)
-
-            pointPaint.color = Color.WHITE
-            pointPaint.alpha = (masterAlpha * 245f).toInt().coerceIn(0, 255)
-            pointPaint.strokeWidth = 5.4f
-            canvas.drawPoints(flashPtBuf, 0, flashPtCount, pointPaint)
-        }
-
-        // 3. Упаковываем разлетающиеся огоньки-искорки от взрывов в батчи линий и точек
-        for (sp in tipSparks) {
-            if (!sp.active) continue
-            val u = (sp.age / sp.life).coerceIn(0f, 1f)
-            val inv = 1f - u
-            if (inv <= 0.08f) continue
-            val twinkle = sin((sp.age * 40f + sp.twinklePhase).toDouble()).toFloat()
-            val b = sp.bucket
-
-            val lBuf = sparkLineBuf[b]
-            var lIdx = sparkLineCount[b]
-            if (lIdx + 4 <= lBuf.size) {
-                lBuf[lIdx++] = sp.x - sp.vx * 0.026f
-                lBuf[lIdx++] = sp.y - sp.vy * 0.026f
-                lBuf[lIdx++] = sp.x
-                lBuf[lIdx++] = sp.y
-                sparkLineCount[b] = lIdx
-            }
-
-            val pBuf = sparkPtBuf[b]
-            var pIdx = sparkPtCount[b]
-            if (pIdx + 2 <= pBuf.size) {
-                pBuf[pIdx++] = sp.x
-                pBuf[pIdx++] = sp.y
-                sparkPtCount[b] = pIdx
-            }
-
-            // Яркое мерцающее ядро искорки
-            if (twinkle > -0.25f && sparkCoreCount + 2 <= sparkCoreBuf.size) {
-                sparkCoreBuf[sparkCoreCount++] = sp.x
-                sparkCoreBuf[sparkCoreCount++] = sp.y
-            }
-        }
-
-        for (b in 0 until 3) {
-            val lCnt = sparkLineCount[b]
-            if (lCnt > 0) {
-                fiberPaint.color = bucketColors[b]
-                fiberPaint.alpha = (masterAlpha * 165f).toInt().coerceIn(0, 255)
-                fiberPaint.strokeWidth = 1.65f
-                canvas.drawLines(sparkLineBuf[b], 0, lCnt, fiberPaint)
-            }
-            val pCnt = sparkPtCount[b]
-            if (pCnt > 0) {
-                pointPaint.color = bucketColors[b]
-                pointPaint.alpha = (masterAlpha * 125f).toInt().coerceIn(0, 255)
-                pointPaint.strokeWidth = 7.2f
-                canvas.drawPoints(sparkPtBuf[b], 0, pCnt, pointPaint)
-            }
-        }
-        if (sparkCoreCount > 0) {
-            pointPaint.color = Color.WHITE
-            pointPaint.alpha = (masterAlpha * 245f).toInt().coerceIn(0, 255)
-            pointPaint.strokeWidth = 3.0f
-            canvas.drawPoints(sparkCoreBuf, 0, sparkCoreCount, pointPaint)
+            // Ярко-белое сияющее ядро звезды
+            fillPaint.color = Color.WHITE
+            fillPaint.alpha = (env * 255f).toInt().coerceIn(0, 255)
+            canvas.drawCircle(x0, y0, st.size * 0.92f * headScale, fillPaint)
         }
     }
 
@@ -1086,9 +778,7 @@ class FluidCloudView(context: Context) : View(context) {
     fun applyConfig(next: FluidConfig) {
         cfg = next
         if (!next.showMusicFireworks) {
-            for (r in fibers) r.active = false
-            for (s in tipSparks) s.active = false
-            for (f in tipFlashes) f.active = false
+            for (s in fallingStars) s.active = false
             hasActiveFibers = false
         }
         refreshFonts()
@@ -1481,11 +1171,8 @@ class FluidCloudView(context: Context) : View(context) {
             curTintB.toInt().coerceIn(0, 255)
         )
 
-        // 0. Оптоволоконный батч-фейерверк (рисуется позади корпуса без лагов на 120 Гц)
-        val fwAccent = active?.takeIf { it.type == FluidType.MEDIA }?.accentColor
-            ?: secondary?.takeIf { it.type == FluidType.MEDIA }?.accentColor
-            ?: trackAccent
-        drawFiberFireworks(canvas, chromeA, fwAccent)
+        // 0. Падающие ярко-белые угасающие звёзды (рисуются позади корпуса на 120 Гц без лагов)
+        drawFallingStars(canvas, chromeA)
 
         // ColorOS 17: упругое «желейное» сжатие и отскок при касании
         val pressS = if (cfg.liquidGlass) spPressScale.value.coerceIn(0.92f, 1.05f) else 1f
@@ -3053,6 +2740,7 @@ class FluidCloudView(context: Context) : View(context) {
                 }
                 downX = x; downY = y
                 dragging = true; moved = false
+                downOnSlider = (mode == FluidMode.EXPANDED && active?.type == FluidType.MEDIA && !sliderHit.isEmpty && sliderHit.contains(x, y))
                 if (cfg.liquidGlass && !touchOnDroplet) {
                     spPressScale.target = 0.964f
                     touchDownActive = true
@@ -3087,8 +2775,10 @@ class FluidCloudView(context: Context) : View(context) {
                     touchGlowX = x
                     touchGlowY = y
                 }
-                spDragX.target = (dx * 0.16f).coerceIn(-48f, 48f)
-                spDragY.target = if (mode == FluidMode.COMPACT) (dy * 0.30f).coerceIn(-14f, 80f) else (dy * 0.22f).coerceIn(-80f, 30f)
+                if (!downOnSlider) {
+                    spDragX.target = (dx * 0.22f).coerceIn(-68f, 68f)
+                    spDragY.target = if (mode == FluidMode.COMPACT) (dy * 0.30f).coerceIn(-14f, 80f) else (dy * 0.22f).coerceIn(-80f, 30f)
+                }
                 driver.wake()
                 return true
             }
@@ -3101,6 +2791,7 @@ class FluidCloudView(context: Context) : View(context) {
                 dragging = false
                 moved = false
                 touchOnDroplet = false
+                downOnSlider = false
                 touchDownActive = false
                 spPressScale.target = 1f
                 spDragX.target = 0f
@@ -3118,7 +2809,9 @@ class FluidCloudView(context: Context) : View(context) {
                 spPressScale.target = 1f
                 if (!dragging) return false
                 val wasDropTouch = touchOnDroplet
+                val wasOnSlider = downOnSlider
                 touchOnDroplet = false
+                downOnSlider = false
                 dragging = false
                 val dx = x - downX
                 val dy = y - downY
@@ -3128,9 +2821,13 @@ class FluidCloudView(context: Context) : View(context) {
 
                 val ev = active ?: return true
 
-                // Жесты по отдельной капле: тап = поменять местами с главным островом, свайп вверх = закрыть каплю
+                // Жесты по отдельной капле: свайп влево/вправо = переключение, тап = поменять местами, свайп вверх = закрыть
                 if (mode == FluidMode.COMPACT && wasDropTouch) {
                     when {
+                        abs(dx) > 46f && abs(dx) > abs(dy) * 1.1f -> {
+                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            onCycleLiveActivity?.invoke(if (dx < 0f) 1 else -1)
+                        }
                         dy < -42f -> {
                             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             secondary?.let { onDismissEvent?.invoke(it) }
@@ -3139,22 +2836,26 @@ class FluidCloudView(context: Context) : View(context) {
                             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             onSwapSecondary?.invoke()
                         }
-                        abs(dx) > 80f -> {
-                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            onCycleLiveActivity?.invoke(if (dx < 0f) 1 else -1)
-                        }
                     }
                     return true
                 }
 
-                val isHorizontalCycle = mode == FluidMode.COMPACT && liveCount > 1 && abs(dx) > 90f && abs(dx) > abs(dy)
-                val isDismissSwipe = mode == FluidMode.COMPACT && (dy < -44f || (liveCount <= 1 && abs(dx) > 110f))
+                // Горизонтальный свайп переключает одновременные активности и в компактном, и в раскрытом режиме!
+                val isHorizontalCycle = !wasOnSlider && liveCount > 1 && abs(dx) > 46f && abs(dx) > abs(dy) * 1.1f
+                val isDismissSwipe = mode == FluidMode.COMPACT && (dy < -44f || (liveCount <= 1 && abs(dx) > 100f))
                 val isCollapseSwipe = mode == FluidMode.EXPANDED && dy < -56f
                 val isExpandSwipe = mode == FluidMode.COMPACT && dy > 44f
 
                 when {
+                    wasOnSlider && mode == FluidMode.EXPANDED && ev.type == FluidType.MEDIA && ev.durationMs > 0L && !sliderHit.isEmpty -> {
+                        val frac = ((x - sliderHit.left) / sliderHit.width().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        triggerWaveRipple(x.coerceIn(sliderHit.left, sliderHit.right), sliderHit.centerY(), ev.accentColor)
+                        onMediaSeek?.invoke((ev.durationMs * frac).toLong())
+                    }
                     isHorizontalCycle -> {
                         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        triggerWaveRipple(bodyRect.centerX(), bodyRect.centerY(), ev.accentColor)
                         onCycleLiveActivity?.invoke(if (dx < 0f) 1 else -1)
                     }
                     isDismissSwipe -> onDismissEvent?.invoke(ev)
