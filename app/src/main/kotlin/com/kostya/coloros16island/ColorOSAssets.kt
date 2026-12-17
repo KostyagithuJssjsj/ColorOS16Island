@@ -156,6 +156,7 @@ data class FluidConfig(
     val showRinger: Boolean = true,
     val showBluetooth: Boolean = true,
     val showTorch: Boolean = true,
+    val showControlCenter: Boolean = true,  // Шаг 2: iOS 18 Control Center по свайпу справа сверху
     val centerYPx: Int = 52,                // Центр выреза камеры
     val pillHeightPx: Int = 92              // Аутентичная высота капсулы iPhone Dynamic Island (~36.5pt)
 ) {
@@ -180,6 +181,7 @@ data class FluidConfig(
         const val KEY_RINGER = "cos16_island_ringer"
         const val KEY_BLUETOOTH = "cos16_island_bluetooth"
         const val KEY_TORCH = "cos16_island_torch"
+        const val KEY_CONTROL_CENTER = "ios_control_center_enabled"
         const val KEY_CENTER_Y = "cos16_island_center_y"
         const val KEY_PILL_H = "ios_island_pill_h"
 
@@ -187,30 +189,33 @@ data class FluidConfig(
 
         fun reload(ctx: Context): FluidConfig {
             val cr = ctx.contentResolver
-            val cfg = FluidConfig(
-                enabled = Settings.Global.getInt(cr, KEY_ENABLED, 1) == 1,
-                hideHeadsUp = Settings.Global.getInt(cr, KEY_HIDE_HEADSUP, 1) == 1,
-                hideStatusBarIcons = Settings.Global.getInt(cr, KEY_HIDE_SB_ICONS, 1) == 1,
-                liquidGlass = Settings.Global.getInt(cr, KEY_LIQUID_GLASS, 0) == 1,
-                tapticHaptics = Settings.Global.getInt(cr, KEY_TAPTIC, 1) == 1,
-                showPrivacyDots = Settings.Global.getInt(cr, KEY_PRIVACY_DOTS, 1) == 1,
-                showOnLockscreen = Settings.Global.getInt(cr, KEY_LOCKSCREEN, 1) == 1,
-                showMusicFireworks = Settings.Global.getInt(cr, KEY_MUSIC_FIREWORKS, 0) == 1,
-                alwaysShowOnAudio = Settings.Global.getInt(cr, KEY_ALWAYS_AUDIO, 1) == 1,
-                showLiveUpdates = Settings.Global.getInt(cr, KEY_LIVE_UPDATES, 1) == 1,
-                showCalls = Settings.Global.getInt(cr, KEY_CALLS, 1) == 1,
-                showTimers = Settings.Global.getInt(cr, KEY_TIMERS, 1) == 1,
-                showRecording = Settings.Global.getInt(cr, KEY_RECORDING, 1) == 1,
-                showLiveExtras = Settings.Global.getInt(cr, KEY_LIVE_EXTRAS, 1) == 1,
-                showMedia = Settings.Global.getInt(cr, KEY_MEDIA, 1) == 1,
-                showNotif = Settings.Global.getInt(cr, KEY_NOTIF, 1) == 1,
-                showCharging = Settings.Global.getInt(cr, KEY_CHARGING, 1) == 1,
-                showRinger = Settings.Global.getInt(cr, KEY_RINGER, 1) == 1,
-                showBluetooth = Settings.Global.getInt(cr, KEY_BLUETOOTH, 1) == 1,
-                showTorch = Settings.Global.getInt(cr, KEY_TORCH, 1) == 1,
-                centerYPx = Settings.Global.getInt(cr, KEY_CENTER_Y, 52).coerceIn(28, 120),
-                pillHeightPx = Settings.Global.getInt(cr, KEY_PILL_H, 92).coerceIn(72, 124),
-            )
+            val cfg = runCatching {
+                FluidConfig(
+                    enabled = Settings.Global.getInt(cr, KEY_ENABLED, 1) == 1,
+                    hideHeadsUp = Settings.Global.getInt(cr, KEY_HIDE_HEADSUP, 1) == 1,
+                    hideStatusBarIcons = Settings.Global.getInt(cr, KEY_HIDE_SB_ICONS, 1) == 1,
+                    liquidGlass = Settings.Global.getInt(cr, KEY_LIQUID_GLASS, 0) == 1,
+                    tapticHaptics = Settings.Global.getInt(cr, KEY_TAPTIC, 1) == 1,
+                    showPrivacyDots = Settings.Global.getInt(cr, KEY_PRIVACY_DOTS, 1) == 1,
+                    showOnLockscreen = Settings.Global.getInt(cr, KEY_LOCKSCREEN, 1) == 1,
+                    showMusicFireworks = Settings.Global.getInt(cr, KEY_MUSIC_FIREWORKS, 0) == 1,
+                    alwaysShowOnAudio = Settings.Global.getInt(cr, KEY_ALWAYS_AUDIO, 1) == 1,
+                    showLiveUpdates = Settings.Global.getInt(cr, KEY_LIVE_UPDATES, 1) == 1,
+                    showCalls = Settings.Global.getInt(cr, KEY_CALLS, 1) == 1,
+                    showTimers = Settings.Global.getInt(cr, KEY_TIMERS, 1) == 1,
+                    showRecording = Settings.Global.getInt(cr, KEY_RECORDING, 1) == 1,
+                    showLiveExtras = Settings.Global.getInt(cr, KEY_LIVE_EXTRAS, 1) == 1,
+                    showMedia = Settings.Global.getInt(cr, KEY_MEDIA, 1) == 1,
+                    showNotif = Settings.Global.getInt(cr, KEY_NOTIF, 1) == 1,
+                    showCharging = Settings.Global.getInt(cr, KEY_CHARGING, 1) == 1,
+                    showRinger = Settings.Global.getInt(cr, KEY_RINGER, 1) == 1,
+                    showBluetooth = Settings.Global.getInt(cr, KEY_BLUETOOTH, 1) == 1,
+                    showTorch = Settings.Global.getInt(cr, KEY_TORCH, 1) == 1,
+                    showControlCenter = Settings.Global.getInt(cr, KEY_CONTROL_CENTER, 1) == 1,
+                    centerYPx = Settings.Global.getInt(cr, KEY_CENTER_Y, 52).coerceIn(28, 120),
+                    pillHeightPx = Settings.Global.getInt(cr, KEY_PILL_H, 92).coerceIn(72, 124),
+                )
+            }.getOrDefault(FluidConfig())
             current = cfg
             return cfg
         }

@@ -258,18 +258,36 @@ class FluidWindowManager(private val context: Context) {
 
         if (incomingCall != null) {
             addUnique(incomingCall)
-            for (ev in live) addUnique(ev)
+            for (ev in live) {
+                if (ev.type != FluidType.PRIVACY) addUnique(ev)
+            }
             for (t in transientStack) addUnique(t.event)
         } else {
+            val hasNonPrivacyLive = live.any { it.type != FluidType.PRIVACY }
             // Актуальные временные события идут первыми, а живая активность уходит в каплю!
             for (t in transientStack) addUnique(t.event)
-            addUnique(topLive)
-            for (ev in live) addUnique(ev)
+            if (topLive != null && !(hasNonPrivacyLive && topLive.type == FluidType.PRIVACY)) {
+                addUnique(topLive)
+            }
+            for (ev in live) {
+                // Как на настоящем iPhone: если уже есть активный звонок/музыка/запись/таймер,
+                // точка камеры/микрофона рисуется ВНУТРИ капсулы — отдельная капля PRIVACY не дублируется!
+                if (hasNonPrivacyLive && ev.type == FluidType.PRIVACY) continue
+                addUnique(ev)
+            }
         }
         return out
     }
 
     private fun renderTopEvent(allowExpandIncoming: Boolean = false, keepExpanded: Boolean = false) {
+        try {
+            renderTopEventInternal(allowExpandIncoming, keepExpanded)
+        } catch (t: Throwable) {
+            Log.e(TAG, "renderTopEvent crashed safely caught", t)
+        }
+    }
+
+    private fun renderTopEventInternal(allowExpandIncoming: Boolean, keepExpanded: Boolean) {
         if (!FluidConfig.current.enabled) {
             view.setStackState(null, emptyList(), 0, 0)
             view.bind(null)

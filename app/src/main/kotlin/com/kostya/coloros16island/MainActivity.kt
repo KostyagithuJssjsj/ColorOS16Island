@@ -69,6 +69,7 @@ class MainActivity : Activity() {
 
         val swCard = makeCard()
         addSwitch(swCard, "Включить Dynamic Island", cfg.enabled) { putGlobal(FluidConfig.KEY_ENABLED, if (it) 1 else 0) }
+        addSwitch(swCard, "Пункт управления iOS 18 (свайп справа сверху)", cfg.showControlCenter) { putGlobal(FluidConfig.KEY_CONTROL_CENTER, if (it) 1 else 0) }
         addSwitch(swCard, "Taptic Engine (отклик iPhone)", cfg.tapticHaptics) { putGlobal(FluidConfig.KEY_TAPTIC, if (it) 1 else 0) }
         addSwitch(swCard, "Индикаторы камеры и микрофона (iOS)", cfg.showPrivacyDots) { putGlobal(FluidConfig.KEY_PRIVACY_DOTS, if (it) 1 else 0) }
         addSwitch(swCard, "Работа на экране блокировки", cfg.showOnLockscreen) { putGlobal(FluidConfig.KEY_LOCKSCREEN, if (it) 1 else 0) }
@@ -94,42 +95,46 @@ class MainActivity : Activity() {
         val testCard = makeCard()
 
         testCard.addView(makeRow(
-            makeChip("🟢 Камера / Мик") { sendTest("privacy") },
-            makeChip("🚀 Live Activity") { sendTest("live_update") }
+            makeChip("🎛 Пункт управления") { sendTest("control_center") },
+            makeChip("🟢 Камера / Мик") { sendTest("privacy") }
         ))
         testCard.addView(makeRow(
+            makeChip("🚀 Live Activity") { sendTest("live_update") },
             makeChip("📡 Точка доступа") { sendTest("hotspot") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
             makeChip("🫧 2 активности") { sendTest("stack") },
-            topPad = true
-        ))
-        testCard.addView(makeRow(
             makeChip("📞 Звонок") { sendTest("call") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
             makeChip("⏱ Таймер") { sendTest("timer") },
-            topPad = true
-        ))
-        testCard.addView(makeRow(
             makeChip("⏲ Секундомер") { sendTest("stopwatch") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
             makeChip("⏺ Запись") { sendTest("record") },
-            topPad = true
-        ))
-        testCard.addView(makeRow(
             makeChip("♪ Плеер iOS") { sendTest("media") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
             makeChip("💬 Уведомление") { sendTest("notif") },
-            topPad = true
-        ))
-        testCard.addView(makeRow(
             makeChip("⚡ Зарядка") { sendTest("charge") },
-            makeChip("🎧 AirPods") { sendTest("bt") },
             topPad = true
         ))
         testCard.addView(makeRow(
+            makeChip("🎧 AirPods") { sendTest("bt") },
             makeChip("🔔 Без звука") { sendTest("ringer") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
+            makeChip("🔦 Фонарик") { sendTest("torch") },
             makeChip("Скрыть Остров") { sendTest("clear") },
             topPad = true
         ))
         testCard.addView(makeRow(
             makeChip("↻ SystemUI (Root)") { restartSystemUiRoot() },
-            makeChip("🔦 Фонарик") { sendTest("torch") },
             topPad = true
         ))
         root.addView(testCard)
@@ -235,7 +240,7 @@ class MainActivity : Activity() {
     private fun putGlobal(key: String, value: Int) {
         val ok = runCatching { Settings.Global.putInt(contentResolver, key, value) }
         if (ok.isSuccess) {
-            sendBroadcast(Intent(ColorOSAssets.ACTION_RELOAD))
+            sendBroadcast(Intent(ColorOSAssets.ACTION_RELOAD).setPackage("com.android.systemui"))
             return
         }
         Thread {
@@ -246,7 +251,7 @@ class MainActivity : Activity() {
             }.getOrDefault(false)
             runOnUiThread {
                 if (granted && runCatching { Settings.Global.putInt(contentResolver, key, value) }.isSuccess) {
-                    sendBroadcast(Intent(ColorOSAssets.ACTION_RELOAD))
+                    sendBroadcast(Intent(ColorOSAssets.ACTION_RELOAD).setPackage("com.android.systemui"))
                 } else {
                     Toast.makeText(this, "Выдай Root или WRITE_SECURE_SETTINGS", Toast.LENGTH_SHORT).show()
                 }
@@ -268,6 +273,6 @@ class MainActivity : Activity() {
     }
 
     private fun sendTest(kind: String) {
-        sendBroadcast(Intent(ColorOSAssets.ACTION_TEST).putExtra("kind", kind))
+        sendBroadcast(Intent(ColorOSAssets.ACTION_TEST).setPackage("com.android.systemui").putExtra("kind", kind))
     }
 }

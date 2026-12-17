@@ -288,6 +288,15 @@ class FluidCloudView(context: Context) : View(context) {
     private val driver: SpringDriver = SpringDriver(::onDriverTick)
 
     private fun onDriverTick(dt: Float, t: Float): Boolean {
+        return try {
+            onDriverTickInternal(dt, t)
+        } catch (err: Throwable) {
+            Log.e(TAG, "onDriverTick safely caught", err)
+            false
+        }
+    }
+
+    private fun onDriverTickInternal(dt: Float, t: Float): Boolean {
         animTime = t
         var busy = false
         busy = spW.step(dt) or busy
@@ -1267,6 +1276,14 @@ class FluidCloudView(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
+        try {
+            onDrawInternal(canvas)
+        } catch (err: Throwable) {
+            Log.e(TAG, "onDraw safely caught (prevented SystemUI crash)", err)
+        }
+    }
+
+    private fun onDrawInternal(canvas: Canvas) {
         if (width <= 0) return
         val ev = active ?: renderEvent ?: return
         val a = spAlpha.value.coerceIn(0f, 1f)
@@ -1924,19 +1941,22 @@ class FluidCloudView(context: Context) : View(context) {
                 val showMic = privacyMicActive || ev.accentColor == ColorOSAssets.COLOR_PRIVACY_MIC
                 val primaryCol = if (showCam) ColorOSAssets.COLOR_PRIVACY_CAMERA else ColorOSAssets.COLOR_PRIVACY_MIC
                 val dotR = dp(3.4f)
-                val dotCx = ((rightZoneStart + rightZoneEnd) * 0.5f).coerceIn(cameraCx + cameraHalfClear + dp(2f), r.right - pad - dp(4f))
-
-                if (showCam && showMic && (rightZoneEnd - rightZoneStart) >= dp(14f)) {
-                    fillPaint.color = ColorOSAssets.COLOR_PRIVACY_CAMERA
-                    fillPaint.alpha = alpha
-                    canvas.drawCircle(dotCx - dp(4.2f), cy, dotR, fillPaint)
-                    fillPaint.color = ColorOSAssets.COLOR_PRIVACY_MIC
-                    fillPaint.alpha = alpha
-                    canvas.drawCircle(dotCx + dp(4.2f), cy, dotR, fillPaint)
-                } else {
-                    fillPaint.color = primaryCol
-                    fillPaint.alpha = alpha
-                    canvas.drawCircle(dotCx, cy, dotR, fillPaint)
+                val minDotX = cameraCx + cameraHalfClear + dp(2f)
+                val maxDotX = r.right - pad - dp(4f)
+                if (maxDotX >= minDotX) {
+                    val dotCx = ((rightZoneStart + rightZoneEnd) * 0.5f).coerceIn(minDotX, maxDotX)
+                    if (showCam && showMic && (rightZoneEnd - rightZoneStart) >= dp(14f)) {
+                        fillPaint.color = ColorOSAssets.COLOR_PRIVACY_CAMERA
+                        fillPaint.alpha = alpha
+                        canvas.drawCircle(dotCx - dp(4.2f), cy, dotR, fillPaint)
+                        fillPaint.color = ColorOSAssets.COLOR_PRIVACY_MIC
+                        fillPaint.alpha = alpha
+                        canvas.drawCircle(dotCx + dp(4.2f), cy, dotR, fillPaint)
+                    } else {
+                        fillPaint.color = primaryCol
+                        fillPaint.alpha = alpha
+                        canvas.drawCircle(dotCx, cy, dotR, fillPaint)
+                    }
                 }
             }
         }
@@ -2699,13 +2719,20 @@ class FluidCloudView(context: Context) : View(context) {
             artPaint.shader = null
         } else if (ic != null) {
             val save = canvas.save()
-            artPath.reset()
-            artPath.addRoundRect(tmpRect, rad, rad, Path.Direction.CW)
-            canvas.clipPath(artPath)
-            ic.setBounds(x.toInt(), y.toInt(), (x + size).toInt(), (y + size).toInt())
-            ic.alpha = alpha
-            ic.draw(canvas)
-            canvas.restoreToCount(save)
+            try {
+                artPath.reset()
+                artPath.addRoundRect(tmpRect, rad, rad, Path.Direction.CW)
+                canvas.clipPath(artPath)
+                ic.setBounds(x.toInt(), y.toInt(), (x + size).toInt(), (y + size).toInt())
+                ic.alpha = alpha
+                ic.draw(canvas)
+            } catch (_: Throwable) {
+                fillPaint.color = ev.accentColor
+                fillPaint.alpha = alpha
+                canvas.drawRoundRect(tmpRect, rad, rad, fillPaint)
+            } finally {
+                canvas.restoreToCount(save)
+            }
         } else {
             fillPaint.color = ev.accentColor
             fillPaint.alpha = alpha
@@ -2910,8 +2937,10 @@ class FluidCloudView(context: Context) : View(context) {
             canvas.drawCircle(px, cy, 5.5f, fillPaint)
         }
 
-        // Светящийся бегунок текущего прогресса (ColorOS 17 Live Tracker)
-        val trackerX = (left + totalW * frac).coerceIn(left + 9f, left + totalW - 9f)
+        // Светящийся бегунок текущего прогресса (безопасный диапазон без EmptyRange при сжатии)
+        val loX = left + 9f
+        val hiX = max(loX, left + totalW - 9f)
+        val trackerX = (left + totalW * frac).coerceIn(loX, hiX)
         fillPaint.color = Color.argb((78 * alpha / 255f).toInt(), Color.red(ev.accentColor), Color.green(ev.accentColor), Color.blue(ev.accentColor))
         canvas.drawCircle(trackerX, cy, 15.5f, fillPaint)
         fillPaint.color = Color.argb(alpha, 255, 255, 255)
@@ -3212,6 +3241,15 @@ class FluidCloudView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        return try {
+            onTouchEventInternal(event)
+        } catch (err: Throwable) {
+            Log.e(TAG, "onTouchEvent safely caught", err)
+            false
+        }
+    }
+
+    private fun onTouchEventInternal(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
             if (mode == FluidMode.EXPANDED) setExpanded(false)
             return true
@@ -3347,7 +3385,7 @@ class FluidCloudView(context: Context) : View(context) {
                 val isExpandSwipe = mode == FluidMode.COMPACT && dy > 44f
 
                 when {
-                    wasOnSlider && mode == FluidMode.EXPANDED && ev.type == FluidType.MEDIA && ev.durationMs > 0L && !sliderHit.isEmpty -> {
+                    wasOnSlider && mode == FluidMode.EXPANDED && ev.type == FluidType.MEDIA && ev.durationMs > 0L && !sliderHit.isEmpty && sliderHit.right >= sliderHit.left -> {
                         val frac = ((x - sliderHit.left) / sliderHit.width().coerceAtLeast(1f)).coerceIn(0f, 1f)
                         taptic.tap()
                         triggerWaveRipple(x.coerceIn(sliderHit.left, sliderHit.right), sliderHit.centerY(), ev.accentColor)

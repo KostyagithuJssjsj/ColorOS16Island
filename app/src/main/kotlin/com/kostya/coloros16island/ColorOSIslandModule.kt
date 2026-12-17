@@ -82,6 +82,7 @@ class ColorOSIslandModule : XposedModule() {
     private var initialized = false
     private var sysCtx: Context? = null
     private var windowMgr: FluidWindowManager? = null
+    private var controlCenterMgr: ControlCenterWindowManager? = null
     @Volatile private var activityStarter: Any? = null
 
     private val takenNotifKeys = LinkedHashMap<String, Long>(256, 0.75f, true)
@@ -174,23 +175,30 @@ class ColorOSIslandModule : XposedModule() {
     }
 
     private fun safeBoot(app: Application, loader: ClassLoader) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { safeBoot(app, loader) }
+            return
+        }
         try {
             bootOnce(app, loader)
         } catch (t: Throwable) {
-            Log.e(TAG, "bootOnce crashed", t)
+            initialized = false
+            Log.e(TAG, "bootOnce crashed (will retry on next lifecycle hook)", t)
         }
     }
 
     private fun bootOnce(app: Application, loader: ClassLoader) {
         if (initialized) return
-        initialized = true
         sysCtx = app
 
-        ColorOSAssets.loadFromModule(app)
+        runCatching { ColorOSAssets.loadFromModule(app) }
         FluidConfig.reload(app)
 
         val mgr = FluidWindowManager(app)
         windowMgr = mgr
+
+        val ccMgr = runCatching { ControlCenterWindowManager(app) }.getOrNull()
+        controlCenterMgr = ccMgr
 
         mgr.onStartPendingIntentViaSystemUI = { pi ->
             startPendingIntentViaActivityStarter(pi)
@@ -202,15 +210,19 @@ class ColorOSIslandModule : XposedModule() {
             setStatusBarIconsHidden(visible)
         }
 
-        spectrumEngine = AudioSpectrumEngine(app) { bands, energy, beat, spark ->
-            mgr.view.updateAudioSpectrum(bands, energy, beat, spark)
-        }
+        spectrumEngine = runCatching {
+            AudioSpectrumEngine(app) { bands, energy, beat, spark ->
+                mgr.view.updateAudioSpectrum(bands, energy, beat, spark)
+            }
+        }.getOrNull()
 
-        mgr.view.onMediaPlayPause = {
+        val playPauseAction: () -> Unit = {
             val ctrl = activeMediaController
             val playing = currentMediaEvent?.isPlaying == true
             if (ctrl != null) {
-                if (playing) ctrl.transportControls.pause() else ctrl.transportControls.play()
+                runCatching {
+                    if (playing) ctrl.transportControls.pause() else ctrl.transportControls.play()
+                }
             } else if (isAudioFallbackMedia) {
                 dispatchGlobalMediaKey(app, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
             } else {
@@ -218,27 +230,59 @@ class ColorOSIslandModule : XposedModule() {
                     val toggled = ev.copy(isPlaying = !ev.isPlaying)
                     currentMediaEvent = toggled
                     mgr.updateMedia(toggled)
+                    ccMgr?.notifyMediaUpdated()
                     syncAudioSpectrumState()
                 }
             }
         }
-        mgr.view.onMediaPrev = {
+        val prevAction: () -> Unit = {
             val ctrl = activeMediaController
-            if (ctrl != null) ctrl.transportControls.skipToPrevious()
+            if (ctrl != null) runCatching { ctrl.transportControls.skipToPrevious() }
             else dispatchGlobalMediaKey(app, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
         }
-        mgr.view.onMediaNext = {
+        val nextAction: () -> Unit = {
             val ctrl = activeMediaController
-            if (ctrl != null) ctrl.transportControls.skipToNext()
+            if (ctrl != null) runCatching { ctrl.transportControls.skipToNext() }
             else dispatchGlobalMediaKey(app, KeyEvent.KEYCODE_MEDIA_NEXT)
         }
+
+        mgr.view.onMediaPlayPause = playPauseAction
+        mgr.view.onMediaPrev = prevAction
+        mgr.view.onMediaNext = nextAction
         mgr.view.onMediaSeek = { posMs ->
-            activeMediaController?.transportControls?.seekTo(posMs)
+            runCatching { activeMediaController?.transportControls?.seekTo(posMs) }
             currentMediaEvent?.let { ev ->
                 val updated = ev.copy(positionMs = posMs)
                 currentMediaEvent = updated
                 mgr.updateMedia(updated)
             }
+        }
+
+        if (ccMgr != null) {
+            ccMgr.onMediaPlayPause = playPauseAction
+            ccMgr.onMediaPrev = prevAction
+            ccMgr.onMediaNext = nextAction
+            ccMgr.onRequestMediaSnapshot = { currentMediaEvent }
+            ccMgr.onOpenMediaApp = {
+                val ev = currentMediaEvent
+                val pi = ev?.openIntent
+                if (pi != null) {
+                    if (!startPendingIntentViaActivityStarter(pi)) {
+                        runCatching { pi.send() }
+                    }
+                } else {
+                    val pkg = ev?.packageName
+                    if (!pkg.isNullOrBlank()) {
+                        runCatching {
+                            app.packageManager.getLaunchIntentForPackage(pkg)?.let { li ->
+                                li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                app.startActivity(li)
+                            }
+                        }
+                    }
+                }
+            }
+            ccMgr.attachEdgeHandle()
         }
 
         runCatching { installActivityStarterHook(loader) }
@@ -263,7 +307,8 @@ class ColorOSIslandModule : XposedModule() {
             .onFailure { Log.e(TAG, "registerReceivers failed", it) }
         syncKeyguardState(app)
 
-        Log.i(TAG, "FluidCloud16 v6.1 iOS-Core booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx}, taptic=${FluidConfig.current.tapticHaptics}, privacy=${FluidConfig.current.showPrivacyDots}, lockscreen=${FluidConfig.current.showOnLockscreen})")
+        initialized = true
+        Log.i(TAG, "iOS 18 Island + Control Center booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx}, cc=${FluidConfig.current.showControlCenter})")
     }
 
     private fun dispatchGlobalMediaKey(ctx: Context, keyCode: Int) {
@@ -380,7 +425,10 @@ class ColorOSIslandModule : XposedModule() {
                                     markNotifTaken(sbn.key)
                                 }
                                 val res = chain.proceed()
-                                if (sbn != null) main.post { handleNotificationPosted(sbn) }
+                                if (sbn != null) main.post {
+                                    runCatching { handleNotificationPosted(sbn) }
+                                        .onFailure { Log.w(TAG, "handleNotificationPosted caught: ${it.message}") }
+                                }
                                 res
                             }
                             postCount++
@@ -392,7 +440,10 @@ class ColorOSIslandModule : XposedModule() {
                             hook(m).intercept { chain ->
                                 val res = chain.proceed()
                                 val sbn = chain.args.firstOrNull { it is StatusBarNotification } as? StatusBarNotification
-                                if (sbn != null) main.post { handleNotificationRemoved(sbn) }
+                                if (sbn != null) main.post {
+                                    runCatching { handleNotificationRemoved(sbn) }
+                                        .onFailure { Log.w(TAG, "handleNotificationRemoved caught: ${it.message}") }
+                                }
                                 res
                             }
                             remCount++
@@ -1061,14 +1112,17 @@ class ColorOSIslandModule : XposedModule() {
     }
 
     private fun handleNotificationRemoved(sbn: StatusBarNotification) {
-        synchronized(takenNotifKeys) { takenNotifKeys.remove(sbn.key) }
-        recentNotifs.remove(sbn.key)
-        activeCallNotifKeys.remove(sbn.key)
-        liveStartTimeByKey.remove(sbn.key)
-        activeRecordingKeysByPkg[sbn.packageName]?.remove(sbn.key)
-        windowMgr?.removeByKey(sbn.key)
-        if (activeMediaController?.packageName == sbn.packageName) {
-            val st = activeMediaController?.playbackState?.state
+        val key = runCatching { sbn.key }.getOrNull() ?: return
+        val pkg = runCatching { sbn.packageName }.getOrNull()
+        synchronized(takenNotifKeys) { takenNotifKeys.remove(key) }
+        recentNotifs.remove(key)
+        activeCallNotifKeys.remove(key)
+        liveStartTimeByKey.remove(key)
+        if (pkg != null) activeRecordingKeysByPkg[pkg]?.remove(key)
+        windowMgr?.removeByKey(key)
+        val curMediaPkg = runCatching { activeMediaController?.packageName }.getOrNull()
+        if (pkg != null && curMediaPkg == pkg) {
+            val st = runCatching { activeMediaController?.playbackState?.state }.getOrNull()
             if (st != PlaybackState.STATE_PLAYING && st != PlaybackState.STATE_BUFFERING) {
                 clearMedia()
             }
@@ -1523,6 +1577,7 @@ class ColorOSIslandModule : XposedModule() {
         )
         currentMediaEvent = ev
         windowMgr?.updateMedia(ev)
+        controlCenterMgr?.notifyMediaUpdated()
         if (playing) startMediaTicker() else stopMediaTicker()
         syncAudioSpectrumState()
     }
@@ -1536,6 +1591,7 @@ class ColorOSIslandModule : XposedModule() {
         lastArtUri = null
         cachedUriArt = null
         windowMgr?.updateMedia(null)
+        controlCenterMgr?.notifyMediaUpdated()
         syncAudioSpectrumState()
     }
 
@@ -1594,7 +1650,11 @@ class ColorOSIslandModule : XposedModule() {
 
     private fun drawableToBitmap(d: Drawable?): Bitmap? {
         if (d == null) return null
-        if (d is BitmapDrawable && d.bitmap != null) return d.bitmap
+        if (d is BitmapDrawable) {
+            val b = d.bitmap
+            if (b != null && !b.isRecycled) return b
+            return null
+        }
         return runCatching {
             val w = d.intrinsicWidth.coerceIn(64, 192)
             val h = d.intrinsicHeight.coerceIn(64, 192)
@@ -1617,6 +1677,7 @@ class ColorOSIslandModule : XposedModule() {
             hook(m).intercept { chain ->
                 val hidden = chain.args.getOrNull(0) as? Boolean ?: false
                 windowMgr?.setFullscreenHidden(hidden)
+                controlCenterMgr?.setFullscreenHidden(hidden)
                 chain.proceed()
             }
             Log.i(TAG, "Fullscreen hook attached")
@@ -1931,36 +1992,40 @@ class ColorOSIslandModule : XposedModule() {
         val cm = ctx.getSystemService(CameraManager::class.java) ?: return
         cm.registerTorchCallback(object : CameraManager.TorchCallback() {
             override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
-                if (enabled) {
-                    torchCameraId = cameraId
-                    torchEnabledNow = true
-                    publishPrivacyState()
-                    if (!FluidConfig.current.enabled || !FluidConfig.current.showTorch) return
-                    windowMgr?.upsertLive(
-                        FluidEvent(
-                            key = KEY_TORCH,
-                            type = FluidType.TORCH,
-                            title = "Фонарик",
-                            subtitle = "Включён · нажмите чтобы выключить",
-                            badge = "Вкл",
-                            accentColor = ColorOSAssets.COLOR_TORCH_AMBER,
-                            persistent = true,
-                            actions = listOf(
-                                FluidAction(
-                                    label = "Выключить фонарик",
-                                    style = 3,
-                                    customActionId = "torch_off"
+                runCatching {
+                    if (enabled) {
+                        torchCameraId = cameraId
+                        torchEnabledNow = true
+                        controlCenterMgr?.updateTorchState(cameraId, true)
+                        publishPrivacyState()
+                        if (!FluidConfig.current.enabled || !FluidConfig.current.showTorch) return@runCatching
+                        windowMgr?.upsertLive(
+                            FluidEvent(
+                                key = KEY_TORCH,
+                                type = FluidType.TORCH,
+                                title = "Фонарик",
+                                subtitle = "Включён · нажмите чтобы выключить",
+                                badge = "Вкл",
+                                accentColor = ColorOSAssets.COLOR_TORCH_AMBER,
+                                persistent = true,
+                                actions = listOf(
+                                    FluidAction(
+                                        label = "Выключить фонарик",
+                                        style = 3,
+                                        customActionId = "torch_off"
+                                    )
                                 )
                             )
                         )
-                    )
-                } else {
-                    if (torchCameraId == cameraId || torchCameraId == null) {
-                        torchEnabledNow = false
-                        publishPrivacyState()
-                        windowMgr?.removeByKey(KEY_TORCH)
+                    } else {
+                        if (torchCameraId == cameraId || torchCameraId == null) {
+                            torchEnabledNow = false
+                            controlCenterMgr?.updateTorchState(cameraId, false)
+                            publishPrivacyState()
+                            windowMgr?.removeByKey(KEY_TORCH)
+                        }
                     }
-                }
+                }.onFailure { Log.w(TAG, "onTorchModeChanged caught: ${it.message}") }
             }
         }, main)
         Log.i(TAG, "TorchCallback attached")
@@ -1972,13 +2037,17 @@ class ColorOSIslandModule : XposedModule() {
         if (cm != null) {
             cm.registerAvailabilityCallback(object : CameraManager.AvailabilityCallback() {
                 override fun onCameraUnavailable(cameraId: String) {
-                    if (activeCameraIds.add(cameraId)) {
-                        publishPrivacyState()
+                    runCatching {
+                        if (activeCameraIds.add(cameraId)) {
+                            publishPrivacyState()
+                        }
                     }
                 }
                 override fun onCameraAvailable(cameraId: String) {
-                    if (activeCameraIds.remove(cameraId)) {
-                        publishPrivacyState()
+                    runCatching {
+                        if (activeCameraIds.remove(cameraId)) {
+                            publishPrivacyState()
+                        }
                     }
                 }
             }, main)
@@ -1992,10 +2061,12 @@ class ColorOSIslandModule : XposedModule() {
             }
             am.registerAudioRecordingCallback(object : AudioManager.AudioRecordingCallback() {
                 override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
-                    val activeNow = !configs.isNullOrEmpty()
-                    if (privacyMicActive != activeNow) {
-                        privacyMicActive = activeNow
-                        publishPrivacyState()
+                    runCatching {
+                        val activeNow = !configs.isNullOrEmpty()
+                        if (privacyMicActive != activeNow) {
+                            privacyMicActive = activeNow
+                            publishPrivacyState()
+                        }
                     }
                 }
             }, main)
@@ -2023,101 +2094,105 @@ class ColorOSIslandModule : XposedModule() {
 
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                when (intent?.action) {
-                    Intent.ACTION_BATTERY_CHANGED -> {
-                        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
-                        val prev = lastBatteryPlugged
-                        lastBatteryPlugged = plugged
-                        if (prev == 0 && plugged != 0) {
-                            triggerChargingFlow(ctx, intent)
-                        } else if (prev > 0 && plugged == 0) {
+                runCatching {
+                    when (intent?.action) {
+                        Intent.ACTION_BATTERY_CHANGED -> {
+                            val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+                            val prev = lastBatteryPlugged
+                            lastBatteryPlugged = plugged
+                            if (prev == 0 && plugged != 0) {
+                                triggerChargingFlow(ctx, intent)
+                            } else if (prev > 0 && plugged == 0) {
+                                cancelChargingRefreshes()
+                                windowMgr?.removeByKey("charging")
+                            } else if (plugged != 0) {
+                                refreshChargingWattsIfVisible(ctx, intent)
+                            }
+                        }
+                        Intent.ACTION_POWER_CONNECTED -> {
+                            lastBatteryPlugged = 1
+                            triggerChargingFlow(ctx, null)
+                        }
+                        Intent.ACTION_POWER_DISCONNECTED -> {
+                            lastBatteryPlugged = 0
                             cancelChargingRefreshes()
                             windowMgr?.removeByKey("charging")
-                        } else if (plugged != 0) {
-                            refreshChargingWattsIfVisible(ctx, intent)
                         }
-                    }
-                    Intent.ACTION_POWER_CONNECTED -> {
-                        lastBatteryPlugged = 1
-                        triggerChargingFlow(ctx, null)
-                    }
-                    Intent.ACTION_POWER_DISCONNECTED -> {
-                        lastBatteryPlugged = 0
-                        cancelChargingRefreshes()
-                        windowMgr?.removeByKey("charging")
-                    }
-                    AudioManager.RINGER_MODE_CHANGED_ACTION, ACTION_INTERNAL_RINGER -> {
-                        if (!FluidConfig.current.enabled || !FluidConfig.current.showRinger) return
-                        val mode = intent.getIntExtra(AudioManager.EXTRA_RINGER_MODE, lastRingerMode)
-                        if (mode == lastRingerMode) return
-                        lastRingerMode = mode
-                        showRingerCapsule(mode)
-                    }
-                    BluetoothDevice.ACTION_ACL_CONNECTED -> {
-                        val dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-                        if (dev != null) showBluetoothCapsule(dev)
-                    }
-                    BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
-                    BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
-                        val st = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
-                        if (st == BluetoothProfile.STATE_CONNECTED) {
+                        AudioManager.RINGER_MODE_CHANGED_ACTION, ACTION_INTERNAL_RINGER -> {
+                            if (!FluidConfig.current.enabled || !FluidConfig.current.showRinger) return@runCatching
+                            val mode = intent.getIntExtra(AudioManager.EXTRA_RINGER_MODE, lastRingerMode)
+                            if (mode == lastRingerMode) return@runCatching
+                            lastRingerMode = mode
+                            showRingerCapsule(mode)
+                        }
+                        BluetoothDevice.ACTION_ACL_CONNECTED -> {
                             val dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
                             if (dev != null) showBluetoothCapsule(dev)
                         }
-                    }
-                    ACTION_WIFI_AP_STATE_CHANGED -> {
-                        if (!FluidConfig.current.enabled || !FluidConfig.current.showLiveUpdates) return
-                        val apState = intent.getIntExtra(EXTRA_WIFI_AP_STATE, -1)
-                        if (apState == WIFI_AP_STATE_ENABLED) {
-                            windowMgr?.upsertLive(
-                                FluidEvent(
-                                    key = KEY_HOTSPOT,
-                                    type = FluidType.HOTSPOT,
-                                    title = "Точка доступа",
-                                    subtitle = "Раздача Wi-Fi активна",
-                                    badge = "Wi-Fi",
-                                    accentColor = ColorOSAssets.COLOR_HOTSPOT_TEAL,
-                                    persistent = true
-                                )
-                            )
-                        } else if (apState == 10 || apState == 11) {
-                            windowMgr?.removeByKey(KEY_HOTSPOT)
+                        BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
+                        BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
+                            val st = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+                            if (st == BluetoothProfile.STATE_CONNECTED) {
+                                val dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                                if (dev != null) showBluetoothCapsule(dev)
+                            }
                         }
-                    }
-                    Intent.ACTION_SCREEN_OFF -> {
-                        screenOn = false
-                        syncKeyguardState(ctx)
-                        syncAudioSpectrumState()
-                    }
-                    Intent.ACTION_SCREEN_ON -> {
-                        screenOn = true
-                        syncKeyguardState(ctx)
-                        syncAudioSpectrumState()
-                    }
-                    Intent.ACTION_USER_PRESENT -> {
-                        screenOn = true
-                        windowMgr?.setKeyguardLocked(false)
-                        syncAudioSpectrumState()
-                    }
-                    TelephonyManager.ACTION_PHONE_STATE_CHANGED -> {
-                        handleTelephonyStateChange(intent)
-                    }
-                    ColorOSAssets.ACTION_RELOAD -> {
-                        val cfg = FluidConfig.reload(ctx)
-                        windowMgr?.applyConfig(cfg)
-                        syncKeyguardState(ctx)
-                        publishPrivacyState()
-                        if (!cfg.alwaysShowOnAudio && isAudioFallbackMedia) {
-                            clearMedia()
-                        } else {
+                        ACTION_WIFI_AP_STATE_CHANGED -> {
+                            if (!FluidConfig.current.enabled || !FluidConfig.current.showLiveUpdates) return@runCatching
+                            val apState = intent.getIntExtra(EXTRA_WIFI_AP_STATE, -1)
+                            if (apState == WIFI_AP_STATE_ENABLED) {
+                                windowMgr?.upsertLive(
+                                    FluidEvent(
+                                        key = KEY_HOTSPOT,
+                                        type = FluidType.HOTSPOT,
+                                        title = "Точка доступа",
+                                        subtitle = "Раздача Wi-Fi активна",
+                                        badge = "Wi-Fi",
+                                        accentColor = ColorOSAssets.COLOR_HOTSPOT_TEAL,
+                                        persistent = true
+                                    )
+                                )
+                            } else if (apState == 10 || apState == 11) {
+                                windowMgr?.removeByKey(KEY_HOTSPOT)
+                            }
+                        }
+                        Intent.ACTION_SCREEN_OFF -> {
+                            screenOn = false
+                            controlCenterMgr?.closePanel()
+                            syncKeyguardState(ctx)
                             syncAudioSpectrumState()
                         }
+                        Intent.ACTION_SCREEN_ON -> {
+                            screenOn = true
+                            syncKeyguardState(ctx)
+                            syncAudioSpectrumState()
+                        }
+                        Intent.ACTION_USER_PRESENT -> {
+                            screenOn = true
+                            windowMgr?.setKeyguardLocked(false)
+                            syncAudioSpectrumState()
+                        }
+                        TelephonyManager.ACTION_PHONE_STATE_CHANGED -> {
+                            handleTelephonyStateChange(intent)
+                        }
+                        ColorOSAssets.ACTION_RELOAD -> {
+                            val cfg = FluidConfig.reload(ctx)
+                            windowMgr?.applyConfig(cfg)
+                            controlCenterMgr?.applyConfig(cfg)
+                            syncKeyguardState(ctx)
+                            publishPrivacyState()
+                            if (!cfg.alwaysShowOnAudio && isAudioFallbackMedia) {
+                                clearMedia()
+                            } else {
+                                syncAudioSpectrumState()
+                            }
+                        }
+                        ColorOSAssets.ACTION_TEST -> {
+                            val kind = intent.getStringExtra("kind") ?: "notif"
+                            handleTestBroadcast(ctx, kind)
+                        }
                     }
-                    ColorOSAssets.ACTION_TEST -> {
-                        val kind = intent.getStringExtra("kind") ?: "notif"
-                        handleTestBroadcast(ctx, kind)
-                    }
-                }
+                }.onFailure { Log.w(TAG, "BroadcastReceiver onReceive caught: ${it.message}") }
             }
         }
 
@@ -2516,10 +2591,14 @@ class ColorOSIslandModule : XposedModule() {
                     )
                 )
             }
+            "control_center" -> {
+                controlCenterMgr?.openPanel()
+            }
             "clear" -> {
                 demoPrivacyClearTask?.let { main.removeCallbacks(it) }
                 demoPrivacyClearTask = null
                 windowMgr?.setPrivacyIndicators(cameraActive = false, micActive = false)
+                controlCenterMgr?.closePanel()
                 clearMedia()
                 windowMgr?.clearAll()
             }
