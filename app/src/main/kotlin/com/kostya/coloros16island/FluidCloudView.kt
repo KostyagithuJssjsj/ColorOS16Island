@@ -4052,7 +4052,7 @@ class FluidCloudView(context: Context) : View(context) {
                             if (ev.type == FluidType.RINGER) {
                                 taptic.collapse()
                                 onDismissEvent?.invoke(ev)
-                            } else if (cfg.iosLongPressExpand && (ev.openIntent != null || ev.packageName.isNotBlank())) {
+                            } else if (cfg.iosLongPressExpand && (ev.openIntent != null || !ev.packageName.isNullOrBlank())) {
                                 // 1:1 iPhone: короткий тап открывает приложение, удержание раскрывает остров
                                 taptic.tap()
                                 onOpenEvent?.invoke(ev)
