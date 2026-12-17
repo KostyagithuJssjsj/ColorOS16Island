@@ -7,7 +7,7 @@
 	<sublayers>
 	  <CALayer allowsEdgeAntialiasing="1" allowsGroupBlending="0" allowsGroupOpacity="0" backgroundColor="0 0 0" bounds="0 0 110 110" contentsFormat="RGBA8" hidden="0" masksToBounds="1" name="torch" position="55 55">
 	    <sublayers>
-	      <CALayer id="#2" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 110 110" contentsFormat="RGBA8" hidden="0" name="symbol" opacity="1" position="55 55" transform="">
+	      <CALayer id="#2" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 110 110" contentsFormat="RGBA8" hidden="1" name="symbol" opacity="1" position="55 55" transform="">
 		<sublayers>
 		  <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 110 110" contentsFormat="RGBA8" hidden="0" name="base symbol" position="55 55">
 		    <sublayers>
@@ -21,10 +21,10 @@
 		  </CALayer>
 		</sublayers>
 	      </CALayer>
-	      <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" backgroundColor="0.824 0.58 0.4639" bounds="0 0 110 110" contentsFormat="RGBA8" doubleSided="1" hidden="0" name="atmosphere tint 1" opacity="0.658756" position="55 55" sortsSublayers="0">
+	      <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" backgroundColor="0.824 0.58 0.4639" bounds="0 0 110 110" contentsFormat="RGBA8" doubleSided="1" hidden="1" name="atmosphere tint 1" opacity="0.658756" position="55 55" sortsSublayers="0">
 		<compositingFilter type="CAFilter" filter="overlayBlendMode" name="overlayBlendMode"/>
 	      </CALayer>
-	      <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" backgroundColor="0.3683 0.5339 0.8048" bounds="0 0 110 110" contentsFormat="RGBA8" doubleSided="1" hidden="0" name="atmosphere tint 2" opacity="0.805" position="55 55" sortsSublayers="0">
+	      <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" backgroundColor="0.3683 0.5339 0.8048" bounds="0 0 110 110" contentsFormat="RGBA8" doubleSided="1" hidden="1" name="atmosphere tint 2" opacity="0.805" position="55 55" sortsSublayers="0">
 		<compositingFilter type="CAFilter" filter="overlayBlendMode" name="overlayBlendMode"/>
 	      </CALayer>
 	      <CABackdropLayer id="#3" allowsInPlaceFiltering="1" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 110 110" contentsFormat="RGBA8" doubleSided="1" hidden="0" name="bloom @ 10px" position="55 55" sortsSublayers="0">
@@ -75,11 +75,11 @@
 	      <CAFilter filter="gaussianBlur" name="gaussianBlur" inputRadius="4" inputQuality="default" inputIntermediateBitDepth="default" inputHardEdges="0"/>
 	    </filters>
 	  </CALayer>
-	  <CALayer id="#7" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 110 110" contentsFormat="RGBA8" hidden="1" magnificationFilter="cubic" minificationFilter="cubic" name="baked" opacity="1" position="55 55">
+	  <CALayer id="#7" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" bounds="0 0 110 110" contentsFormat="RGBA8" hidden="0" magnificationFilter="cubic" minificationFilter="cubic" name="baked" opacity="1" position="55 55">
 	    <contents type="CGImage" src="assets/torch-baked-110px.png"/>
 	  </CALayer>
 	  <CALayer allowsEdgeAntialiasing="1" allowsGroupOpacity="1" backgroundColor="1 0 0" bounds="0 0 102 102" contentsFormat="RGBA8" cornerRadius="51" hidden="1" name="real area guide" opacity="0.5" position="55 55"/>
-	  <CALayer id="#1" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" backgroundColor="0.894 0.894 1.01" bounds="0 0 85 85" contentsFormat="RGBA8" cornerRadius="42.5" name="Layer 1" opacity="0.32" position="55 55" transform="">
+	  <CALayer id="#1" allowsEdgeAntialiasing="1" allowsGroupOpacity="1" backgroundColor="0.894 0.894 1.01" bounds="0 0 85 85" contentsFormat="RGBA8" cornerRadius="42.5" name="Layer 1" opacity="0.18" position="55 55" transform="">
 	    <compositingFilter type="CAFilter" filter="plusL" name="plusL"/>
 	  </CALayer>
 	</sublayers>
