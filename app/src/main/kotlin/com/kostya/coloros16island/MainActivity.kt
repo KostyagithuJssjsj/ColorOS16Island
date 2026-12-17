@@ -132,7 +132,7 @@ class MainActivity : Activity() {
         addIosToggleRow(mainCard, IconKind.CUTOUT, iosTeal, "Авто-посадка по камере", "Калибровка выреза tapas", cfg.autoCutoutAlign) {
             putGlobal(FluidConfig.KEY_AUTO_CUTOUT, if (it) 1 else 0)
         }
-        addIosToggleRow(mainCard, IconKind.CONTROL_CENTER, iosGray, "Пункт управления iOS 18", "Свайп справа сверху", cfg.showControlCenter) {
+        addIosToggleRow(mainCard, IconKind.CONTROL_CENTER, iosGray, "Панель One UI 8", "Свайп справа сверху", cfg.showControlCenter) {
             putGlobal(FluidConfig.KEY_CONTROL_CENTER, if (it) 1 else 0)
         }
         addIosToggleRow(mainCard, IconKind.TAPTIC, iosPurple, "Taptic Engine", "Тактильный отклик iPhone", cfg.tapticHaptics, last = true) {
@@ -247,7 +247,7 @@ class MainActivity : Activity() {
         addIosActionRow(testCard, IconKind.NOTIF, iosRed, "Уведомление") { sendTest("notif") }
         addIosActionRow(testCard, IconKind.AIRPODS, iosBlue, "AirPods / Bluetooth") { sendTest("bt") }
         addIosActionRow(testCard, IconKind.PRIVACY, iosOrange, "Индикатор камеры / микрофона") { sendTest("privacy") }
-        addIosActionRow(testCard, IconKind.CONTROL_CENTER, iosGray, "Пункт управления iOS 18") { sendTest("control_center") }
+        addIosActionRow(testCard, IconKind.CONTROL_CENTER, iosGray, "Панель One UI 8") { sendTest("control_center") }
         addIosActionRow(testCard, IconKind.CAPSULE, iosGray, "Свернуть активные события", last = true) { sendTest("clear") }
         root.addView(testCard)
 

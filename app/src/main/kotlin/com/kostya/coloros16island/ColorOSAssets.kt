@@ -55,22 +55,10 @@ object ColorOSAssets {
     const val CA_LPM = "lpm-asset-v1.ca"
     const val CA_LOCK = "lock-3x-d73.ca"
 
-    // Реестр портированных Apple Control Center (.ca/main.caml) пакетов из дампа iOS 24C69 (iPhone15,2)
-    const val CA_CC_DIR = "ios_cc"
-    const val CA_CC_STYLE_MODE = "StyleMode.ca"
-    const val CA_CC_SPATIAL_AUDIO = "SpatialAudio.ca"
-    const val CA_CC_BRIGHTNESS_GLYPH = "BrightnessGlyph.ca"
-    const val CA_CC_VOLUME_GLYPH = "VolumeGlyph.ca"
-    const val CA_CC_PRESS_TO_EXPAND = "ControlCenter-PressToExpand.ca"
-    const val CA_CC_BRIGHTNESS = "Brightness.ca"
-    const val CA_CC_ORIENTATION_LOCK = "OrientationLock.ca"
-    const val CA_CC_LOW_POWER = "LowPower.ca"
-    const val CA_CC_MUTE = "Mute.ca"
-    const val CA_CC_TIMER = "Timer.ca"
-    const val CA_CC_REPLAYKIT_RECORDING = "ReplayKitRecording.ca"
-
     private val camlCache = java.util.concurrent.ConcurrentHashMap<String, AppleCamlEngine.CamlPackageDef>()
     @Volatile private var moduleAssetManager: android.content.res.AssetManager? = null
+    @Volatile private var moduleContext: Context? = null
+    private val oneUiDrawableCache = java.util.concurrent.ConcurrentHashMap<String, android.graphics.drawable.Drawable>()
 
     fun loadFromModule(sysuiContext: Context) {
         runCatching {
@@ -81,6 +69,7 @@ object ColorOSAssets {
             }
             val assets = modCtx.assets
             moduleAssetManager = assets
+            moduleContext = modCtx
             // Чистая типографика в пропорциях SF Pro (без Oppo OPlusSans)
             sansRegular = Typeface.create(Typeface.SANS_SERIF, 400, false)
             sansMedium = Typeface.create(Typeface.SANS_SERIF, 500, false)
@@ -103,58 +92,11 @@ object ColorOSAssets {
                 AppleCamlEngine.loadPackage(assets, CA_DIR, name)?.let { camlCache[name] = it }
             }
         }
-        val ccPkgs = arrayOf(
-            CA_CC_STYLE_MODE, CA_CC_SPATIAL_AUDIO, CA_CC_PRESS_TO_EXPAND,
-            CA_CC_BRIGHTNESS, CA_CC_ORIENTATION_LOCK, CA_CC_LOW_POWER,
-            CA_CC_MUTE, CA_CC_TIMER, CA_CC_REPLAYKIT_RECORDING
-        )
-        for (name in ccPkgs) {
-            val cacheKey = "$CA_CC_DIR/$name"
-            if (!camlCache.containsKey(cacheKey)) {
-                AppleCamlEngine.loadPackage(assets, CA_CC_DIR, name)?.let { camlCache[cacheKey] = it }
-            }
-        }
-        extractControlCenterGlyphsFromAppleBundle()
     }
 
     /** Возвращает новый живой экземпляр Apple CoreAnimation пакета или null если недоступен. */
     fun createCamlInstance(packageName: String, fallbackContext: Context? = null): AppleCamlEngine.CamlInstance? {
         return createCamlInstanceFromDir(CA_DIR, packageName, packageName, fallbackContext)
-    }
-
-    private fun extractControlCenterGlyphsFromAppleBundle() {
-        val ccPkg = camlCache["$CA_CC_DIR/$CA_CC_PRESS_TO_EXPAND"] ?: return
-        val darkCol = Color.rgb(28, 28, 30)
-        val brightKey = "$CA_CC_DIR/$CA_CC_BRIGHTNESS_GLYPH"
-        if (!camlCache.containsKey(brightKey)) {
-            AppleCamlEngine.extractNamedShapePackage(
-                ccPkg,
-                "brightness",
-                mapOf("dark" to darkCol, "light" to Color.WHITE, "accent" to 0xFFFFCC00.toInt())
-            )?.let { camlCache[brightKey] = it }
-        }
-        val volKey = "$CA_CC_DIR/$CA_CC_VOLUME_GLYPH"
-        if (!camlCache.containsKey(volKey)) {
-            AppleCamlEngine.extractNamedShapePackage(
-                ccPkg,
-                "volume",
-                mapOf("dark" to darkCol, "light" to Color.WHITE, "accent" to 0xFF55BEF0.toInt())
-            )?.let { camlCache[volKey] = it }
-        }
-    }
-
-    /** Возвращает живой экземпляр Apple Control Center CoreAnimation пакета из ios_cc/. */
-    fun createControlCenterCamlInstance(packageName: String, fallbackContext: Context? = null): AppleCamlEngine.CamlInstance? {
-        if (packageName == CA_CC_BRIGHTNESS_GLYPH || packageName == CA_CC_VOLUME_GLYPH) {
-            val cacheKey = "$CA_CC_DIR/$packageName"
-            if (!camlCache.containsKey(cacheKey)) {
-                // Загружаем оригинальный Apple ControlCenter-PressToExpand.ca и извлекаем векторный слой напрямую
-                createCamlInstanceFromDir(CA_CC_DIR, CA_CC_PRESS_TO_EXPAND, "$CA_CC_DIR/$CA_CC_PRESS_TO_EXPAND", fallbackContext)
-                extractControlCenterGlyphsFromAppleBundle()
-            }
-            return camlCache[cacheKey]?.let { AppleCamlEngine.CamlInstance(it) }
-        }
-        return createCamlInstanceFromDir(CA_CC_DIR, packageName, "$CA_CC_DIR/$packageName", fallbackContext)
     }
 
     private fun createCamlInstanceFromDir(
@@ -297,7 +239,7 @@ data class FluidConfig(
     val showRinger: Boolean = true,
     val showBluetooth: Boolean = true,
     val showTorch: Boolean = true,
-    val showControlCenter: Boolean = true,  // iOS 18 Control Center по свайпу справа сверху
+    val showControlCenter: Boolean = true,  // Панель One UI 8 по свайпу справа сверху
     val centerYPx: Int = TapasDeviceProfile.TAPAS_DEFAULT_CENTER_Y_PX,
     val pillHeightPx: Int = TapasDeviceProfile.TAPAS_DEFAULT_PILL_HEIGHT_PX
 ) {
@@ -371,4 +313,23 @@ data class FluidConfig(
             return cfg
         }
     }
+
+    /**
+     * Загружает оригинальный векторный Drawable из Samsung One UI 8 SystemUI (API 36),
+     * упакованный в res/drawable/oneui8_ic_*.xml нашего модуля.
+     */
+    fun getOneUi8Icon(resName: String, fallbackContext: Context): android.graphics.drawable.Drawable? {
+        oneUiDrawableCache[resName]?.let { return it }
+        val ctx = moduleContext ?: run {
+            loadFromModule(fallbackContext)
+            moduleContext
+        } ?: return null
+        return runCatching {
+            val res = ctx.resources
+            val id = res.getIdentifier(resName, "drawable", MODULE_PKG)
+            if (id == 0) return null
+            res.getDrawable(id, ctx.theme)?.mutate()?.also { oneUiDrawableCache[resName] = it }
+        }.getOrNull()
+    }
+
 }
