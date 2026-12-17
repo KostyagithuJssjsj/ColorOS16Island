@@ -26,6 +26,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewTreeObserver
 import java.lang.reflect.Proxy
+import java.util.Locale
 import java.util.Random
 import kotlin.math.abs
 import kotlin.math.exp
@@ -2475,10 +2476,10 @@ class FluidCloudView(context: Context) : View(context) {
             }
         }
 
-        // Встроенная iOS-точка приватности внутри любой активной пилюли (как на iPhone 15 Pro)
+        // Встроенная iOS-точка приватности внутри любой активной пилюли (правее выреза камеры, как на iPhone 15 Pro)
         if (ev.type != FluidType.PRIVACY && cfg.showPrivacyDots && (privacyCameraActive || privacyMicActive)) {
             val dotCol = if (privacyCameraActive) ColorOSAssets.COLOR_PRIVACY_CAMERA else ColorOSAssets.COLOR_PRIVACY_MIC
-            val dotCx = (cameraCx + cameraHalfClear - dp(1.5f)).coerceAtMost(r.right - dp(6f))
+            val dotCx = (cameraCx + cameraHalfClear + dp(10f)).coerceAtMost(r.right - dp(10f))
             fillPaint.color = dotCol
             fillPaint.alpha = alpha
             canvas.drawCircle(dotCx, cy, dp(2.8f), fillPaint)
@@ -2665,12 +2666,44 @@ class FluidCloudView(context: Context) : View(context) {
                 if (ev.actions.isNotEmpty()) {
                     val count = ev.actions.size.coerceAtMost(2)
                     activeActionsCount = count
+                    // Канонический порядок кнопок iOS:
+                    // Входящий звонок: [Отклонить (красная)] [Принять (зелёная)]
+                    // Активный звонок: [Микрофон/Динамик (серая)] [Завершить (красная)]
+                    val a0 = ev.actions[0]
+                    val a1 = if (count > 1) ev.actions[1] else null
+                    val ordered0: FluidAction
+                    val ordered1: FluidAction?
+                    if (a1 != null) {
+                        val a0Accept = (a0.style == 1)
+                        val a1Accept = (a1.style == 1)
+                        val a0Decline = (a0.style == 2)
+                        val a1Decline = (a1.style == 2)
+                        when {
+                            ev.isIncomingCall && a0Accept && !a1Accept -> {
+                                ordered0 = a1
+                                ordered1 = a0
+                            }
+                            !ev.isIncomingCall && a0Decline && !a1Decline -> {
+                                ordered0 = a1
+                                ordered1 = a0
+                            }
+                            else -> {
+                                ordered0 = a0
+                                ordered1 = a1
+                            }
+                        }
+                    } else {
+                        ordered0 = a0
+                        ordered1 = null
+                    }
+                    activeActionsBuf[0] = ordered0
+                    if (ordered1 != null) activeActionsBuf[1] = ordered1
+
                     var cursorR = rightEdge
-                    for (idx in count - 1 downTo 0) {
-                        val act = ev.actions[idx]
-                        activeActionsBuf[idx] = act
+                    for (slot in count - 1 downTo 0) {
+                        val act = activeActionsBuf[slot] ?: continue
                         val bx = cursorR - btnR
-                        actionRects[idx].set(bx - btnR, cy - btnR, bx + btnR, cy + btnR)
+                        actionRects[slot].set(bx - btnR, cy - btnR, bx + btnR, cy + btnR)
                         val isAccept = (act.style == 1)
                         val isDecline = (act.style == 2 || (!isAccept && count == 1))
                         val bgCol = when {
@@ -2678,11 +2711,15 @@ class FluidCloudView(context: Context) : View(context) {
                             isDecline -> ColorOSAssets.COLOR_CALL_RED
                             else -> ColorOSAssets.COLOR_IOS_BUTTON_DARK
                         }
-                        val pressK = if (pressedActionIdx == idx) 0.78f else 1f
+                        val pressK = if (pressedActionIdx == slot) 0.78f else 1f
                         fillPaint.color = bgCol
                         fillPaint.alpha = (alpha * pressK).toInt().coerceIn(0, 255)
                         canvas.drawCircle(bx, cy, btnR, fillPaint)
-                        drawPhoneHandsetGlyph(canvas, bx, cy, btnR * 0.46f, Color.WHITE, decline = isDecline, alpha = alpha)
+                        when {
+                            isAccept -> drawPhoneHandsetGlyph(canvas, bx, cy, btnR * 0.44f, Color.WHITE, decline = false, alpha = alpha)
+                            isDecline -> drawPhoneHandsetGlyph(canvas, bx, cy, btnR * 0.48f, Color.WHITE, decline = true, alpha = alpha)
+                            else -> drawCallUtilityGlyph(canvas, bx, cy, btnR * 0.44f, act.label, Color.WHITE, alpha)
+                        }
                         cursorR -= (btnDia + btnGap)
                     }
                     rightReserved = (r.right - cursorR) + dp(8f)
@@ -2692,7 +2729,7 @@ class FluidCloudView(context: Context) : View(context) {
                     fillPaint.color = ColorOSAssets.COLOR_CALL_GREEN
                     fillPaint.alpha = alpha
                     canvas.drawCircle(bx, cy, btnR, fillPaint)
-                    drawPhoneHandsetGlyph(canvas, bx, cy, btnR * 0.46f, Color.WHITE, decline = false, alpha = alpha)
+                    drawPhoneHandsetGlyph(canvas, bx, cy, btnR * 0.44f, Color.WHITE, decline = false, alpha = alpha)
                     rightReserved = btnDia + endPad + dp(8f)
                 }
 
@@ -3218,12 +3255,12 @@ class FluidCloudView(context: Context) : View(context) {
             FluidType.RINGER -> {}
         }
 
-        // Индикатор приватности аккуратно сверху рядом с камерой (как на iPhone 15 Pro)
+        // Индикатор приватности аккуратно сверху правее выреза камеры (как на iPhone 15 Pro)
         if (ev.type != FluidType.PRIVACY && cfg.showPrivacyDots && (privacyCameraActive || privacyMicActive)) {
             val dotCol = if (privacyCameraActive) ColorOSAssets.COLOR_PRIVACY_CAMERA else ColorOSAssets.COLOR_PRIVACY_MIC
             fillPaint.color = dotCol
             fillPaint.alpha = alpha
-            canvas.drawCircle(r.centerX() + dp(18f), r.top + dp(11f), dp(3f), fillPaint)
+            canvas.drawCircle(r.centerX() + dp(26f), r.top + dp(11f), dp(3f), fillPaint)
         }
     }
 
@@ -3364,13 +3401,7 @@ class FluidCloudView(context: Context) : View(context) {
         fillPaint.color = ColorOSAssets.COLOR_CALL_GREEN
         fillPaint.alpha = alpha
         canvas.drawCircle(cx, cy, r, fillPaint)
-
-        // Стильный минималистичный силуэт трубки
-        strokePaint.color = Color.WHITE
-        strokePaint.alpha = alpha
-        strokePaint.strokeWidth = (r * 0.22f).coerceIn(3.5f, 7f)
-        tmpRect.set(cx - r * 0.44f, cy - r * 0.44f, cx + r * 0.44f, cy + r * 0.44f)
-        canvas.drawArc(tmpRect, 205f, 130f, false, strokePaint)
+        drawPhoneHandsetGlyph(canvas, cx, cy, r * 0.48f, Color.WHITE, decline = false, alpha = alpha)
     }
 
     private fun drawTimerIcon(canvas: Canvas, cx: Float, cy: Float, r: Float, isStopwatch: Boolean, color: Int, alpha: Int) {
@@ -3716,21 +3747,96 @@ class FluidCloudView(context: Context) : View(context) {
 
     private fun drawPhoneHandsetGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, decline: Boolean, alpha: Int) {
         val save = canvas.save()
-        if (decline) {
-            canvas.rotate(135f, cx, cy)
-        } else {
-            canvas.rotate(-42f, cx, cy)
+        // Базовая фигура — горизонтальная трубка дугой вверх (phone.down.fill, 0° = положить трубку).
+        // Поворот на -135° даёт классический iOS phone.fill (верхний левый динамик -> нижний правый микрофон).
+        if (!decline) {
+            canvas.rotate(-135f, cx, cy)
         }
+        val arcCy = cy + r * 0.48f
+        val arcR = r * 0.96f
         strokePaint.color = color
         strokePaint.alpha = alpha
-        strokePaint.strokeWidth = (r * 0.42f).coerceIn(dp(2.4f), dp(5.2f))
-        tmpRect.set(cx - r * 0.85f, cy - r * 0.85f, cx + r * 0.85f, cy + r * 0.85f)
-        canvas.drawArc(tmpRect, 200f, 140f, false, strokePaint)
+        strokePaint.strokeWidth = (r * 0.38f).coerceIn(dp(2.4f), dp(5.0f))
+        tmpRect.set(cx - arcR, arcCy - arcR, cx + arcR, arcCy + arcR)
+        canvas.drawArc(tmpRect, 208f, 124f, false, strokePaint)
+
+        // Округлые чашечки трубки с обоих концов дуги (как в SF Symbols phone.down.fill / phone.fill)
         fillPaint.color = color
         fillPaint.alpha = alpha
-        canvas.drawCircle(cx - r * 0.68f, cy - r * 0.22f, r * 0.26f, fillPaint)
-        canvas.drawCircle(cx + r * 0.68f, cy - r * 0.22f, r * 0.26f, fillPaint)
+        val capW = r * 0.48f
+        val capH = r * 0.42f
+        val capRad = capH * 0.42f
+        val capY = cy + r * 0.14f
+        val capDx = r * 0.72f
+
+        canvas.save()
+        canvas.rotate(18f, cx - capDx, capY)
+        tmpRect.set(cx - capDx - capW / 2f, capY - capH / 2f, cx - capDx + capW / 2f, capY + capH / 2f)
+        canvas.drawRoundRect(tmpRect, capRad, capRad, fillPaint)
+        canvas.restore()
+
+        canvas.save()
+        canvas.rotate(-18f, cx + capDx, capY)
+        tmpRect.set(cx + capDx - capW / 2f, capY - capH / 2f, cx + capDx + capW / 2f, capY + capH / 2f)
+        canvas.drawRoundRect(tmpRect, capRad, capRad, fillPaint)
+        canvas.restore()
+
         canvas.restoreToCount(save)
+    }
+
+    private fun drawCallUtilityGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, label: String, color: Int, alpha: Int) {
+        val low = label.lowercase(Locale.ROOT)
+        val isSpeaker = low.contains("динамик") || low.contains("громк") || low.contains("speaker") || low.contains("audio") || low.contains("аудио")
+        if (isSpeaker) {
+            // SF Symbols speaker.wave.2.fill
+            fillPaint.color = color
+            fillPaint.alpha = alpha
+            artPath.reset()
+            artPath.moveTo(cx - r * 0.78f, cy - r * 0.28f)
+            artPath.lineTo(cx - r * 0.36f, cy - r * 0.28f)
+            artPath.lineTo(cx + r * 0.08f, cy - r * 0.68f)
+            artPath.lineTo(cx + r * 0.08f, cy + r * 0.68f)
+            artPath.lineTo(cx - r * 0.36f, cy + r * 0.28f)
+            artPath.lineTo(cx - r * 0.78f, cy + r * 0.28f)
+            artPath.close()
+            canvas.drawPath(artPath, fillPaint)
+
+            strokePaint.color = color
+            strokePaint.alpha = alpha
+            strokePaint.strokeWidth = (r * 0.18f).coerceIn(dp(1.6f), dp(2.8f))
+            val w1 = r * 0.42f
+            tmpRect.set(cx + r * 0.08f - w1 * 0.55f, cy - w1, cx + r * 0.08f + w1 * 1.15f, cy + w1)
+            canvas.drawArc(tmpRect, -45f, 90f, false, strokePaint)
+            val w2 = r * 0.74f
+            tmpRect.set(cx + r * 0.08f - w2 * 0.45f, cy - w2, cx + r * 0.08f + w2 * 1.05f, cy + w2)
+            canvas.drawArc(tmpRect, -48f, 96f, false, strokePaint)
+            return
+        }
+
+        // SF Symbols mic.fill (или mic.slash.fill если звук уже выключен)
+        val isSlashed = low.contains("unmute") || low.contains("вкл")
+        fillPaint.color = color
+        fillPaint.alpha = alpha
+        val capW = r * 0.56f
+        val capH = r * 0.96f
+        val capTop = cy - r * 0.78f
+        tmpRect.set(cx - capW / 2f, capTop, cx + capW / 2f, capTop + capH)
+        canvas.drawRoundRect(tmpRect, capW / 2f, capW / 2f, fillPaint)
+
+        strokePaint.color = color
+        strokePaint.alpha = alpha
+        strokePaint.strokeWidth = (r * 0.18f).coerceIn(dp(1.6f), dp(2.6f))
+        val cupR = r * 0.54f
+        val cupCy = cy - r * 0.08f
+        tmpRect.set(cx - cupR, cupCy - cupR, cx + cupR, cupCy + cupR)
+        canvas.drawArc(tmpRect, 10f, 160f, false, strokePaint)
+        canvas.drawLine(cx, cupCy + cupR, cx, cy + r * 0.76f, strokePaint)
+        canvas.drawLine(cx - r * 0.34f, cy + r * 0.76f, cx + r * 0.34f, cy + r * 0.76f, strokePaint)
+
+        if (isSlashed) {
+            strokePaint.strokeWidth = (r * 0.20f).coerceIn(dp(1.8f), dp(2.8f))
+            canvas.drawLine(cx - r * 0.68f, cy - r * 0.68f, cx + r * 0.68f, cy + r * 0.68f, strokePaint)
+        }
     }
 
     private fun drawMiniPausePlay(canvas: Canvas, cx: Float, cy: Float, r: Float, playing: Boolean, color: Int, alpha: Int) {
