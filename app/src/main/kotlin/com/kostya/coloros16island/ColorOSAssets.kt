@@ -67,14 +67,12 @@ object ColorOSAssets {
             }
             val assets = modCtx.assets
             moduleAssetManager = assets
-            runCatching {
-                val baseSans = Typeface.createFromAsset(assets, "fonts/OPlusSans3_NoGX.ttf")
-                sansRegular = baseSans
-                sansMedium = Typeface.create(baseSans, 500, false)
-                sansBold = Typeface.create(baseSans, 600, false)
-                chargeFont = Typeface.create(baseSans, 600, false)
-            }
-            // Предзагрузка ключевых .ca пакетов в память для 0-лагового отображения на 120 Гц tapas
+            // Чистая типографика в пропорциях SF Pro (без Oppo OPlusSans)
+            sansRegular = Typeface.create(Typeface.SANS_SERIF, 400, false)
+            sansMedium = Typeface.create(Typeface.SANS_SERIF, 500, false)
+            sansBold = Typeface.create(Typeface.SANS_SERIF, 600, false)
+            chargeFont = Typeface.create(Typeface.SANS_SERIF, 600, false)
+            // Предзагрузка всех 16 оригинальных .ca пакетов Apple в память для 120 Гц tapas
             preloadCamlPackages(assets)
         }
     }
@@ -201,14 +199,16 @@ data class FluidConfig(
     val enabled: Boolean = true,
     val hideHeadsUp: Boolean = true,
     val hideStatusBarIcons: Boolean = true, // Скрывать значки статус-бара пока открыт Dynamic Island
-    val liquidGlass: Boolean = false,       // Выключено по умолчанию: 100% чистый OLED #000000 как на iPhone
+    val alwaysShowIdlePill: Boolean = true, // Постоянная чёрная капсула Dynamic Island в покое (как на iPhone)
+    val iosLongPressExpand: Boolean = true, // Жесты iPhone: удержание — раскрыть, короткий тап — открыть приложение
+    val liquidGlass: Boolean = false,       // Всегда выключено: 100% чистый OLED #000000 как на iPhone
     val tapticHaptics: Boolean = true,      // Apple Taptic Engine через VibrationEffect.Composition
     val showPrivacyDots: Boolean = true,    // iOS-индикаторы камеры (зелёный) и микрофона (оранжевый)
     val showOnLockscreen: Boolean = true,   // Отображение Dynamic Island на экране блокировки
     val showUnlockAnim: Boolean = true,     // Apple lock@3x-d73 + FaceID-Trailing анимация при разблокировке
     val showLowBattery: Boolean = true,     // Apple lpm-asset-v1 уведомление о низком заряде (<=20%)
     val autoCutoutAlign: Boolean = true,    // Авто-калибровка выреза камеры Redmi Note 12 4G (tapas)
-    val showMusicFireworks: Boolean = false,// Выключено по умолчанию для 1:1 точности iPhone Dynamic Island
+    val showMusicFireworks: Boolean = false,// Всегда выключено: без ColorOS/X-комет
     val alwaysShowOnAudio: Boolean = true,  // Показывать остров при воспроизведении аудио
     val showLiveUpdates: Boolean = true,    // Live Activities + точка доступа
     val showCalls: Boolean = true,
@@ -229,6 +229,8 @@ data class FluidConfig(
         const val KEY_ENABLED = "cos16_island_enabled"
         const val KEY_HIDE_HEADSUP = "cos16_island_hide_headsup"
         const val KEY_HIDE_SB_ICONS = "cos16_island_hide_sb_icons"
+        const val KEY_IDLE_PILL = "ios_island_idle_pill"
+        const val KEY_IOS_LONG_PRESS = "ios_island_long_press"
         const val KEY_LIQUID_GLASS = "ios_island_acrylic_tint"
         const val KEY_TAPTIC = "ios_island_taptic"
         const val KEY_PRIVACY_DOTS = "ios_island_privacy_dots"
@@ -262,14 +264,16 @@ data class FluidConfig(
                     enabled = Settings.Global.getInt(cr, KEY_ENABLED, 1) == 1,
                     hideHeadsUp = Settings.Global.getInt(cr, KEY_HIDE_HEADSUP, 1) == 1,
                     hideStatusBarIcons = Settings.Global.getInt(cr, KEY_HIDE_SB_ICONS, 1) == 1,
-                    liquidGlass = Settings.Global.getInt(cr, KEY_LIQUID_GLASS, 0) == 1,
+                    alwaysShowIdlePill = Settings.Global.getInt(cr, KEY_IDLE_PILL, 1) == 1,
+                    iosLongPressExpand = Settings.Global.getInt(cr, KEY_IOS_LONG_PRESS, 1) == 1,
+                    liquidGlass = false,
                     tapticHaptics = Settings.Global.getInt(cr, KEY_TAPTIC, 1) == 1,
                     showPrivacyDots = Settings.Global.getInt(cr, KEY_PRIVACY_DOTS, 1) == 1,
                     showOnLockscreen = Settings.Global.getInt(cr, KEY_LOCKSCREEN, 1) == 1,
                     showUnlockAnim = Settings.Global.getInt(cr, KEY_UNLOCK_ANIM, 1) == 1,
                     showLowBattery = Settings.Global.getInt(cr, KEY_LOW_BATTERY, 1) == 1,
                     autoCutoutAlign = Settings.Global.getInt(cr, KEY_AUTO_CUTOUT, 1) == 1,
-                    showMusicFireworks = Settings.Global.getInt(cr, KEY_MUSIC_FIREWORKS, 0) == 1,
+                    showMusicFireworks = false,
                     alwaysShowOnAudio = Settings.Global.getInt(cr, KEY_ALWAYS_AUDIO, 1) == 1,
                     showLiveUpdates = Settings.Global.getInt(cr, KEY_LIVE_UPDATES, 1) == 1,
                     showCalls = Settings.Global.getInt(cr, KEY_CALLS, 1) == 1,

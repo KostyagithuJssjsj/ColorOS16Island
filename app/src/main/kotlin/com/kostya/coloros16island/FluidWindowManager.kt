@@ -103,6 +103,8 @@ class FluidWindowManager(private val context: Context) {
         view.onSelectStacked = { key ->
             selectStackedByKey(key)
         }
+        // Показываем постоянную чёрную капсулу iOS сразу после старта SystemUI, если опция включена
+        main.postDelayed({ renderTopEvent(allowExpandIncoming = false) }, 350L)
     }
 
     private fun reportVisibility(visible: Boolean) {
@@ -289,7 +291,9 @@ class FluidWindowManager(private val context: Context) {
     }
 
     private fun renderTopEventInternal(allowExpandIncoming: Boolean, keepExpanded: Boolean) {
-        if (!FluidConfig.current.enabled) {
+        val cfg = FluidConfig.current
+        if (!cfg.enabled) {
+            view.setIdlePillAllowed(false)
             view.setStackState(null, emptyList(), 0, 0)
             view.bind(null)
             return
@@ -299,8 +303,8 @@ class FluidWindowManager(private val context: Context) {
         val incomingCall = stack.firstOrNull { it.type == FluidType.CALL && it.isIncomingCall }
         val playingAudio = stack.firstOrNull { it.type == FluidType.MEDIA && it.isPlaying }
 
-        val cfg = FluidConfig.current
         if (keyguardLocked && !cfg.showOnLockscreen) {
+            view.setIdlePillAllowed(false)
             view.setStackState(null, emptyList(), 0, 0)
             view.bind(null)
             return
@@ -310,12 +314,19 @@ class FluidWindowManager(private val context: Context) {
         val keepInFullscreen = incomingCall != null ||
             (cfg.alwaysShowOnAudio && playingAudio != null)
         if (fullscreenHidden && !keepInFullscreen) {
+            view.setIdlePillAllowed(false)
             view.setStackState(null, emptyList(), 0, 0)
             view.bind(null)
             return
         }
 
         if (stack.isEmpty()) {
+            if (cfg.alwaysShowIdlePill) {
+                ensureAttached()
+                view.setIdlePillAllowed(true)
+            } else {
+                view.setIdlePillAllowed(false)
+            }
             view.setStackState(null, emptyList(), 0, 0)
             view.bind(null)
             return
@@ -326,6 +337,7 @@ class FluidWindowManager(private val context: Context) {
         val secondary = others.firstOrNull()
 
         ensureAttached()
+        view.setIdlePillAllowed(cfg.alwaysShowIdlePill)
         val liveList = orderedLiveList()
         val liveIdx = if (transientStack.isEmpty() && liveList.size > 1) {
             liveList.indexOfFirst { it.key == target.key }.coerceAtLeast(0)
@@ -612,8 +624,7 @@ class FluidWindowManager(private val context: Context) {
             transientStack.clear()
             liveActivities.clear()
             pinnedLiveKey = null
-            view.setStackState(null, emptyList(), 0, 0)
-            view.bind(null)
+            renderTopEvent(allowExpandIncoming = false)
         }
     }
 

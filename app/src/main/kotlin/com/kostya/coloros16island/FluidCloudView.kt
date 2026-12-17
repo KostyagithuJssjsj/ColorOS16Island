@@ -85,6 +85,11 @@ class FluidCloudView(context: Context) : View(context) {
 
     private var cfg = FluidConfig.current
     private var mode = FluidMode.HIDDEN
+    private var idlePillAllowed = false
+    private val showIdlePillNow: Boolean
+        get() = cfg.enabled && cfg.alwaysShowIdlePill && idlePillAllowed
+    private val idlePillWidth: Float
+        get() = TapasDeviceProfile.ptToPx(92f, screenW)
     private var active: FluidEvent? = null
     private var renderEvent: FluidEvent? = null
     private var secondary: FluidEvent? = null
@@ -114,10 +119,10 @@ class FluidCloudView(context: Context) : View(context) {
     private val spDragY = SpringFloat(0f, 460f, 0.80f)
     private val spDrop = SpringFloat(0f, 300f, 0.78f, epsilon = 0.004f)
     private val spShiftX = SpringFloat(0f, 320f, 0.84f, epsilon = 0.3f)
-    // ColorOS 17: упругое «желейное» сжатие и отскок при касании
-    private val spPressScale = SpringFloat(1f, 520f, 0.58f, epsilon = 0.002f)
+    // iOS Dynamic Island: упругий тактильный преднатяг и Jindo-отскок при касании
+    private val spPressScale = SpringFloat(1f, 520f, 0.62f, epsilon = 0.002f)
 
-    // ColorOS 17: Touch-Contour Glow (световое пятно под пальцем) и Wave Ripple (волна при смене трека / нажатии)
+    // Опциональные внутренние состояния (в чистом iOS-режиме всегда неактивны)
     private var touchDownActive = false
     private var touchGlowX = 0f
     private var touchGlowY = 0f
@@ -139,9 +144,24 @@ class FluidCloudView(context: Context) : View(context) {
     private var moved = false
     private var touchOnDroplet = false
     private var downOnSlider = false
+    private var longPressTriggered = false
     private var shrinkOnSettle = false
     private var pressedCtrl = 0 // 1=prev, 2=play, 3=next
     private var pressedActionIdx = -1
+
+    private val longPressExpandTask = Runnable {
+        if (dragging && !moved && mode == FluidMode.COMPACT && !touchOnDroplet) {
+            val ev = active
+            if (ev != null && ev.type != FluidType.RINGER && ev.type != FluidType.UNLOCK) {
+                longPressTriggered = true
+                dragging = false
+                spPressScale.target = 1f
+                spDragX.target = 0f
+                spDragY.target = 0f
+                setExpanded(true)
+            }
+        }
+    }
 
     private val bodyRect = RectF()
     private val compactHitRect = RectF()
@@ -509,7 +529,7 @@ class FluidCloudView(context: Context) : View(context) {
                 renderSecondary = null
                 hidingFromExpanded = false
                 stopClockTicker()
-                if (visibility != View.INVISIBLE) {
+                if (!showIdlePillNow && visibility != View.INVISIBLE) {
                     visibility = View.INVISIBLE
                 }
                 if (shrinkOnSettle) {
@@ -990,9 +1010,30 @@ class FluidCloudView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        removeCallbacks(longPressExpandTask)
         driver.stop()
         stopClockTicker()
         removeTouchableInsetsListener()
+    }
+
+    fun setIdlePillAllowed(allowed: Boolean) {
+        if (idlePillAllowed == allowed) return
+        idlePillAllowed = allowed
+        if (mode == FluidMode.HIDDEN) {
+            if (showIdlePillNow) {
+                if (visibility != View.VISIBLE) visibility = View.VISIBLE
+                if (spAlpha.value <= 0.02f) {
+                    spW.snapTo(cameraDia)
+                    spH.snapTo(cameraDia)
+                    spTop.snapTo(effectiveCenterY() - cameraDia / 2f)
+                    spRad.snapTo(cameraDia / 2f)
+                    spAlpha.snapTo(0f)
+                }
+            }
+            updateTouchableRegion()
+            syncWindowBounds()
+            applyTargets(previousMode = FluidMode.HIDDEN)
+        }
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -1077,7 +1118,19 @@ class FluidCloudView(context: Context) : View(context) {
         val topBase = (effectiveCenterY() - compactH / 2f).coerceAtLeast(dp(4f))
 
         when (mode) {
-            FluidMode.HIDDEN -> nextTouchRect.setEmpty()
+            FluidMode.HIDDEN -> {
+                if (showIdlePillNow) {
+                    val w = idlePillWidth
+                    nextTouchRect.set(
+                        (centerX - w / 2f - dp(6f)).toInt().coerceAtLeast(0),
+                        (topBase - dp(4f)).toInt().coerceAtLeast(0),
+                        (centerX + w / 2f + dp(6f)).toInt().coerceAtMost(screenW),
+                        (topBase + compactH + dp(8f)).toInt()
+                    )
+                } else {
+                    nextTouchRect.setEmpty()
+                }
+            }
             FluidMode.COMPACT -> {
                 val w = compactWidthFor(active)
                 val hasDrop = (secondary != null)
@@ -1120,9 +1173,12 @@ class FluidCloudView(context: Context) : View(context) {
         cachedGrad = null
         cachedTouchGrad = null
         cachedSubLayout = null
+        if (mode == FluidMode.HIDDEN && showIdlePillNow && visibility != View.VISIBLE) {
+            visibility = View.VISIBLE
+        }
         updateTouchableRegion(forceLayout = true)
         syncWindowBounds()
-        if (mode != FluidMode.HIDDEN) {
+        if (mode != FluidMode.HIDDEN || showIdlePillNow) {
             applyTargets(previousMode = mode)
         } else {
             spTop.snapTo(effectiveCenterY() - cameraDia / 2f)
@@ -1131,8 +1187,11 @@ class FluidCloudView(context: Context) : View(context) {
 
     fun refreshFonts() {
         titlePaint.typeface = ColorOSAssets.sansBold
+        titlePaint.letterSpacing = -0.015f
         subPaint.typeface = ColorOSAssets.sansMedium
+        subPaint.fontFeatureSettings = "tnum"
         chargePaint.typeface = ColorOSAssets.chargeFont
+        chargePaint.fontFeatureSettings = "tnum"
     }
 
     fun bind(event: FluidEvent?, expand: Boolean = false) {
@@ -1146,12 +1205,13 @@ class FluidCloudView(context: Context) : View(context) {
 
         if (nextMode == FluidMode.HIDDEN) {
             stopClockTicker()
+            removeCallbacks(longPressExpandTask)
             removeCallbacks(unlockOpenTask)
             removeCallbacks(unlockSleepTask)
             unlockTransitionPosted = false
             unlockAnimRunning = false
             notifyVisibility(false)
-            if (prevMode == FluidMode.HIDDEN && renderEvent == null && spAlpha.value <= 0.01f) {
+            if (prevMode == FluidMode.HIDDEN && renderEvent == null && !showIdlePillNow && spAlpha.value <= 0.01f) {
                 active = null
                 if (visibility != View.INVISIBLE) visibility = View.INVISIBLE
                 return
@@ -1161,19 +1221,26 @@ class FluidCloudView(context: Context) : View(context) {
             mode = FluidMode.HIDDEN
             dragging = false
             moved = false
+            longPressTriggered = false
             touchOnDroplet = false
             touchDownActive = false
             pressedCtrl = 0
             pressedActionIdx = -1
             spPressScale.target = 1f
-            bodyRect.setEmpty()
-            compactHitRect.setEmpty()
+            if (!showIdlePillNow) {
+                bodyRect.setEmpty()
+                compactHitRect.setEmpty()
+            } else if (visibility != View.VISIBLE) {
+                visibility = View.VISIBLE
+            }
             dropletRect.setEmpty()
             dropletHitRect.setEmpty()
-            shrinkOnSettle = !touchableRegionSupported
+            shrinkOnSettle = !touchableRegionSupported && !showIdlePillNow
             updateTouchableRegion()
             if (touchableRegionSupported) {
-                onRequestWindowBounds?.invoke(screenW, recommendedWindowHeight(), false, false)
+                onRequestWindowBounds?.invoke(screenW, recommendedWindowHeight(), false, showIdlePillNow)
+            } else if (showIdlePillNow) {
+                syncWindowBounds()
             } else {
                 onRequestWindowBounds?.invoke(width.coerceAtLeast(2), height.coerceAtLeast(2), false, false)
             }
@@ -1182,7 +1249,7 @@ class FluidCloudView(context: Context) : View(context) {
         }
 
         val prevEv = active
-        val wasFullyHidden = (prevMode == FluidMode.HIDDEN && (renderEvent == null || spAlpha.value <= 0.02f))
+        val wasFullyHidden = (prevMode == FluidMode.HIDDEN && !showIdlePillNow && (renderEvent == null || spAlpha.value <= 0.02f))
         if (wasFullyHidden) {
             spW.snapTo(cameraDia)
             spH.snapTo(cameraDia)
@@ -1384,7 +1451,7 @@ class FluidCloudView(context: Context) : View(context) {
         val maxH = recommendedWindowHeight()
         if (touchableRegionSupported) {
             when (mode) {
-                FluidMode.HIDDEN -> onRequestWindowBounds?.invoke(screenW, maxH, false, false)
+                FluidMode.HIDDEN -> onRequestWindowBounds?.invoke(screenW, maxH, false, showIdlePillNow)
                 FluidMode.COMPACT -> onRequestWindowBounds?.invoke(screenW, maxH, false, true)
                 FluidMode.EXPANDED -> onRequestWindowBounds?.invoke(screenW, maxH, true, true)
             }
@@ -1393,7 +1460,15 @@ class FluidCloudView(context: Context) : View(context) {
 
         val topBase = (effectiveCenterY().toInt() - cfg.pillHeightPx / 2).coerceAtLeast(8)
         when (mode) {
-            FluidMode.HIDDEN -> onRequestWindowBounds?.invoke(2, 2, false, false)
+            FluidMode.HIDDEN -> {
+                if (showIdlePillNow) {
+                    val w = (idlePillWidth + dp(20f)).toInt().coerceAtMost(screenW)
+                    val h = topBase + cfg.pillHeightPx + dp(16f).toInt()
+                    onRequestWindowBounds?.invoke(w, h, false, true)
+                } else {
+                    onRequestWindowBounds?.invoke(2, 2, false, false)
+                }
+            }
             FluidMode.COMPACT -> {
                 val dropExtra = if (secondary != null) (dropletGap + cfg.pillHeightPx + dp(16f)) else 0f
                 val w = (compactWidthFor(active) + dp(28f) + dropExtra).toInt().coerceAtMost(screenW)
@@ -1414,27 +1489,52 @@ class FluidCloudView(context: Context) : View(context) {
 
         when (mode) {
             FluidMode.HIDDEN -> {
-                spW.configure(460f, 0.94f)
-                spH.configure(460f, 0.94f)
-                spTop.configure(460f, 0.95f)
-                spRad.configure(460f, 0.94f)
-                spExp.configure(500f, 0.96f)
-                spAlpha.configure(380f, 1.0f)
-                spDragX.configure(520f, 0.92f)
-                spDragY.configure(520f, 0.92f)
-                spDrop.configure(460f, 0.94f)
-                spShiftX.configure(460f, 0.94f)
+                if (showIdlePillNow) {
+                    // 1:1 iPhone Dynamic Island: упругое сворачивание обратно в постоянную чёрную капсулу
+                    spW.configure(390f, 0.75f)
+                    spH.configure(390f, 0.77f)
+                    spTop.configure(410f, 0.84f)
+                    spRad.configure(390f, 0.78f)
+                    spExp.configure(460f, 0.90f)
+                    spAlpha.configure(460f, 0.95f)
+                    spDragX.configure(520f, 0.82f)
+                    spDragY.configure(520f, 0.82f)
+                    spDrop.configure(440f, 0.90f)
+                    spShiftX.configure(420f, 0.88f)
 
-                spW.target = cameraDia
-                spH.target = cameraDia
-                spTop.target = cyHardware - cameraDia / 2f
-                spRad.target = cameraDia / 2f
-                spAlpha.target = 0f
-                spExp.target = 0f
-                spDragX.target = 0f
-                spDragY.target = 0f
-                spDrop.target = 0f
-                spShiftX.target = 0f
+                    spW.target = idlePillWidth
+                    spH.target = compactH
+                    spTop.target = compactTop
+                    spRad.target = compactH / 2f
+                    spAlpha.target = 1f
+                    spExp.target = 0f
+                    spDragX.target = 0f
+                    spDragY.target = 0f
+                    spDrop.target = 0f
+                    spShiftX.target = 0f
+                } else {
+                    spW.configure(460f, 0.94f)
+                    spH.configure(460f, 0.94f)
+                    spTop.configure(460f, 0.95f)
+                    spRad.configure(460f, 0.94f)
+                    spExp.configure(500f, 0.96f)
+                    spAlpha.configure(380f, 1.0f)
+                    spDragX.configure(520f, 0.92f)
+                    spDragY.configure(520f, 0.92f)
+                    spDrop.configure(460f, 0.94f)
+                    spShiftX.configure(460f, 0.94f)
+
+                    spW.target = cameraDia
+                    spH.target = cameraDia
+                    spTop.target = cyHardware - cameraDia / 2f
+                    spRad.target = cameraDia / 2f
+                    spAlpha.target = 0f
+                    spExp.target = 0f
+                    spDragX.target = 0f
+                    spDragY.target = 0f
+                    spDrop.target = 0f
+                    spShiftX.target = 0f
+                }
             }
             FluidMode.COMPACT -> {
                 // Фирменная упругая пружина Apple Dynamic Island (лёгкий органический отскок)
@@ -1519,17 +1619,18 @@ class FluidCloudView(context: Context) : View(context) {
 
     private fun onDrawInternal(canvas: Canvas) {
         if (width <= 0) return
-        val ev = active ?: renderEvent ?: return
+        val ev = active ?: renderEvent
+        if (ev == null && !showIdlePillNow) return
         val a = spAlpha.value.coerceIn(0f, 1f)
 
         val curW = spW.value.coerceAtLeast(cameraDia)
         val curH = (spH.value + spDragY.value).coerceAtLeast(cameraDia)
         val sizeDelta = max(curW - cameraDia, curH - cameraDia)
 
-        if (mode == FluidMode.HIDDEN && sizeDelta <= 0.4f && a <= 0.01f) return
-        if (mode != FluidMode.HIDDEN && a <= 0.01f) return
+        if (mode == FluidMode.HIDDEN && !showIdlePillNow && sizeDelta <= 0.4f && a <= 0.01f) return
+        if ((mode != FluidMode.HIDDEN || showIdlePillNow) && a <= 0.01f) return
 
-        val bodyA = if (mode == FluidMode.HIDDEN) {
+        val bodyA = if (mode == FluidMode.HIDDEN && !showIdlePillNow) {
             val t = (sizeDelta / 28f).coerceIn(0f, 1f)
             t * t * (3f - 2f * t)
         } else {
@@ -1553,7 +1654,7 @@ class FluidCloudView(context: Context) : View(context) {
         val exp = spExp.value.coerceIn(0f, 1f)
 
         bodyRect.set(cx - curW / 2f, top, cx + curW / 2f, top + curH)
-        if (mode != FluidMode.HIDDEN) {
+        if (mode != FluidMode.HIDDEN || showIdlePillNow) {
             compactHitRect.set(
                 bodyRect.left - 18f,
                 (bodyRect.top - 12f).coerceAtLeast(0f),
@@ -1715,16 +1816,27 @@ class FluidCloudView(context: Context) : View(context) {
             canvas.drawCircle(waveRippleX, waveRippleY, curR, strokePaint)
         }
 
-        val compactA = if (hidingFromExpanded) {
+        val contentPresence = if (mode == FluidMode.HIDDEN && showIdlePillNow) {
+            // При возврате в idle-капсулу плавно гасим содержимое по мере сужения к idlePillWidth
+            ((curW - idlePillWidth - dp(4f)) / dp(28f)).coerceIn(0f, 1f)
+        } else {
+            widthFade
+        }
+        val compactA = if (ev == null || hidingFromExpanded) {
             0
         } else {
-            ((1f - exp * 2.4f).coerceIn(0f, 1f) * widthFade * a * 255f).toInt().coerceIn(0, 255)
+            ((1f - exp * 2.5f).coerceIn(0f, 1f) * contentPresence * a * 255f).toInt().coerceIn(0, 255)
         }
-        val expandA = (((exp - 0.34f) / 0.66f).coerceIn(0f, 1f) * a * 255f).toInt().coerceIn(0, 255)
+        val expandT = ((exp - 0.30f) / 0.70f).coerceIn(0f, 1f)
+        val expandA = if (ev == null) {
+            0
+        } else {
+            (expandT * expandT * (3f - 2f * expandT) * a * 255f).toInt().coerceIn(0, 255)
+        }
 
-        if (compactA > 4) {
-            val scale = 0.86f + 0.14f * widthFade
-            if (scale < 0.998f) {
+        if (ev != null && compactA > 4) {
+            val scale = (0.86f + 0.14f * contentPresence) * (1f + 0.16f * exp)
+            if (abs(scale - 1f) > 0.002f) {
                 canvas.save()
                 canvas.scale(scale, scale, bodyRect.centerX(), bodyRect.centerY())
                 drawCompact(canvas, bodyRect, cameraCx, ev, compactA)
@@ -1733,8 +1845,8 @@ class FluidCloudView(context: Context) : View(context) {
                 drawCompact(canvas, bodyRect, cameraCx, ev, compactA)
             }
         }
-        if (expandA > 4) {
-            val eScale = 0.92f + 0.08f * ((exp - 0.34f) / 0.66f).coerceIn(0f, 1f)
+        if (ev != null && expandA > 4) {
+            val eScale = 0.86f + 0.14f * expandT
             if (eScale < 0.998f) {
                 canvas.save()
                 canvas.scale(eScale, eScale, bodyRect.centerX(), bodyRect.centerY())
@@ -3717,8 +3829,24 @@ class FluidCloudView(context: Context) : View(context) {
         val y = event.y
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                if (mode == FluidMode.HIDDEN || active == null) return false
+                // 1:1 iPhone: упругий «Jindo»-отскок при нажатии на пустую капсулу в покое
+                if (mode == FluidMode.HIDDEN) {
+                    if (showIdlePillNow && !compactHitRect.isEmpty && compactHitRect.contains(x, y)) {
+                        spW.velocity += dp(220f)
+                        spH.velocity += dp(58f)
+                        spPressScale.value = 0.962f
+                        spPressScale.target = 1f
+                        taptic.tap()
+                        driver.minFrameIntervalNs = 0L
+                        driver.wake()
+                        return true
+                    }
+                    return false
+                }
+                if (active == null) return false
                 touchOnDroplet = false
+                longPressTriggered = false
+                removeCallbacks(longPressExpandTask)
                 if (mode == FluidMode.COMPACT) {
                     val inDrop = secondary != null && !dropletHitRect.isEmpty && dropletHitRect.contains(x, y)
                     val inMain = !compactHitRect.isEmpty && compactHitRect.contains(x, y)
@@ -3734,12 +3862,16 @@ class FluidCloudView(context: Context) : View(context) {
                 dragging = true; moved = false
                 downOnSlider = (mode == FluidMode.EXPANDED && active?.type == FluidType.MEDIA && !sliderHit.isEmpty && sliderHit.contains(x, y))
                 if (!touchOnDroplet && !downOnSlider) {
-                    // Упругий тактильный микро-отклик iPhone Dynamic Island при касании
-                    spPressScale.target = if (mode == FluidMode.COMPACT) 0.968f else 0.986f
-                    if (cfg.liquidGlass) {
-                        touchDownActive = true
-                        touchGlowX = x
-                        touchGlowY = y
+                    // 1:1 iPhone Dynamic Island: упругий преднатяг при удержании в компактном режиме + запуск long-press
+                    val useIosLongPress = cfg.iosLongPressExpand && mode == FluidMode.COMPACT &&
+                        active?.type != FluidType.RINGER && active?.type != FluidType.UNLOCK
+                    spPressScale.target = when {
+                        useIosLongPress -> 1.032f
+                        mode == FluidMode.COMPACT -> 0.968f
+                        else -> 0.986f
+                    }
+                    if (useIosLongPress) {
+                        postDelayed(longPressExpandTask, 220L)
                     }
                     driver.minFrameIntervalNs = 0L
                     driver.wake()
@@ -3761,15 +3893,12 @@ class FluidCloudView(context: Context) : View(context) {
                 val dy = y - downY
                 if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
                     moved = true
+                    removeCallbacks(longPressExpandTask)
                     if (pressedCtrl != 0 || pressedActionIdx >= 0) {
                         pressedCtrl = 0
                         pressedActionIdx = -1
                         invalidate()
                     }
-                }
-                if (cfg.liquidGlass && touchDownActive) {
-                    touchGlowX = x
-                    touchGlowY = y
                 }
                 if (!downOnSlider) {
                     spDragX.target = (dx * 0.22f).coerceIn(-68f, 68f)
@@ -3780,6 +3909,7 @@ class FluidCloudView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(longPressExpandTask)
                 if (pressedCtrl != 0 || pressedActionIdx >= 0) {
                     pressedCtrl = 0
                     pressedActionIdx = -1
@@ -3787,6 +3917,7 @@ class FluidCloudView(context: Context) : View(context) {
                 }
                 dragging = false
                 moved = false
+                longPressTriggered = false
                 touchOnDroplet = false
                 downOnSlider = false
                 touchDownActive = false
@@ -3797,6 +3928,7 @@ class FluidCloudView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_UP -> {
+                removeCallbacks(longPressExpandTask)
                 if (pressedCtrl != 0 || pressedActionIdx >= 0) {
                     pressedCtrl = 0
                     pressedActionIdx = -1
@@ -3804,6 +3936,11 @@ class FluidCloudView(context: Context) : View(context) {
                 }
                 touchDownActive = false
                 spPressScale.target = 1f
+                if (longPressTriggered) {
+                    longPressTriggered = false
+                    dragging = false
+                    return true
+                }
                 if (!dragging) return false
                 val wasDropTouch = touchOnDroplet
                 val wasOnSlider = downOnSlider
@@ -3847,12 +3984,10 @@ class FluidCloudView(context: Context) : View(context) {
                     wasOnSlider && mode == FluidMode.EXPANDED && ev.type == FluidType.MEDIA && ev.durationMs > 0L && !sliderHit.isEmpty && sliderHit.right >= sliderHit.left -> {
                         val frac = ((x - sliderHit.left) / sliderHit.width().coerceAtLeast(1f)).coerceIn(0f, 1f)
                         taptic.tap()
-                        triggerWaveRipple(x.coerceIn(sliderHit.left, sliderHit.right), sliderHit.centerY(), ev.accentColor)
                         onMediaSeek?.invoke((ev.durationMs * frac).toLong())
                     }
                     isHorizontalCycle -> {
                         taptic.switchActivity()
-                        triggerWaveRipple(bodyRect.centerX(), bodyRect.centerY(), ev.accentColor)
                         onCycleLiveActivity?.invoke(if (dx < 0f) 1 else -1)
                     }
                     isDismissSwipe -> {
@@ -3879,29 +4014,24 @@ class FluidCloudView(context: Context) : View(context) {
                                     val act = activeActionsBuf[hitAct]
                                     if (act != null) {
                                         taptic.impact()
-                                        triggerWaveRipple(x, y, ev.accentColor)
                                         onTriggerAction?.invoke(ev, act)
                                     }
                                 }
                                 btnPlay.contains(x, y) -> {
                                     taptic.impact()
-                                    triggerWaveRipple(btnPlay.centerX(), btnPlay.centerY(), ev.accentColor)
                                     onMediaPlayPause?.invoke()
                                 }
                                 btnPrev.contains(x, y) -> {
                                     taptic.impact()
-                                    triggerWaveRipple(btnPrev.centerX(), btnPrev.centerY(), ev.accentColor)
                                     onMediaPrev?.invoke()
                                 }
                                 btnNext.contains(x, y) -> {
                                     taptic.impact()
-                                    triggerWaveRipple(btnNext.centerX(), btnNext.centerY(), ev.accentColor)
                                     onMediaNext?.invoke()
                                 }
                                 ev.type == FluidType.MEDIA && ev.durationMs > 0L && sliderHit.contains(x, y) -> {
                                     val frac = ((x - sliderHit.left) / sliderHit.width().coerceAtLeast(1f)).coerceIn(0f, 1f)
                                     taptic.tap()
-                                    triggerWaveRipple(x, sliderHit.centerY(), ev.accentColor)
                                     onMediaSeek?.invoke((ev.durationMs * frac).toLong())
                                 }
                                 !btnOpen.isEmpty && btnOpen.contains(x, y) -> {
@@ -3922,7 +4052,13 @@ class FluidCloudView(context: Context) : View(context) {
                             if (ev.type == FluidType.RINGER) {
                                 taptic.collapse()
                                 onDismissEvent?.invoke(ev)
-                            } else setExpanded(true)
+                            } else if (cfg.iosLongPressExpand && (ev.openIntent != null || ev.packageName.isNotBlank())) {
+                                // 1:1 iPhone: короткий тап открывает приложение, удержание раскрывает остров
+                                taptic.tap()
+                                onOpenEvent?.invoke(ev)
+                            } else {
+                                setExpanded(true)
+                            }
                         }
                     }
                 }
