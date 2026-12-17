@@ -52,7 +52,7 @@ object AppleCamlEngine {
     // ═════════════════════════════════════════════════════════════════════════
 
     enum class LayerKind {
-        CALAYER, SHAPE, GRADIENT, TEXT, TRANSFORM, PORTAL, BACKDROP
+        CALAYER, SHAPE, GRADIENT, TEXT, TRANSFORM, PORTAL, BACKDROP, REPLICATOR
     }
 
     data class PathCmd(
@@ -243,6 +243,9 @@ object AppleCamlEngine {
         val alignmentMode: String?,
         // CAPortalLayer
         val portalSourceId: String?,
+        // CAReplicatorLayer
+        val instanceCount: Int = 1,
+        val instanceTransform: TransformSpec? = null,
         // Hierarchy & static animations
         val mask: LayerDef?,
         val sublayers: List<LayerDef>,
@@ -471,7 +474,7 @@ object AppleCamlEngine {
 
     private fun isLayerTag(tag: String): Boolean = when (tag) {
         "CALayer", "CAShapeLayer", "CAGradientLayer", "CATextLayer",
-        "CATransformLayer", "CAPortalLayer", "CABackdropLayer" -> true
+        "CATransformLayer", "CAPortalLayer", "CABackdropLayer", "CAReplicatorLayer" -> true
         else -> false
     }
 
@@ -488,6 +491,7 @@ object AppleCamlEngine {
             "CATransformLayer" -> LayerKind.TRANSFORM
             "CAPortalLayer" -> LayerKind.PORTAL
             "CABackdropLayer" -> LayerKind.BACKDROP
+            "CAReplicatorLayer" -> LayerKind.REPLICATOR
             else -> LayerKind.CALAYER
         }
 
@@ -518,6 +522,9 @@ object AppleCamlEngine {
         var borderColor = parseColor(parser.getAttributeValue(null, "borderColor"))
         val borderWidth = parser.getAttributeValue(null, "borderWidth")?.toFloatOrNull() ?: 0f
         val transform = parseTransform(parser.getAttributeValue(null, "transform"))
+        val instanceCount = parser.getAttributeValue(null, "instanceCount")?.toIntOrNull() ?: 1
+        val instanceTransformAttr = parser.getAttributeValue(null, "instanceTransform")
+        val instanceTransform = if (!instanceTransformAttr.isNullOrEmpty()) parseTransform(instanceTransformAttr) else null
         val contentsMultiplyColor = parseColor(parser.getAttributeValue(null, "contentsMultiplyColor"))
         val layerBeginTime = parser.getAttributeValue(null, "beginTime")?.toFloatOrNull() ?: 0f
 
@@ -710,6 +717,8 @@ object AppleCamlEngine {
             foregroundColor = foregroundColor,
             alignmentMode = alignmentMode,
             portalSourceId = portalSourceId,
+            instanceCount = instanceCount,
+            instanceTransform = instanceTransform,
             mask = maskLayer,
             sublayers = sublayers,
             staticAnimations = staticAnims
@@ -1076,6 +1085,7 @@ object AppleCamlEngine {
         var cornerRadius: Float = def.cornerRadius
         var borderWidth: Float = def.borderWidth
         var backgroundColor: Int? = def.backgroundColor
+        var borderColor: Int? = def.borderColor
         var fillColor: Int? = def.fillColor
         var strokeColor: Int? = def.strokeColor
         var foregroundColor: Int? = def.foregroundColor
@@ -1108,6 +1118,7 @@ object AppleCamlEngine {
             cornerRadius = def.cornerRadius
             borderWidth = def.borderWidth
             backgroundColor = def.backgroundColor
+            borderColor = def.borderColor
             fillColor = def.fillColor
             strokeColor = def.strokeColor
             foregroundColor = def.foregroundColor
@@ -1544,7 +1555,8 @@ object AppleCamlEngine {
             "position.y" -> rt.posY
             "cornerRadius" -> rt.cornerRadius
             "borderWidth" -> rt.borderWidth
-            "backgroundColor" -> rt.backgroundColor ?: Color.TRANSPARENT
+            "backgroundColor" -> rt.backgroundColor
+            "borderColor" -> rt.borderColor ?: Color.TRANSPARENT
             "fillColor" -> rt.fillColor ?: Color.TRANSPARENT
             "strokeColor" -> rt.strokeColor ?: Color.TRANSPARENT
             "foregroundColor" -> rt.foregroundColor ?: Color.WHITE
@@ -1574,6 +1586,7 @@ object AppleCamlEngine {
             "cornerRadius" -> def.cornerRadius
             "borderWidth" -> def.borderWidth
             "backgroundColor" -> def.backgroundColor
+            "borderColor" -> def.borderColor
             "fillColor" -> def.fillColor
             "strokeColor" -> def.strokeColor
             "foregroundColor" -> def.foregroundColor
@@ -1606,6 +1619,7 @@ object AppleCamlEngine {
                 "cornerRadius" -> if (value is Number) rt.cornerRadius = value.toFloat()
                 "borderWidth" -> if (value is Number) rt.borderWidth = value.toFloat()
                 "backgroundColor" -> rt.backgroundColor = value as? Int
+                "borderColor" -> rt.borderColor = value as? Int
                 "fillColor" -> rt.fillColor = value as? Int
                 "strokeColor" -> rt.strokeColor = value as? Int
                 "foregroundColor" -> rt.foregroundColor = value as? Int
@@ -1775,9 +1789,36 @@ object AppleCamlEngine {
             // 1. Render this layer's own content
             drawLayerSelf(canvas, rt, drawAlpha, childYUp, portalDepth)
 
-            // 2. Render sublayers in CAML order
-            for (child in rt.sublayers) {
-                drawLayerTree(canvas, child, drawAlpha, isRoot = false, yUp = childYUp, portalDepth = portalDepth)
+            // 2. Render sublayers in CAML order (with CAReplicatorLayer instanceCount / instanceTransform)
+            if (rt.def.kind == LayerKind.REPLICATOR && rt.def.instanceCount > 1) {
+                val count = rt.def.instanceCount.coerceAtMost(64)
+                val itf = rt.def.instanceTransform
+                val rcx = rt.def.boundsX + rt.boundsW * rt.def.anchorX
+                val rcy = rt.def.boundsY + rt.boundsH * rt.def.anchorY
+                for (inst in 0 until count) {
+                    val rSave = canvas.save()
+                    if (inst > 0 && itf != null) {
+                        canvas.translate(rcx, rcy)
+                        if (abs(itf.rotZRad) > 0.0005f) {
+                            val deg = Math.toDegrees((itf.rotZRad * inst).toDouble()).toFloat()
+                            canvas.rotate(deg)
+                        }
+                        if (itf.scaleX != 1f || itf.scaleY != 1f) {
+                            val sx = Math.pow(itf.scaleX.toDouble(), inst.toDouble()).toFloat()
+                            val sy = Math.pow(itf.scaleY.toDouble(), inst.toDouble()).toFloat()
+                            canvas.scale(sx, sy)
+                        }
+                        canvas.translate(-rcx, -rcy)
+                    }
+                    for (child in rt.sublayers) {
+                        drawLayerTree(canvas, child, drawAlpha, isRoot = false, yUp = childYUp, portalDepth = portalDepth)
+                    }
+                    canvas.restoreToCount(rSave)
+                }
+            } else {
+                for (child in rt.sublayers) {
+                    drawLayerTree(canvas, child, drawAlpha, isRoot = false, yUp = childYUp, portalDepth = portalDepth)
+                }
             }
 
             // 3. Apply <mask> via DST_IN offscreen pass
@@ -1924,7 +1965,7 @@ object AppleCamlEngine {
 
             // Border stroke (CoreAnimation CALayer default borderColor is opaque black when borderWidth > 0)
             if (rt.borderWidth > 0.05f && bw > 0f && bh > 0f) {
-                val bc = rt.def.borderColor ?: Color.BLACK
+                val bc = rt.borderColor ?: Color.BLACK
                 if (Color.alpha(bc) > 0) {
                     strokePaint.reset()
                     strokePaint.isAntiAlias = true

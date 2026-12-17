@@ -62,6 +62,12 @@ object ColorOSAssets {
     const val CA_CC_BRIGHTNESS_GLYPH = "BrightnessGlyph.ca"
     const val CA_CC_VOLUME_GLYPH = "VolumeGlyph.ca"
     const val CA_CC_PRESS_TO_EXPAND = "ControlCenter-PressToExpand.ca"
+    const val CA_CC_BRIGHTNESS = "Brightness.ca"
+    const val CA_CC_ORIENTATION_LOCK = "OrientationLock.ca"
+    const val CA_CC_LOW_POWER = "LowPower.ca"
+    const val CA_CC_MUTE = "Mute.ca"
+    const val CA_CC_TIMER = "Timer.ca"
+    const val CA_CC_REPLAYKIT_RECORDING = "ReplayKitRecording.ca"
 
     private val camlCache = java.util.concurrent.ConcurrentHashMap<String, AppleCamlEngine.CamlPackageDef>()
     @Volatile private var moduleAssetManager: android.content.res.AssetManager? = null
@@ -98,7 +104,9 @@ object ColorOSAssets {
             }
         }
         val ccPkgs = arrayOf(
-            CA_CC_STYLE_MODE, CA_CC_SPATIAL_AUDIO, CA_CC_PRESS_TO_EXPAND
+            CA_CC_STYLE_MODE, CA_CC_SPATIAL_AUDIO, CA_CC_PRESS_TO_EXPAND,
+            CA_CC_BRIGHTNESS, CA_CC_ORIENTATION_LOCK, CA_CC_LOW_POWER,
+            CA_CC_MUTE, CA_CC_TIMER, CA_CC_REPLAYKIT_RECORDING
         )
         for (name in ccPkgs) {
             val cacheKey = "$CA_CC_DIR/$name"

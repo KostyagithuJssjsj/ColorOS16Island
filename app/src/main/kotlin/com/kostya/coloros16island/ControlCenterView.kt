@@ -9,6 +9,8 @@ import android.graphics.CornerPathEffect
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.RectF
 import android.graphics.Shader
 import android.text.TextPaint
@@ -164,6 +166,12 @@ class ControlCenterView(context: Context) : View(context) {
     private var ringerCaml: AppleCamlEngine.CamlInstance? = null
     private var lpmCaml: AppleCamlEngine.CamlInstance? = null
     private var airplayCaml: AppleCamlEngine.CamlInstance? = null
+    private var orientationLockCaml: AppleCamlEngine.CamlInstance? = null
+    private var timerCaml: AppleCamlEngine.CamlInstance? = null
+    private var replayKitCaml: AppleCamlEngine.CamlInstance? = null
+    private val sliderDarkTintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        colorFilter = PorterDuffColorFilter(Color.rgb(82, 82, 88), PorterDuff.Mode.SRC_IN)
+    }
 
     // Геометрия сетки Control Center (0 аллокаций в onDraw)
     private val btnTopAdd = RectF()
@@ -255,12 +263,18 @@ class ControlCenterView(context: Context) : View(context) {
         if (camlInitialized) return
         camlInitialized = true
         styleModeCaml = ColorOSAssets.createControlCenterCamlInstance(ColorOSAssets.CA_CC_STYLE_MODE, context)
-        brightnessCaml = ColorOSAssets.createControlCenterCamlInstance(ColorOSAssets.CA_CC_BRIGHTNESS_GLYPH, context)
+        brightnessCaml = ColorOSAssets.createControlCenterCamlInstance(ColorOSAssets.CA_CC_BRIGHTNESS, context)
+            ?: ColorOSAssets.createControlCenterCamlInstance(ColorOSAssets.CA_CC_BRIGHTNESS_GLYPH, context)
         volumeCaml = ColorOSAssets.createControlCenterCamlInstance(ColorOSAssets.CA_CC_VOLUME_GLYPH, context)
         spatialAudioCaml = ColorOSAssets.createControlCenterCamlInstance(ColorOSAssets.CA_CC_SPATIAL_AUDIO, context)
+        orientationLockCaml = ColorOSAssets.createControlCenterCamlInstance(ColorOSAssets.CA_CC_ORIENTATION_LOCK, context)
         flashlightCaml = ColorOSAssets.createCamlInstance(ColorOSAssets.CA_FLASHLIGHT_LEADING, context)
-        ringerCaml = ColorOSAssets.createCamlInstance(ColorOSAssets.CA_RINGER_LEADING_D83, context)
-        lpmCaml = ColorOSAssets.createCamlInstance(ColorOSAssets.CA_LPM, context)
+        ringerCaml = ColorOSAssets.createControlCenterCamlInstance(ColorOSAssets.CA_CC_MUTE, context)
+            ?: ColorOSAssets.createCamlInstance(ColorOSAssets.CA_RINGER_LEADING_D83, context)
+        lpmCaml = ColorOSAssets.createControlCenterCamlInstance(ColorOSAssets.CA_CC_LOW_POWER, context)
+            ?: ColorOSAssets.createCamlInstance(ColorOSAssets.CA_LPM, context)
+        timerCaml = ColorOSAssets.createControlCenterCamlInstance(ColorOSAssets.CA_CC_TIMER, context)
+        replayKitCaml = ColorOSAssets.createControlCenterCamlInstance(ColorOSAssets.CA_CC_REPLAYKIT_RECORDING, context)
         airplayCaml = ColorOSAssets.createCamlInstance(ColorOSAssets.CA_AIRPLAY, context)
         syncAllCamlStates(animated = false)
     }
@@ -282,9 +296,14 @@ class ControlCenterView(context: Context) : View(context) {
             ringerCaml?.setState(wantRingerState, animated)
         }
 
-        val wantLpmState = if (state.lowPowerOn) "lpm" else "lowbattery"
+        val wantLpmState = if (state.lowPowerOn) "enabled" else ""
         if (lpmCaml?.currentState != wantLpmState) {
             lpmCaml?.setState(wantLpmState, animated)
+        }
+
+        val wantRotState = if (state.rotationLocked) "locked" else "unlocked"
+        if (orientationLockCaml?.currentState != wantRotState) {
+            orientationLockCaml?.setState(wantRotState, animated)
         }
 
         val wantSpatialState = if (state.mediaPlaying) "animating" else "on"
@@ -296,14 +315,25 @@ class ControlCenterView(context: Context) : View(context) {
             airplayCaml?.setState("breathe", animated = false)
         }
 
-        val bState = if (state.brightness > 0.16f) "dark" else "light"
+        val bState = brightnessStateFor(state.brightness)
         if (brightnessCaml?.currentState != bState) {
-            brightnessCaml?.setState(bState, animated = false)
+            brightnessCaml?.setState(bState, animated)
+        }
+
+        if (replayKitCaml?.currentState != "disabled") {
+            replayKitCaml?.setState("disabled", animated = false)
         }
         val vState = if (state.volume > 0.16f) "dark" else "light"
         if (volumeCaml?.currentState != vState) {
             volumeCaml?.setState(vState, animated = false)
         }
+    }
+
+    private fun brightnessStateFor(v: Float): String = when {
+        v < 0.25f -> "min"
+        v < 0.62f -> "mid"
+        v < 0.96f -> "full"
+        else -> "max"
     }
 
     fun updateState(next: ControlCenterState) {
@@ -429,9 +459,13 @@ class ControlCenterView(context: Context) : View(context) {
             var camlBusy = false
             if (camlInitialized && visibility == View.VISIBLE && (openTarget || spOpen.value > 0.01f)) {
                 camlBusy = (styleModeCaml?.step(dt) == true) or camlBusy
+                camlBusy = (brightnessCaml?.step(dt) == true) or camlBusy
+                camlBusy = (orientationLockCaml?.step(dt) == true) or camlBusy
                 camlBusy = (flashlightCaml?.step(dt) == true) or camlBusy
                 camlBusy = (ringerCaml?.step(dt) == true) or camlBusy
                 camlBusy = (lpmCaml?.step(dt) == true) or camlBusy
+                camlBusy = (timerCaml?.step(dt) == true) or camlBusy
+                camlBusy = (replayKitCaml?.step(dt) == true) or camlBusy
                 if (state.mediaPlaying) {
                     camlBusy = (spatialAudioCaml?.step(dt) == true) or camlBusy
                     camlBusy = (airplayCaml?.step(dt) == true) or camlBusy
@@ -619,15 +653,8 @@ class ControlCenterView(context: Context) : View(context) {
             drawConnectivityCard(canvas, cardConn, platterRad, a)
             drawMediaCard(canvas, cardMedia, platterRad, a)
 
-            // ── Ряд 2: Rotation Lock + StyleMode.ca (Dark Mode) + Focus Pill + Sliders ──
-            drawCircleTile(
-                canvas, btnRotation,
-                active = state.rotationLocked,
-                activeBg = Color.WHITE,
-                activeIconCol = APPLE_RED,
-                alpha = a,
-                pressed = pressedTile == TILE_ROTATION
-            ) { cx, cy, r, col -> drawRotationLockGlyph(canvas, cx, cy, r, col, a) }
+            // ── Ряд 2: OrientationLock.ca + StyleMode.ca + Focus Pill + Sliders ──
+            drawOrientationLockTile(canvas, btnRotation, a)
 
             drawStyleModeTile(canvas, btnDarkMode, a)
 
@@ -643,11 +670,7 @@ class ControlCenterView(context: Context) : View(context) {
             drawSpatialAudioTile(canvas, btnSpatial, a)
 
             // ── Ряд 4: 4 круглые кнопки из Apple ControlCenter/Bundles ──
-            drawCircleTile(
-                canvas, btnTimer,
-                active = false, activeBg = Color.WHITE, activeIconCol = Color.WHITE,
-                alpha = a, pressed = pressedTile == TILE_TIMER
-            ) { cx, cy, r, col -> drawTimerGlyph(canvas, cx, cy, r, col, a) }
+            drawTimerTile(canvas, btnTimer, a)
 
             drawCircleTile(
                 canvas, btnCalc,
@@ -661,11 +684,7 @@ class ControlCenterView(context: Context) : View(context) {
                 alpha = a, pressed = pressedTile == TILE_CAMERA
             ) { cx, cy, r, col -> drawCameraGlyph(canvas, cx, cy, r, col, a) }
 
-            drawCircleTile(
-                canvas, btnCast,
-                active = false, activeBg = Color.WHITE, activeIconCol = Color.WHITE,
-                alpha = a, pressed = pressedTile == TILE_CAST
-            ) { cx, cy, r, col -> drawScreenMirrorGlyph(canvas, cx, cy, r, col, a) }
+            drawReplayKitTile(canvas, btnCast, a)
 
             // Правый вертикальный индикатор страниц iOS 18 Control Center
             drawRightPageRail(canvas, w, cardConn.top + dp(34f), a)
@@ -989,6 +1008,77 @@ class ControlCenterView(context: Context) : View(context) {
         if (save != -1) canvas.restoreToCount(save)
     }
 
+    /** Orientation Lock — 100% нативный Apple OrientationLockModule.bundle/OrientationLock.ca! */
+    private fun drawOrientationLockTile(canvas: Canvas, r: RectF, alpha: Int) {
+        val cx = r.centerX()
+        val cy = r.centerY()
+        val rad = min(r.width(), r.height()) * 0.5f
+        val pressed = (pressedTile == TILE_ROTATION)
+        val sc = if (pressed) 0.92f else 1f
+        val save = if (pressed) canvas.save().also { canvas.scale(sc, sc, cx, cy) } else -1
+
+        if (state.rotationLocked) {
+            fillPaint.color = Color.argb((235 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+            canvas.drawCircle(cx, cy, rad, fillPaint)
+        } else {
+            drawPlatterCircle(canvas, cx, cy, rad, alpha, pressed)
+        }
+
+        val ol = orientationLockCaml
+        if (ol != null) {
+            val sz = rad * 0.96f
+            camlRect.set(cx - sz, cy - sz, cx + sz, cy + sz)
+            ol.draw(canvas, camlRect, alpha / 255f)
+        } else {
+            drawRotationLockGlyph(canvas, cx, cy, rad * 0.44f, if (state.rotationLocked) APPLE_RED else Color.WHITE, alpha)
+        }
+        if (save != -1) canvas.restoreToCount(save)
+    }
+
+    /** Timer — 100% нативный Apple TimerModule.bundle/Timer.ca! */
+    private fun drawTimerTile(canvas: Canvas, r: RectF, alpha: Int) {
+        val cx = r.centerX()
+        val cy = r.centerY()
+        val rad = min(r.width(), r.height()) * 0.5f
+        val pressed = (pressedTile == TILE_TIMER)
+        val sc = if (pressed) 0.92f else 1f
+        val save = if (pressed) canvas.save().also { canvas.scale(sc, sc, cx, cy) } else -1
+
+        drawPlatterCircle(canvas, cx, cy, rad, alpha, pressed)
+
+        val tm = timerCaml
+        if (tm != null) {
+            val sz = rad * 0.96f
+            camlRect.set(cx - sz, cy - sz, cx + sz, cy + sz)
+            tm.draw(canvas, camlRect, alpha / 255f)
+        } else {
+            drawTimerGlyph(canvas, cx, cy, rad * 0.44f, Color.WHITE, alpha)
+        }
+        if (save != -1) canvas.restoreToCount(save)
+    }
+
+    /** Screen Recording / Mirroring — 100% нативный Apple ReplayKitModule.bundle/replaykit-recording-v3.ca! */
+    private fun drawReplayKitTile(canvas: Canvas, r: RectF, alpha: Int) {
+        val cx = r.centerX()
+        val cy = r.centerY()
+        val rad = min(r.width(), r.height()) * 0.5f
+        val pressed = (pressedTile == TILE_CAST)
+        val sc = if (pressed) 0.92f else 1f
+        val save = if (pressed) canvas.save().also { canvas.scale(sc, sc, cx, cy) } else -1
+
+        drawPlatterCircle(canvas, cx, cy, rad, alpha, pressed)
+
+        val rk = replayKitCaml
+        if (rk != null) {
+            val sz = rad * 0.96f
+            camlRect.set(cx - sz, cy - sz, cx + sz, cy + sz)
+            rk.draw(canvas, camlRect, alpha / 255f)
+        } else {
+            drawScreenMirrorGlyph(canvas, cx, cy, rad * 0.44f, Color.WHITE, alpha)
+        }
+        if (save != -1) canvas.restoreToCount(save)
+    }
+
     /** Dark Mode — 100% нативный Apple AppearanceModule.bundle/StyleMode.ca! */
     private fun drawStyleModeTile(canvas: Canvas, r: RectF, alpha: Int) {
         val cx = r.centerX()
@@ -1064,7 +1154,7 @@ class ControlCenterView(context: Context) : View(context) {
 
         val rg = ringerCaml
         if (rg != null) {
-            val sz = rad * 0.88f
+            val sz = rad * 0.96f
             camlRect.set(cx - sz, cy - sz, cx + sz, cy + sz)
             rg.draw(canvas, camlRect, alpha / 255f)
         } else {
@@ -1091,9 +1181,8 @@ class ControlCenterView(context: Context) : View(context) {
 
         val lpm = lpmCaml
         if (lpm != null) {
-            val szW = rad * 0.72f
-            val szH = szW * (57f / 87f)
-            camlRect.set(cx - szW, cy - szH, cx + szW, cy + szH)
+            val sz = rad * 0.96f
+            camlRect.set(cx - sz, cy - sz, cx + sz, cy + sz)
             lpm.draw(canvas, camlRect, alpha / 255f)
         } else {
             drawMiniBattery(canvas, cx - rad * 0.46f, cy - rad * 0.24f, rad * 0.92f, rad * 0.48f, state.batteryPct, false, alpha)
@@ -1225,9 +1314,21 @@ class ControlCenterView(context: Context) : View(context) {
         if (isBrightness) {
             val bCaml = brightnessCaml
             if (bCaml != null) {
-                if (bCaml.currentState != targetState) bCaml.setState(targetState, animated = false)
-                camlRect.set(r.centerX() - glyphHalf, iconCy - glyphHalf, r.centerX() + glyphHalf, iconCy + glyphHalf)
-                bCaml.draw(canvas, camlRect, alpha / 255f)
+                val bState = brightnessStateFor(v)
+                if (bCaml.currentState != bState) {
+                    bCaml.setState(bState, animated = true)
+                    driver.start()
+                }
+                val bHalf = r.width() * 0.34f
+                camlRect.set(r.centerX() - bHalf, iconCy - bHalf, r.centerX() + bHalf, iconCy + bHalf)
+                if (iconCovered) {
+                    sliderDarkTintPaint.alpha = alpha
+                    val tSave = canvas.saveLayer(camlRect, sliderDarkTintPaint)
+                    bCaml.draw(canvas, camlRect, 1f)
+                    canvas.restoreToCount(tSave)
+                } else {
+                    bCaml.draw(canvas, camlRect, alpha / 255f)
+                }
             } else {
                 drawSunGlyph(canvas, r.centerX(), iconCy, dp(10f), if (iconCovered) Color.parseColor("#1C1C1E") else APPLE_YELLOW, alpha)
             }
