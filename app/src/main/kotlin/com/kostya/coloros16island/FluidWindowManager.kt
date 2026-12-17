@@ -545,9 +545,37 @@ class FluidWindowManager(private val context: Context) {
             if (curTop != null && curTop.type == FluidType.CALL && curTop.isIncomingCall) return@post
 
             val now = SystemClock.elapsedRealtime()
-            val exp = now + event.ttlMs.coerceAtLeast(1800L)
+            val minTtl = if (event.type == FluidType.UNLOCK) 450L else 1800L
+            val exp = now + event.ttlMs.coerceAtLeast(minTtl)
             transientStack.removeAll { it.event.key == event.key }
             transientStack.add(0, TimedTransient(event.copy(persistent = false), exp))
+            while (transientStack.size > MAX_TRANSIENT_STACK) {
+                transientStack.removeAt(transientStack.lastIndex)
+            }
+            rescheduleTransientTicker()
+            renderTopEvent(allowExpandIncoming = false)
+        }
+    }
+
+    /** Атомарный переход замка из живого состояния на экране блокировки в короткую анимацию открытия без мерцания. */
+    fun transitionUnlockToUnlocked(event: FluidEvent) {
+        main.post {
+            val cfg = FluidConfig.current
+            liveActivities.remove(event.key)
+            if (pinnedLiveKey == event.key) pinnedLiveKey = null
+            if (!cfg.enabled || !cfg.showUnlockAnim || fullscreenHidden) {
+                renderTopEvent(allowExpandIncoming = false)
+                return@post
+            }
+            val curTop = pickTopLive()
+            if (curTop != null && curTop.type == FluidType.CALL && curTop.isIncomingCall) {
+                renderTopEvent(allowExpandIncoming = false)
+                return@post
+            }
+            val now = SystemClock.elapsedRealtime()
+            val exp = now + event.ttlMs.coerceAtLeast(450L)
+            transientStack.removeAll { it.event.key == event.key }
+            transientStack.add(0, TimedTransient(event.copy(persistent = false, isUnlocked = true), exp))
             while (transientStack.size > MAX_TRANSIENT_STACK) {
                 transientStack.removeAt(transientStack.lastIndex)
             }

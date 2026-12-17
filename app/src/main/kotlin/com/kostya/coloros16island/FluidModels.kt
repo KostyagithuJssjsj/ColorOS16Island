@@ -6,6 +6,7 @@ import android.graphics.drawable.Drawable
 
 enum class FluidType(val priority: Int) {
     CALL(100),
+    UNLOCK(95),
     RECORDING(80),
     TIMER(70),
     LIVE_UPDATE(65),
@@ -15,7 +16,6 @@ enum class FluidType(val priority: Int) {
     HOTSPOT(25),
     TORCH(20),
     LOW_BATTERY(15),
-    UNLOCK(15),
     NOTIFICATION(10),
     CHARGING(10),
     RINGER(10),
@@ -69,6 +69,7 @@ data class FluidEvent(
     val isVideoCall: Boolean = false,
     val isVoiceRecording: Boolean = false,
     val isLowPowerMode: Boolean = false,
+    val isUnlocked: Boolean = false,
     val isStopwatch: Boolean = false,
     val isPaused: Boolean = false,
     // Прогресс (загрузки / Bluetooth батарея / Android 17 Live Updates)

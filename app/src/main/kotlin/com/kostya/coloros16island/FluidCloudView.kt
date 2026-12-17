@@ -89,7 +89,7 @@ class FluidCloudView(context: Context) : View(context) {
     private val showIdlePillNow: Boolean
         get() = cfg.enabled && cfg.alwaysShowIdlePill && idlePillAllowed
     private val idlePillWidth: Float
-        get() = TapasDeviceProfile.ptToPx(92f, screenW)
+        get() = TapasDeviceProfile.ptToPx(58f, screenW)
     private var active: FluidEvent? = null
     private var renderEvent: FluidEvent? = null
     private var secondary: FluidEvent? = null
@@ -196,17 +196,9 @@ class FluidCloudView(context: Context) : View(context) {
     private var caLock: AppleCamlEngine.CamlInstance? = null
     private var caFaceId: AppleCamlEngine.CamlInstance? = null
     private var lastRingerModeForCa = -1
-    private var unlockTransitionPosted = false
-    private var unlockAnimRunning = false
-    private val unlockOpenTask = Runnable {
-        caLock?.setState("Unlocked", animated = true)
-        caFaceId?.setState("success", animated = true)
-        driver.wake()
-    }
+    private var unlockOpenedForCurrent = false
     private val unlockSleepTask = Runnable {
         caLock?.setState("Sleep", animated = true)
-        unlockTransitionPosted = false
-        unlockAnimRunning = false
         driver.wake()
     }
 
@@ -294,15 +286,30 @@ class FluidCloudView(context: Context) : View(context) {
             FluidType.UNLOCK -> {
                 val lockInst = obtainCaml(caLock, ColorOSAssets.CA_LOCK, "Locked") { caLock = it }
                 val faceInst = obtainCaml(caFaceId, ColorOSAssets.CA_FACE_ID, "Faceid") { caFaceId = it }
-                if (!unlockAnimRunning) {
-                    unlockAnimRunning = true
-                    unlockTransitionPosted = true
-                    removeCallbacks(unlockOpenTask)
+                if (!ev.isUnlocked) {
+                    // На экране блокировки (ДО разблокировки): замок закрыт, Face ID сканирует
                     removeCallbacks(unlockSleepTask)
-                    lockInst?.setState("Locked", animated = false)
-                    faceInst?.setState("Faceid", animated = false)
-                    postDelayed(unlockOpenTask, 420L)
-                    postDelayed(unlockSleepTask, 1280L)
+                    if (unlockOpenedForCurrent || lockInst?.currentState != "Locked") {
+                        lockInst?.setState("Locked", animated = false)
+                    }
+                    if (unlockOpenedForCurrent || faceInst?.currentState != "Faceid") {
+                        faceInst?.setState("Faceid", animated = false)
+                    }
+                    unlockOpenedForCurrent = false
+                } else if (!unlockOpenedForCurrent) {
+                    // Момент разблокировки: сразу пружинно открываем дужку замка и подтверждаем Face ID
+                    unlockOpenedForCurrent = true
+                    removeCallbacks(unlockSleepTask)
+                    if (lockInst != null && lockInst.currentState != "Locked") {
+                        lockInst.setState("Locked", animated = false)
+                    }
+                    if (faceInst != null && faceInst.currentState != "Faceid") {
+                        faceInst.setState("Faceid", animated = false)
+                    }
+                    lockInst?.setState("Unlocked", animated = true)
+                    faceInst?.setState("success", animated = true)
+                    taptic.tap()
+                    postDelayed(unlockSleepTask, 460L)
                 }
             }
             else -> {}
@@ -1011,6 +1018,8 @@ class FluidCloudView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         removeCallbacks(longPressExpandTask)
+        removeCallbacks(unlockSleepTask)
+        unlockOpenedForCurrent = false
         driver.stop()
         stopClockTicker()
         removeTouchableInsetsListener()
@@ -1206,10 +1215,8 @@ class FluidCloudView(context: Context) : View(context) {
         if (nextMode == FluidMode.HIDDEN) {
             stopClockTicker()
             removeCallbacks(longPressExpandTask)
-            removeCallbacks(unlockOpenTask)
             removeCallbacks(unlockSleepTask)
-            unlockTransitionPosted = false
-            unlockAnimRunning = false
+            unlockOpenedForCurrent = false
             notifyVisibility(false)
             if (prevMode == FluidMode.HIDDEN && renderEvent == null && !showIdlePillNow && spAlpha.value <= 0.01f) {
                 active = null
@@ -1271,11 +1278,9 @@ class FluidCloudView(context: Context) : View(context) {
             }
         }
 
-        if (event?.type != FluidType.UNLOCK && unlockAnimRunning) {
-            removeCallbacks(unlockOpenTask)
+        if (event?.type != FluidType.UNLOCK && unlockOpenedForCurrent) {
             removeCallbacks(unlockSleepTask)
-            unlockTransitionPosted = false
-            unlockAnimRunning = false
+            unlockOpenedForCurrent = false
         }
         active = event
         renderEvent = event
@@ -1365,8 +1370,8 @@ class FluidCloudView(context: Context) : View(context) {
         // Компактные пропорции под небольшой вырез Redmi Note 12 4G (tapas, 1080x2400)
         val raw = if (hideSb) {
             when (ev?.type) {
-                FluidType.PRIVACY -> TapasDeviceProfile.ptToPx(86f, screenW)
-                FluidType.UNLOCK -> TapasDeviceProfile.ptToPx(134f, screenW)
+                FluidType.PRIVACY -> TapasDeviceProfile.ptToPx(74f, screenW)
+                FluidType.UNLOCK -> TapasDeviceProfile.ptToPx(112f, screenW)
                 FluidType.TORCH -> TapasDeviceProfile.ptToPx(146f, screenW)
                 FluidType.MEDIA -> TapasDeviceProfile.ptToPx(160f, screenW)
                 FluidType.TIMER -> TapasDeviceProfile.ptToPx(164f, screenW)
@@ -1385,8 +1390,8 @@ class FluidCloudView(context: Context) : View(context) {
             }
         } else {
             when (ev?.type) {
-                FluidType.PRIVACY -> TapasDeviceProfile.ptToPx(82f, screenW)
-                FluidType.UNLOCK -> TapasDeviceProfile.ptToPx(128f, screenW)
+                FluidType.PRIVACY -> TapasDeviceProfile.ptToPx(70f, screenW)
+                FluidType.UNLOCK -> TapasDeviceProfile.ptToPx(102f, screenW)
                 FluidType.TORCH -> TapasDeviceProfile.ptToPx(138f, screenW)
                 FluidType.MEDIA -> TapasDeviceProfile.ptToPx(148f, screenW)
                 FluidType.TIMER -> TapasDeviceProfile.ptToPx(150f, screenW)

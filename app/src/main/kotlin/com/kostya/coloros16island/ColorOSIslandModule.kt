@@ -75,6 +75,7 @@ class ColorOSIslandModule : XposedModule() {
         private const val KEY_TORCH = "torch_active"
         private const val KEY_HOTSPOT = "hotspot_active"
         private const val KEY_CALL_FALLBACK = "call_telephony_fallback"
+        private const val KEY_UNLOCK = "ios_unlock_anim"
         private val TIME_PATTERN = Regex("\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b")
         // Жёсткая гарантия единственного экземпляра острова на весь процесс com.android.systemui
         private val globalBooted = AtomicBoolean(false)
@@ -119,10 +120,14 @@ class ColorOSIslandModule : XposedModule() {
     private var privacyMicActive = false
     private var demoPrivacyClearTask: Runnable? = null
     private var telephonyFallbackTask: Runnable? = null
+    private var keyguardShowingNow = false
+    private var unlockCompletedThisWake = false
+    private var demoUnlockTask: Runnable? = null
 
     // Плавное скрытие ВСЕХ значков статус-бара пока активен остров (0 перекрытий)
     private val primaryStatusBarViews = WeakHashMap<View, ViewTreeObserver.OnPreDrawListener?>()
     private val fallbackStatusBarViews = WeakHashMap<View, ViewTreeObserver.OnPreDrawListener?>()
+    private val guardedCutoutSpacers = WeakHashMap<View, View.OnLayoutChangeListener>()
     private var sbTargetHidden = false
     private var currentSbAlpha = 1f
     private var sbAnimator: ValueAnimator? = null
@@ -313,6 +318,8 @@ class ColorOSIslandModule : XposedModule() {
             .onFailure { Log.w(TAG, "installActivityStarterHook failed: ${it.message}") }
         runCatching { installStatusBarHiderHooks(loader) }
             .onFailure { Log.w(TAG, "installStatusBarHiderHooks failed: ${it.message}") }
+        runCatching { installKeyguardUnlockHooks(loader) }
+            .onFailure { Log.w(TAG, "installKeyguardUnlockHooks failed: ${it.message}") }
         runCatching { installNotificationHooks(loader) }
             .onFailure { Log.e(TAG, "installNotificationHooks failed", it) }
         runCatching { installHeadsUpSuppressor(loader) }
@@ -1871,6 +1878,7 @@ class ColorOSIslandModule : XposedModule() {
                 }
             }
         }
+        applyCutoutSpacerPadding(root)
     }
 
     private fun hookStatusBarViewClass(loader: ClassLoader, className: String, isFallback: Boolean): Int {
@@ -1917,9 +1925,84 @@ class ColorOSIslandModule : XposedModule() {
                 runCatching { fb.alpha = 1f }
             }
         }
+        if (!isFallback) {
+            applyCutoutSpacerPadding(view)
+        }
         if (sbTargetHidden || sbAnimator?.isRunning == true) {
             ensurePreDrawGuard(view, map)
             runCatching { view.alpha = currentSbAlpha }
+        }
+    }
+
+    private fun desiredCutoutSpacerWidthPx(view: View): Int {
+        val cfg = FluidConfig.current
+        if (!cfg.enabled || !cfg.alwaysShowIdlePill) return 0
+        val screenW = runCatching { view.resources.displayMetrics.widthPixels }.getOrDefault(1080).coerceAtLeast(720)
+        return TapasDeviceProfile.ptToPx(64f, screenW).toInt()
+    }
+
+    private fun enforceCutoutSpacerWidth(spacer: View, targetW: Int) {
+        runCatching {
+            if (targetW <= 0) {
+                if (spacer.minimumWidth != 0) {
+                    spacer.minimumWidth = 0
+                    spacer.requestLayout()
+                }
+                return
+            }
+            var changed = false
+            if (spacer.minimumWidth != targetW) {
+                spacer.minimumWidth = targetW
+                changed = true
+            }
+            val lp = spacer.layoutParams
+            if (lp != null && lp.width >= 0 && lp.width < targetW) {
+                lp.width = targetW
+                spacer.layoutParams = lp
+                changed = true
+            }
+            if (changed) {
+                spacer.requestLayout()
+            }
+        }
+    }
+
+    private fun applyCutoutSpacerPadding(root: View) {
+        val res = root.resources ?: return
+        val pkg = root.context?.packageName ?: SYSTEMUI_PKG
+        val targetW = desiredCutoutSpacerWidthPx(root)
+        val spacerIds = listOf(
+            "cutout_space_view",
+            "status_bar_cutout_space",
+            "center_space",
+            "shade_header_cutout_space",
+            "cutout_space"
+        )
+        for (idName in spacerIds) {
+            val id = runCatching { res.getIdentifier(idName, "id", pkg) }.getOrDefault(0)
+            if (id == 0) continue
+            val sp = runCatching { root.findViewById<View>(id) }.getOrNull() ?: continue
+            if (sp === root) continue
+            enforceCutoutSpacerWidth(sp, targetW)
+            if (!guardedCutoutSpacers.containsKey(sp)) {
+                val listener = View.OnLayoutChangeListener { v, left, _, right, _, _, _, _, _ ->
+                    val want = desiredCutoutSpacerWidthPx(v)
+                    if (want > 0 && (right - left) in 1 until want) {
+                        v.post { enforceCutoutSpacerWidth(v, desiredCutoutSpacerWidthPx(v)) }
+                    }
+                }
+                sp.addOnLayoutChangeListener(listener)
+                guardedCutoutSpacers[sp] = listener
+            }
+        }
+    }
+
+    private fun refreshAllCutoutSpacers() {
+        for (v in primaryStatusBarViews.keys.toList()) {
+            applyCutoutSpacerPadding(v)
+        }
+        for (sp in guardedCutoutSpacers.keys.toList()) {
+            enforceCutoutSpacerWidth(sp, desiredCutoutSpacerWidthPx(sp))
         }
     }
 
@@ -2110,11 +2193,232 @@ class ColorOSIslandModule : XposedModule() {
         windowMgr?.setPrivacyIndicators(camActive, privacyMicActive)
     }
 
+    // ── 5.5. Ранние хуки экрана блокировки (замок ДО разблокировки + открытие в момент анлока) ──
+    private fun installKeyguardUnlockHooks(loader: ClassLoader) {
+        var hooked = 0
+
+        // 1) BiometricUnlockController: отпечаток / Face ID срабатывают ДО скрытия экрана блокировки
+        val bioCls = runCatching {
+            loader.loadClass("com.android.systemui.statusbar.phone.BiometricUnlockController")
+        }.getOrNull()
+        if (bioCls != null) {
+            for (m in bioCls.declaredMethods) {
+                when (m.name) {
+                    "startWakeAndUnlock" -> runCatching {
+                        m.isAccessible = true
+                        hook(m).intercept { chain ->
+                            val arg0 = chain.args.getOrNull(0)
+                            val isUnlockMode = when (arg0) {
+                                is Int -> arg0 == 1 || arg0 == 2 || arg0 == 5 || arg0 == 6 || arg0 == 7 || arg0 == 8
+                                else -> true
+                            }
+                            if (isUnlockMode) {
+                                main.post { triggerUnlockSuccess() }
+                            }
+                            chain.proceed()
+                        }
+                        hooked++
+                    }
+                    "onBiometricAuthenticated" -> runCatching {
+                        m.isAccessible = true
+                        hook(m).intercept { chain ->
+                            main.post { triggerUnlockSuccess() }
+                            chain.proceed()
+                        }
+                        hooked++
+                    }
+                }
+            }
+        }
+
+        // 2) KeyguardUpdateMonitor: дополнительная страховка для биометрии AOSP/Pixel 14–16
+        val kumCls = runCatching {
+            loader.loadClass("com.android.keyguard.KeyguardUpdateMonitor")
+        }.getOrNull()
+        if (kumCls != null) {
+            for (m in kumCls.declaredMethods) {
+                if (m.name == "onBiometricAuthenticated") {
+                    runCatching {
+                        m.isAccessible = true
+                        hook(m).intercept { chain ->
+                            main.post { triggerUnlockSuccess() }
+                            chain.proceed()
+                        }
+                        hooked++
+                    }
+                }
+            }
+        }
+
+        // 3) KeyguardViewMediator: PIN / графический ключ / свайп (вызывается ДО выхода с локскрина)
+        val mediatorCls = runCatching {
+            loader.loadClass("com.android.systemui.keyguard.KeyguardViewMediator")
+        }.getOrNull()
+        if (mediatorCls != null) {
+            for (m in mediatorCls.declaredMethods) {
+                when (m.name) {
+                    "keyguardDone", "tryKeyguardDone" -> runCatching {
+                        m.isAccessible = true
+                        hook(m).intercept { chain ->
+                            val arg0 = chain.args.getOrNull(0)
+                            if (arg0 !is Boolean || arg0) {
+                                main.post { triggerUnlockSuccess() }
+                            }
+                            chain.proceed()
+                        }
+                        hooked++
+                    }
+                    "startKeyguardExitAnimation", "handleStartKeyguardExitAnimation" -> runCatching {
+                        m.isAccessible = true
+                        hook(m).intercept { chain ->
+                            main.post { triggerUnlockSuccess() }
+                            chain.proceed()
+                        }
+                        hooked++
+                    }
+                }
+            }
+        }
+
+        // 4) KeyguardStateControllerImpl: точное отслеживание показа/скрытия экрана блокировки
+        val kscCls = runCatching {
+            loader.loadClass("com.android.systemui.statusbar.policy.KeyguardStateControllerImpl")
+        }.getOrNull()
+        if (kscCls != null) {
+            for (m in kscCls.declaredMethods) {
+                when (m.name) {
+                    "notifyKeyguardGoingAway" -> runCatching {
+                        m.isAccessible = true
+                        hook(m).intercept { chain ->
+                            val goingAway = chain.args.getOrNull(0) as? Boolean ?: true
+                            if (goingAway) {
+                                main.post { triggerUnlockSuccess() }
+                            }
+                            chain.proceed()
+                        }
+                        hooked++
+                    }
+                    "notifyKeyguardState" -> {
+                        if (m.parameterTypes.size >= 2 &&
+                            m.parameterTypes[0] == Boolean::class.javaPrimitiveType &&
+                            m.parameterTypes[1] == Boolean::class.javaPrimitiveType
+                        ) {
+                            runCatching {
+                                m.isAccessible = true
+                                hook(m).intercept { chain ->
+                                    val showing = chain.args.getOrNull(0) as? Boolean ?: false
+                                    val occluded = chain.args.getOrNull(1) as? Boolean ?: false
+                                    val res = chain.proceed()
+                                    main.post { handleKeyguardStateChanged(showing, occluded) }
+                                    res
+                                }
+                                hooked++
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5) StatusBarKeyguardViewManager: show / pre-hide / hide
+        val sbkvmCls = runCatching {
+            loader.loadClass("com.android.systemui.statusbar.phone.StatusBarKeyguardViewManager")
+        }.getOrNull()
+        if (sbkvmCls != null) {
+            for (m in sbkvmCls.declaredMethods) {
+                when (m.name) {
+                    "show" -> runCatching {
+                        m.isAccessible = true
+                        hook(m).intercept { chain ->
+                            val res = chain.proceed()
+                            main.post { handleKeyguardStateChanged(showing = true, occluded = false) }
+                            res
+                        }
+                        hooked++
+                    }
+                    "hide", "startPreHideAnimation", "onKeyguardFadingAway" -> runCatching {
+                        m.isAccessible = true
+                        hook(m).intercept { chain ->
+                            main.post { triggerUnlockSuccess() }
+                            chain.proceed()
+                        }
+                        hooked++
+                    }
+                }
+            }
+        }
+
+        Log.i(TAG, "Keyguard pre-unlock hooks attached: $hooked")
+    }
+
+    private fun handleKeyguardStateChanged(showing: Boolean, occluded: Boolean) {
+        val wasShowing = keyguardShowingNow
+        keyguardShowingNow = showing
+        windowMgr?.setKeyguardLocked(showing)
+        if (showing && !occluded) {
+            unlockCompletedThisWake = false
+            if (screenOn) {
+                showLockscreenLockedCapsule()
+            }
+        } else if (showing && occluded) {
+            windowMgr?.removeByKey(KEY_UNLOCK)
+        } else if (!showing) {
+            if (wasShowing && !unlockCompletedThisWake) {
+                triggerUnlockSuccess()
+            }
+        }
+    }
+
+    private fun showLockscreenLockedCapsule() {
+        val cfg = FluidConfig.current
+        if (!cfg.enabled || !cfg.showUnlockAnim || !cfg.showOnLockscreen) return
+        if (!screenOn || unlockCompletedThisWake) return
+        windowMgr?.upsertLive(
+            FluidEvent(
+                key = KEY_UNLOCK,
+                type = FluidType.UNLOCK,
+                title = "Заблокировано",
+                accentColor = ColorOSAssets.COLOR_SUPERVOOC,
+                persistent = true,
+                isUnlocked = false
+            )
+        )
+    }
+
+    private fun triggerUnlockSuccess(ttlMs: Long = 680L) {
+        val cfg = FluidConfig.current
+        if (!cfg.enabled || !cfg.showUnlockAnim) {
+            windowMgr?.removeByKey(KEY_UNLOCK)
+            return
+        }
+        if (unlockCompletedThisWake) return
+        unlockCompletedThisWake = true
+        keyguardShowingNow = false
+        windowMgr?.setKeyguardLocked(false)
+        windowMgr?.transitionUnlockToUnlocked(
+            FluidEvent(
+                key = KEY_UNLOCK,
+                type = FluidType.UNLOCK,
+                title = "Разблокировано",
+                accentColor = ColorOSAssets.COLOR_SUPERVOOC,
+                persistent = false,
+                isUnlocked = true,
+                ttlMs = ttlMs
+            )
+        )
+    }
+
     private fun syncKeyguardState(ctx: Context) {
         val locked = runCatching {
             ctx.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
         }.getOrDefault(false)
+        keyguardShowingNow = locked
         windowMgr?.setKeyguardLocked(locked)
+        if (locked && screenOn && !unlockCompletedThisWake) {
+            showLockscreenLockedCapsule()
+        } else if (!locked && windowMgr?.hasLiveKey(KEY_UNLOCK) == true) {
+            windowMgr?.removeByKey(KEY_UNLOCK)
+        }
     }
 
     // ── 6. Зарядка SuperVOOC, Звук, Bluetooth, Резервный детектор звонков ────
@@ -2203,6 +2507,8 @@ class ColorOSIslandModule : XposedModule() {
                         }
                         Intent.ACTION_SCREEN_OFF -> {
                             screenOn = false
+                            unlockCompletedThisWake = false
+                            windowMgr?.removeByKey(KEY_UNLOCK)
                             controlCenterMgr?.closePanel()
                             syncKeyguardState(ctx)
                             syncAudioSpectrumState()
@@ -2214,10 +2520,15 @@ class ColorOSIslandModule : XposedModule() {
                         }
                         Intent.ACTION_USER_PRESENT -> {
                             screenOn = true
+                            keyguardShowingNow = false
                             windowMgr?.setKeyguardLocked(false)
                             syncAudioSpectrumState()
-                            if (FluidConfig.current.enabled && FluidConfig.current.showUnlockAnim) {
-                                showUnlockCapsule()
+                            if (!unlockCompletedThisWake && windowMgr?.hasLiveKey(KEY_UNLOCK) == true) {
+                                // Завершаем уже показанный на экране блокировки замок, если ранний хук не успел
+                                triggerUnlockSuccess(ttlMs = 520L)
+                            } else {
+                                // Анимация уже отыграла ДО разблокировки — не запускаем её повторно после выхода на рабочий стол
+                                windowMgr?.removeByKey(KEY_UNLOCK)
                             }
                         }
                         TelephonyManager.ACTION_PHONE_STATE_CHANGED -> {
@@ -2227,6 +2538,7 @@ class ColorOSIslandModule : XposedModule() {
                             val cfg = FluidConfig.reload(ctx)
                             windowMgr?.applyConfig(cfg)
                             controlCenterMgr?.applyConfig(cfg)
+                            refreshAllCutoutSpacers()
                             syncKeyguardState(ctx)
                             publishPrivacyState()
                             if (!cfg.alwaysShowOnAudio && isAudioFallbackMedia) {
@@ -2415,16 +2727,34 @@ class ColorOSIslandModule : XposedModule() {
         )
     }
 
-    private fun showUnlockCapsule() {
-        windowMgr?.showTransient(
+    private fun showUnlockDemoSequence() {
+        demoUnlockTask?.let { main.removeCallbacks(it) }
+        windowMgr?.upsertLive(
             FluidEvent(
-                key = "ios_unlock_anim",
+                key = KEY_UNLOCK,
                 type = FluidType.UNLOCK,
-                title = "Разблокировано",
+                title = "Заблокировано",
                 accentColor = ColorOSAssets.COLOR_SUPERVOOC,
-                ttlMs = 1550L
+                persistent = true,
+                isUnlocked = false
             )
         )
+        val task = Runnable {
+            demoUnlockTask = null
+            windowMgr?.transitionUnlockToUnlocked(
+                FluidEvent(
+                    key = KEY_UNLOCK,
+                    type = FluidType.UNLOCK,
+                    title = "Разблокировано",
+                    accentColor = ColorOSAssets.COLOR_SUPERVOOC,
+                    persistent = false,
+                    isUnlocked = true,
+                    ttlMs = 720L
+                )
+            )
+        }
+        demoUnlockTask = task
+        main.postDelayed(task, 650L)
     }
 
     private fun refreshChargingWattsIfVisible(ctx: Context, batteryIntent: Intent?) {
@@ -2568,7 +2898,7 @@ class ColorOSIslandModule : XposedModule() {
             }
             "charge" -> showChargingCapsule(ctx)
             "low_battery" -> showLowBatteryCapsule(ctx, 18)
-            "unlock" -> showUnlockCapsule()
+            "unlock" -> showUnlockDemoSequence()
             "ringer" -> {
                 val nextMode = if (lastRingerMode == AudioManager.RINGER_MODE_SILENT) {
                     AudioManager.RINGER_MODE_NORMAL
@@ -2691,6 +3021,8 @@ class ColorOSIslandModule : XposedModule() {
             "clear" -> {
                 demoPrivacyClearTask?.let { main.removeCallbacks(it) }
                 demoPrivacyClearTask = null
+                demoUnlockTask?.let { main.removeCallbacks(it) }
+                demoUnlockTask = null
                 windowMgr?.setPrivacyIndicators(cameraActive = false, micActive = false)
                 controlCenterMgr?.closePanel()
                 clearMedia()
