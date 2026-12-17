@@ -16,6 +16,10 @@ import kotlin.math.sqrt
  * Оптимизированный анализатор аудиоспектра (Visualizer session 0 = глобальный аудиовыход).
  * Zero-allocation на горячем пути: без copyOf(), без Math.hypot(), без частых Binder IPC
  * на главном потоке SystemUI.
+ *
+ * Во время VoIP/телефонных звонков (MODE_IN_COMMUNICATION / MODE_IN_CALL) реальный
+ * Visualizer(0) автоматически отключается, чтобы не создавать xrun/треск в AudioFlinger
+ * и r_submix при записи экрана с захватом голоса (Discord и т.п.).
  */
 class AudioSpectrumEngine(
     private val context: Context,
@@ -58,9 +62,11 @@ class AudioSpectrumEngine(
     private var lastBeatMs = 0L
     private var lastSparkMs = 0L
 
-    // Кэширование Binder-запроса audioManager.isMusicActive (раз в 750 мс вместо 22 раз/сек!)
+    // Кэширование Binder-запросов audioManager (раз в 750 мс вместо 22 раз/сек!)
     private var lastAudibleCheckMs = 0L
     private var cachedAudible = false
+    private var cachedInVoiceCall = false
+    private var detachedForVoiceCall = false
 
     // Один переиспользуемый Runnable вместо аллокации лямбды на каждый FFT-кадр
     private val dispatchRunnable = Runnable {
@@ -85,7 +91,7 @@ class AudioSpectrumEngine(
         onFrame(dispatchBands, e, b, s)
     }
 
-    // Состояние фоллбэка (используется ТОЛЬКО при аппаратном offload / недоступности Visualizer)
+    // Состояние фоллбэка (используется при аппаратном offload, VoIP-звонке или недоступности Visualizer)
     private var fallbackPhase = 0f
     private var fallbackNextBeatAt = 0L
     private var fallbackRunning = false
@@ -96,6 +102,19 @@ class AudioSpectrumEngine(
                 return
             }
             val now = SystemClock.elapsedRealtime()
+            refreshAudioStateIfNeeded(now)
+
+            if (cachedInVoiceCall) {
+                if (realVisualizerAttached) {
+                    Log.i(TAG, "AudioSpectrumEngine: voice call active, detaching Visualizer(0) to avoid AudioFlinger/r_submix crackle")
+                    releaseVisualizer()
+                }
+                detachedForVoiceCall = true
+            } else if (detachedForVoiceCall && !realVisualizerAttached && !demoPreview) {
+                detachedForVoiceCall = false
+                attachVisualizer()
+            }
+
             val hasFreshRealFft = realVisualizerAttached && (now - lastRealFftMs) < REAL_FFT_STALE_MS
             if (!hasFreshRealFft) {
                 emitOrganicFallbackFrame(now)
@@ -115,7 +134,14 @@ class AudioSpectrumEngine(
         active = enabled
         if (enabled) {
             lastAudibleCheckMs = 0L
-            attachVisualizer()
+            refreshAudioStateIfNeeded(SystemClock.elapsedRealtime())
+            if (!cachedInVoiceCall && !demoPreview) {
+                detachedForVoiceCall = false
+                attachVisualizer()
+            } else {
+                detachedForVoiceCall = cachedInVoiceCall
+                releaseVisualizer()
+            }
             startFallbackMonitor()
         } else {
             stopFallbackMonitor()
@@ -131,8 +157,25 @@ class AudioSpectrumEngine(
         setActive(false)
     }
 
+    private fun refreshAudioStateIfNeeded(now: Long) {
+        if (now - lastAudibleCheckMs < AUDIBLE_POLL_INTERVAL_MS && lastAudibleCheckMs != 0L) return
+        lastAudibleCheckMs = now
+        val mode = runCatching { audioManager?.mode ?: AudioManager.MODE_NORMAL }
+            .getOrDefault(AudioManager.MODE_NORMAL)
+        cachedInVoiceCall = (mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_IN_CALL)
+        cachedAudible = if (demoPreview || cachedInVoiceCall) {
+            true
+        } else {
+            runCatching { audioManager?.isMusicActive == true }.getOrDefault(false)
+        }
+    }
+
     private fun attachVisualizer() {
         releaseVisualizer()
+        if (cachedInVoiceCall) {
+            Log.i(TAG, "AudioSpectrumEngine: skipping Visualizer(0) during voice call")
+            return
+        }
         var created: Visualizer? = null
         val ok = runCatching {
             val v = Visualizer(0)
@@ -278,12 +321,7 @@ class AudioSpectrumEngine(
     }
 
     private fun emitOrganicFallbackFrame(now: Long) {
-        if (demoPreview) {
-            cachedAudible = true
-        } else if (now - lastAudibleCheckMs >= AUDIBLE_POLL_INTERVAL_MS) {
-            lastAudibleCheckMs = now
-            cachedAudible = runCatching { audioManager?.isMusicActive == true }.getOrDefault(false)
-        }
+        refreshAudioStateIfNeeded(now)
 
         if (!cachedAudible) {
             for (i in fallbackBands.indices) fallbackBands[i] *= 0.65f
