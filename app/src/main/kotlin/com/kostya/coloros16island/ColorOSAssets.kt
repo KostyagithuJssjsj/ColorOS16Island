@@ -211,6 +211,24 @@ object ColorOSAssets {
         val b = (Color.blue(accent) * 0.28f).toInt().coerceIn(12, 76)
         return Color.rgb(r, g, b)
     }
+
+    /**
+     * Загружает оригинальный векторный Drawable из Samsung One UI 8 SystemUI (API 36),
+     * упакованный в res/drawable/oneui8_ic_*.xml нашего модуля.
+     */
+    fun getOneUi8Icon(resName: String, fallbackContext: Context): android.graphics.drawable.Drawable? {
+        oneUiDrawableCache[resName]?.let { return it }
+        val ctx = moduleContext ?: run {
+            loadFromModule(fallbackContext)
+            moduleContext
+        } ?: return null
+        return runCatching {
+            val res = ctx.resources
+            val id = res.getIdentifier(resName, "drawable", MODULE_PKG)
+            if (id == 0) return null
+            res.getDrawable(id, ctx.theme)?.mutate()?.also { oneUiDrawableCache[resName] = it }
+        }.getOrNull()
+    }
 }
 
 data class FluidConfig(
@@ -314,22 +332,5 @@ data class FluidConfig(
         }
     }
 
-    /**
-     * Загружает оригинальный векторный Drawable из Samsung One UI 8 SystemUI (API 36),
-     * упакованный в res/drawable/oneui8_ic_*.xml нашего модуля.
-     */
-    fun getOneUi8Icon(resName: String, fallbackContext: Context): android.graphics.drawable.Drawable? {
-        oneUiDrawableCache[resName]?.let { return it }
-        val ctx = moduleContext ?: run {
-            loadFromModule(fallbackContext)
-            moduleContext
-        } ?: return null
-        return runCatching {
-            val res = ctx.resources
-            val id = res.getIdentifier(resName, "drawable", MODULE_PKG)
-            if (id == 0) return null
-            res.getDrawable(id, ctx.theme)?.mutate()?.also { oneUiDrawableCache[resName] = it }
-        }.getOrNull()
-    }
 
 }
