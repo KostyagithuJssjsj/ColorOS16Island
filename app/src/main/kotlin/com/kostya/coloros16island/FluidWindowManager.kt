@@ -46,6 +46,9 @@ class FluidWindowManager(private val context: Context) {
     private var params: WindowManager.LayoutParams? = null
     private var attached = false
     private var fullscreenHidden = false
+    private var keyguardLocked = false
+    private var privacyCamActive = false
+    private var privacyMicActive = false
     private var pendingFullscreenTask: Runnable? = null
     private var lastReportedVisible = false
 
@@ -277,9 +280,16 @@ class FluidWindowManager(private val context: Context) {
         val incomingCall = stack.firstOrNull { it.type == FluidType.CALL && it.isIncomingCall }
         val playingAudio = stack.firstOrNull { it.type == FluidType.MEDIA && it.isPlaying }
 
+        val cfg = FluidConfig.current
+        if (keyguardLocked && !cfg.showOnLockscreen) {
+            view.setStackState(null, emptyList(), 0, 0)
+            view.bind(null)
+            return
+        }
+
         // Если включено «Всегда при любом звуке» — не прячем остров даже в полноэкранном YouTube/видео!
         val keepInFullscreen = incomingCall != null ||
-            (FluidConfig.current.alwaysShowOnAudio && playingAudio != null)
+            (cfg.alwaysShowOnAudio && playingAudio != null)
         if (fullscreenHidden && !keepInFullscreen) {
             view.setStackState(null, emptyList(), 0, 0)
             view.bind(null)
@@ -427,6 +437,53 @@ class FluidWindowManager(private val context: Context) {
         FluidType.CHARGING -> cfg.showCharging
         FluidType.RINGER -> cfg.showRinger
         FluidType.BLUETOOTH -> cfg.showBluetooth
+        FluidType.PRIVACY -> cfg.showPrivacyDots
+    }
+
+    fun setKeyguardLocked(locked: Boolean) {
+        main.post {
+            if (keyguardLocked == locked) return@post
+            keyguardLocked = locked
+            renderTopEvent(allowExpandIncoming = false)
+        }
+    }
+
+    fun setPrivacyIndicators(cameraActive: Boolean, micActive: Boolean) {
+        main.post {
+            privacyCamActive = cameraActive
+            privacyMicActive = micActive
+            view.setPrivacyIndicators(cameraActive, micActive)
+            val cfg = FluidConfig.current
+            if (cfg.enabled && cfg.showPrivacyDots && (cameraActive || micActive)) {
+                val title = when {
+                    cameraActive && micActive -> "Камера и микрофон"
+                    cameraActive -> "Камера активна"
+                    else -> "Микрофон активен"
+                }
+                val accent = if (cameraActive) ColorOSAssets.COLOR_PRIVACY_CAMERA else ColorOSAssets.COLOR_PRIVACY_MIC
+                val badge = when {
+                    cameraActive && micActive -> "CAM+MIC"
+                    cameraActive -> "CAM"
+                    else -> "MIC"
+                }
+                val ev = FluidEvent(
+                    key = "ios_privacy_indicator",
+                    type = FluidType.PRIVACY,
+                    title = title,
+                    subtitle = "Используется в реальном времени",
+                    badge = badge,
+                    accentColor = accent,
+                    persistent = true
+                )
+                liveActivities[ev.key] = ev
+                renderTopEvent(allowExpandIncoming = false)
+            } else {
+                if (liveActivities.remove("ios_privacy_indicator") != null) {
+                    if (pinnedLiveKey == "ios_privacy_indicator") pinnedLiveKey = null
+                    renderTopEvent(allowExpandIncoming = false)
+                }
+            }
+        }
     }
 
     fun setFullscreenHidden(hidden: Boolean) {

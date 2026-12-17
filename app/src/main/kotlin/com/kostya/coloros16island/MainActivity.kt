@@ -70,6 +70,9 @@ class MainActivity : Activity() {
         val swCard = makeCard()
         addSwitch(swCard, "Включить Fluid Cloud 17", cfg.enabled) { putGlobal(FluidConfig.KEY_ENABLED, if (it) 1 else 0) }
         addSwitch(swCard, "Liquid Acrylic (стекло, желе и блики)", cfg.liquidGlass) { putGlobal(FluidConfig.KEY_LIQUID_GLASS, if (it) 1 else 0) }
+        addSwitch(swCard, "Taptic Engine (тактика iOS)", cfg.tapticHaptics) { putGlobal(FluidConfig.KEY_TAPTIC, if (it) 1 else 0) }
+        addSwitch(swCard, "Индикаторы камеры и микрофона (iOS)", cfg.showPrivacyDots) { putGlobal(FluidConfig.KEY_PRIVACY_DOTS, if (it) 1 else 0) }
+        addSwitch(swCard, "Работа на экране блокировки", cfg.showOnLockscreen) { putGlobal(FluidConfig.KEY_LOCKSCREEN, if (it) 1 else 0) }
         addSwitch(swCard, "Android 17 Live Updates и точка доступа", cfg.showLiveUpdates) { putGlobal(FluidConfig.KEY_LIVE_UPDATES, if (it) 1 else 0) }
         addSwitch(swCard, "Скрывать ВСЕ значки статус-бара", cfg.hideStatusBarIcons) { putGlobal(FluidConfig.KEY_HIDE_SB_ICONS, if (it) 1 else 0) }
         addSwitch(swCard, "Длинные ч/б кометы X под музыку", cfg.showMusicFireworks) { putGlobal(FluidConfig.KEY_MUSIC_FIREWORKS, if (it) 1 else 0) }
@@ -91,37 +94,42 @@ class MainActivity : Activity() {
         val testCard = makeCard()
 
         testCard.addView(makeRow(
-            makeChip("🚀 Live Update (A17)") { sendTest("live_update") },
-            makeChip("📡 Точка доступа") { sendTest("hotspot") }
+            makeChip("🟢 Камера / Мик (iOS)") { sendTest("privacy") },
+            makeChip("🚀 Live Update (A17)") { sendTest("live_update") }
         ))
         testCard.addView(makeRow(
+            makeChip("📡 Точка доступа") { sendTest("hotspot") },
             makeChip("💧 Капля (2 прил.)") { sendTest("stack") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
             makeChip("📞 Звонок") { sendTest("call") },
-            topPad = true
-        ))
-        testCard.addView(makeRow(
             makeChip("⏱ Таймер") { sendTest("timer") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
             makeChip("⏲ Секундомер") { sendTest("stopwatch") },
-            topPad = true
-        ))
-        testCard.addView(makeRow(
             makeChip("⏺ Запись") { sendTest("record") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
             makeChip("♪ Плеер 2.0") { sendTest("media") },
-            topPad = true
-        ))
-        testCard.addView(makeRow(
             makeChip("💬 Уведомление") { sendTest("notif") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
             makeChip("⚡ Зарядка") { sendTest("charge") },
-            topPad = true
-        ))
-        testCard.addView(makeRow(
             makeChip("🎧 Bluetooth") { sendTest("bt") },
-            makeChip("🔔 Звук") { sendTest("ringer") },
             topPad = true
         ))
         testCard.addView(makeRow(
+            makeChip("🔔 Звук") { sendTest("ringer") },
             makeChip("Скрыть Остров") { sendTest("clear") },
+            topPad = true
+        ))
+        testCard.addView(makeRow(
             makeChip("↻ SystemUI (Root)") { restartSystemUiRoot() },
+            makeChip("🔦 Фонарик") { sendTest("torch") },
             topPad = true
         ))
         root.addView(testCard)

@@ -5,6 +5,7 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Application
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Person
@@ -26,6 +27,7 @@ import android.hardware.camera2.CameraManager
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
+import android.media.AudioRecordingConfiguration
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSession
@@ -108,6 +110,10 @@ class ColorOSIslandModule : XposedModule() {
     private var lastBtToastMs = 0L
     private var lastBtAddr: String? = null
     private var torchCameraId: String? = null
+    private var torchEnabledNow = false
+    private val activeCameraIds = HashSet<String>()
+    private var privacyMicActive = false
+    private var demoPrivacyClearTask: Runnable? = null
     private var telephonyFallbackTask: Runnable? = null
 
     // Плавное скрытие ВСЕХ значков статус-бара пока активен остров (0 перекрытий)
@@ -251,10 +257,13 @@ class ColorOSIslandModule : XposedModule() {
             .onFailure { Log.e(TAG, "installFullscreenHook failed", it) }
         runCatching { installTorchWatcher(app) }
             .onFailure { Log.w(TAG, "installTorchWatcher failed: ${it.message}") }
+        runCatching { installPrivacyWatcher(app) }
+            .onFailure { Log.w(TAG, "installPrivacyWatcher failed: ${it.message}") }
         runCatching { registerReceivers(app) }
             .onFailure { Log.e(TAG, "registerReceivers failed", it) }
+        syncKeyguardState(app)
 
-        Log.i(TAG, "FluidCloud16 v5.0 booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx}, fireworks=${FluidConfig.current.showMusicFireworks}, alwaysAudio=${FluidConfig.current.alwaysShowOnAudio})")
+        Log.i(TAG, "FluidCloud16 v6.1 iOS-Core booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx}, taptic=${FluidConfig.current.tapticHaptics}, privacy=${FluidConfig.current.showPrivacyDots}, lockscreen=${FluidConfig.current.showOnLockscreen})")
     }
 
     private fun dispatchGlobalMediaKey(ctx: Context, keyCode: Int) {
@@ -1924,6 +1933,8 @@ class ColorOSIslandModule : XposedModule() {
             override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
                 if (enabled) {
                     torchCameraId = cameraId
+                    torchEnabledNow = true
+                    publishPrivacyState()
                     if (!FluidConfig.current.enabled || !FluidConfig.current.showTorch) return
                     windowMgr?.upsertLive(
                         FluidEvent(
@@ -1945,12 +1956,63 @@ class ColorOSIslandModule : XposedModule() {
                     )
                 } else {
                     if (torchCameraId == cameraId || torchCameraId == null) {
+                        torchEnabledNow = false
+                        publishPrivacyState()
                         windowMgr?.removeByKey(KEY_TORCH)
                     }
                 }
             }
         }, main)
         Log.i(TAG, "TorchCallback attached")
+    }
+
+    // ── 5б. iOS Dynamic Island индикаторы приватности (Камера + Микрофон) ────
+    private fun installPrivacyWatcher(ctx: Context) {
+        val cm = ctx.getSystemService(CameraManager::class.java)
+        if (cm != null) {
+            cm.registerAvailabilityCallback(object : CameraManager.AvailabilityCallback() {
+                override fun onCameraUnavailable(cameraId: String) {
+                    if (activeCameraIds.add(cameraId)) {
+                        publishPrivacyState()
+                    }
+                }
+                override fun onCameraAvailable(cameraId: String) {
+                    if (activeCameraIds.remove(cameraId)) {
+                        publishPrivacyState()
+                    }
+                }
+            }, main)
+        }
+
+        val am = ctx.getSystemService(AudioManager::class.java)
+        if (am != null) {
+            runCatching {
+                privacyMicActive = am.activeRecordingConfigurations.isNotEmpty()
+                publishPrivacyState()
+            }
+            am.registerAudioRecordingCallback(object : AudioManager.AudioRecordingCallback() {
+                override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
+                    val activeNow = !configs.isNullOrEmpty()
+                    if (privacyMicActive != activeNow) {
+                        privacyMicActive = activeNow
+                        publishPrivacyState()
+                    }
+                }
+            }, main)
+        }
+        Log.i(TAG, "iOS PrivacyWatcher (Camera + Mic) attached")
+    }
+
+    private fun publishPrivacyState() {
+        val camActive = activeCameraIds.any { id -> !(torchEnabledNow && id == torchCameraId) }
+        windowMgr?.setPrivacyIndicators(camActive, privacyMicActive)
+    }
+
+    private fun syncKeyguardState(ctx: Context) {
+        val locked = runCatching {
+            ctx.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+        }.getOrDefault(false)
+        windowMgr?.setKeyguardLocked(locked)
     }
 
     // ── 6. Зарядка SuperVOOC, Звук, Bluetooth, Резервный детектор звонков ────
@@ -2024,10 +2086,17 @@ class ColorOSIslandModule : XposedModule() {
                     }
                     Intent.ACTION_SCREEN_OFF -> {
                         screenOn = false
+                        syncKeyguardState(ctx)
                         syncAudioSpectrumState()
                     }
                     Intent.ACTION_SCREEN_ON -> {
                         screenOn = true
+                        syncKeyguardState(ctx)
+                        syncAudioSpectrumState()
+                    }
+                    Intent.ACTION_USER_PRESENT -> {
+                        screenOn = true
+                        windowMgr?.setKeyguardLocked(false)
                         syncAudioSpectrumState()
                     }
                     TelephonyManager.ACTION_PHONE_STATE_CHANGED -> {
@@ -2036,6 +2105,8 @@ class ColorOSIslandModule : XposedModule() {
                     ColorOSAssets.ACTION_RELOAD -> {
                         val cfg = FluidConfig.reload(ctx)
                         windowMgr?.applyConfig(cfg)
+                        syncKeyguardState(ctx)
+                        publishPrivacyState()
                         if (!cfg.alwaysShowOnAudio && isAudioFallbackMedia) {
                             clearMedia()
                         } else {
@@ -2054,6 +2125,7 @@ class ColorOSIslandModule : XposedModule() {
             addAction(ACTION_WIFI_AP_STATE_CHANGED)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
             addAction(Intent.ACTION_BATTERY_CHANGED)
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_POWER_DISCONNECTED)
@@ -2418,7 +2490,36 @@ class ColorOSIslandModule : XposedModule() {
                     )
                 )
             }
+            "privacy" -> {
+                demoPrivacyClearTask?.let { main.removeCallbacks(it) }
+                windowMgr?.setPrivacyIndicators(cameraActive = true, micActive = true)
+                val task = Runnable {
+                    demoPrivacyClearTask = null
+                    publishPrivacyState()
+                }
+                demoPrivacyClearTask = task
+                main.postDelayed(task, 5000L)
+            }
+            "torch" -> {
+                windowMgr?.upsertLive(
+                    FluidEvent(
+                        key = KEY_TORCH,
+                        type = FluidType.TORCH,
+                        title = "Фонарик",
+                        subtitle = "Включён · нажмите чтобы выключить",
+                        badge = "Вкл",
+                        accentColor = ColorOSAssets.COLOR_TORCH_AMBER,
+                        persistent = true,
+                        actions = listOf(
+                            FluidAction("Выключить фонарик", style = 3, customActionId = "demo_dismiss")
+                        )
+                    )
+                )
+            }
             "clear" -> {
+                demoPrivacyClearTask?.let { main.removeCallbacks(it) }
+                demoPrivacyClearTask = null
+                windowMgr?.setPrivacyIndicators(cameraActive = false, micActive = false)
                 clearMedia()
                 windowMgr?.clearAll()
             }

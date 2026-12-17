@@ -20,7 +20,6 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
 import android.util.Log
-import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -73,6 +72,10 @@ class FluidCloudView(context: Context) : View(context) {
     private val cameraDia = 48f
     private val cameraHalfClear = 34f // Гарантированный зазор от центра камеры до любого текста
     private val dropletGap = 16f      // Чистый промежуток между пилюлей и отделённой каплей
+
+    private val taptic = TapticEngine(context)
+    private var privacyCameraActive = false
+    private var privacyMicActive = false
 
     private var cfg = FluidConfig.current
     private var mode = FluidMode.HIDDEN
@@ -317,11 +320,13 @@ class FluidCloudView(context: Context) : View(context) {
             (ev != null && (
                 (ev.type == FluidType.MEDIA && ev.isPlaying) ||
                     ev.type == FluidType.CALL ||
+                    ev.type == FluidType.PRIVACY ||
                     (ev.type == FluidType.RECORDING && !ev.isPaused)
                 )) ||
                 (mode == FluidMode.COMPACT && sec != null && (
                     (sec.type == FluidType.MEDIA && sec.isPlaying) ||
                         sec.type == FluidType.CALL ||
+                        sec.type == FluidType.PRIVACY ||
                         (sec.type == FluidType.RECORDING && !sec.isPaused)
                     ))
             )
@@ -337,6 +342,16 @@ class FluidCloudView(context: Context) : View(context) {
     }
 
     fun isTouchableRegionSupported(): Boolean = touchableRegionSupported
+
+    fun setPrivacyIndicators(cameraActive: Boolean, micActive: Boolean) {
+        if (privacyCameraActive == cameraActive && privacyMicActive == micActive) return
+        privacyCameraActive = cameraActive
+        privacyMicActive = micActive
+        if (mode != FluidMode.HIDDEN) {
+            driver.wake()
+            invalidate()
+        }
+    }
 
     fun recommendedWindowHeight(): Int {
         val topBase = (cfg.centerYPx - cfg.pillHeightPx / 2).coerceAtLeast(8)
@@ -450,7 +465,8 @@ class FluidCloudView(context: Context) : View(context) {
                 tintEv.type == FluidType.HOTSPOT ||
                 tintEv.type == FluidType.CALL ||
                 tintEv.type == FluidType.CHARGING ||
-                tintEv.type == FluidType.NAVIGATION
+                tintEv.type == FluidType.NAVIGATION ||
+                tintEv.type == FluidType.PRIVACY
             )
         val tintK = 1f - exp(-dt * 9.5f)
         val tgtMix = when {
@@ -1019,7 +1035,7 @@ class FluidCloudView(context: Context) : View(context) {
         } else {
             shrinkOnSettle = true
         }
-        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        if (expand) taptic.expand() else taptic.collapse()
         applyTargets(previousMode = prevMode)
     }
 
@@ -1031,6 +1047,7 @@ class FluidCloudView(context: Context) : View(context) {
         val hasDrop = (secondary != null)
         val raw = if (hideSb) {
             when (ev?.type) {
+                FluidType.PRIVACY -> 196f
                 FluidType.MEDIA -> 324f
                 FluidType.TORCH -> 320f
                 FluidType.RECORDING -> 336f
@@ -1048,6 +1065,7 @@ class FluidCloudView(context: Context) : View(context) {
             }
         } else {
             when (ev?.type) {
+                FluidType.PRIVACY -> 178f
                 FluidType.MEDIA -> 296f
                 FluidType.TORCH -> 296f
                 FluidType.RECORDING -> 304f
@@ -1086,6 +1104,7 @@ class FluidCloudView(context: Context) : View(context) {
         FluidType.TORCH -> 292f
         FluidType.HOTSPOT -> 286f
         FluidType.BLUETOOTH -> 280f
+        FluidType.PRIVACY -> 236f
         else -> 260f
     }
 
@@ -1589,6 +1608,15 @@ class FluidCloudView(context: Context) : View(context) {
             FluidType.NOTIFICATION -> {
                 drawRoundedArtwork(canvas, ev, cx - r, cy - r, r * 2f, r, alpha)
             }
+            FluidType.PRIVACY -> {
+                val pulse = 0.5f + 0.5f * sin((animTime * 4.2f).toDouble()).toFloat()
+                val col = ev.accentColor
+                fillPaint.color = col
+                fillPaint.alpha = ((48f + 42f * pulse) * alpha / 255f).toInt().coerceIn(0, 255)
+                canvas.drawCircle(cx, cy, r * (0.85f + 0.12f * pulse), fillPaint)
+                fillPaint.alpha = alpha
+                canvas.drawCircle(cx, cy, r * 0.46f, fillPaint)
+            }
         }
     }
 
@@ -1826,6 +1854,48 @@ class FluidCloudView(context: Context) : View(context) {
                     chargePaint.textAlign = Paint.Align.LEFT
                 }
             }
+
+            FluidType.PRIVACY -> {
+                val pulse = 0.5f + 0.5f * sin((animTime * 4.0f).toDouble()).toFloat()
+                val showCam = privacyCameraActive || ev.accentColor == ColorOSAssets.COLOR_PRIVACY_CAMERA
+                val showMic = privacyMicActive || ev.accentColor == ColorOSAssets.COLOR_PRIVACY_MIC
+                val primaryCol = if (showCam) ColorOSAssets.COLOR_PRIVACY_CAMERA else ColorOSAssets.COLOR_PRIVACY_MIC
+                val dotCx = ((rightZoneStart + rightZoneEnd) * 0.5f).coerceIn(cameraCx + cameraHalfClear + 6f, r.right - pad - 8f)
+
+                if (showCam && showMic && (rightZoneEnd - rightZoneStart) >= 28f) {
+                    val camX = dotCx - 8f
+                    val micX = dotCx + 10f
+                    fillPaint.color = ColorOSAssets.COLOR_PRIVACY_CAMERA
+                    fillPaint.alpha = ((52f + 40f * pulse) * alpha / 255f).toInt().coerceIn(0, 255)
+                    canvas.drawCircle(camX, cy, 11.5f + 2f * pulse, fillPaint)
+                    fillPaint.alpha = alpha
+                    canvas.drawCircle(camX, cy, 6.2f, fillPaint)
+
+                    fillPaint.color = ColorOSAssets.COLOR_PRIVACY_MIC
+                    fillPaint.alpha = ((52f + 40f * pulse) * alpha / 255f).toInt().coerceIn(0, 255)
+                    canvas.drawCircle(micX, cy, 11.5f + 2f * pulse, fillPaint)
+                    fillPaint.alpha = alpha
+                    canvas.drawCircle(micX, cy, 6.2f, fillPaint)
+                } else {
+                    fillPaint.color = primaryCol
+                    fillPaint.alpha = ((55f + 45f * pulse) * alpha / 255f).toInt().coerceIn(0, 255)
+                    canvas.drawCircle(dotCx, cy, 13f + 2.5f * pulse, fillPaint)
+                    fillPaint.alpha = alpha
+                    canvas.drawCircle(dotCx, cy, 7.2f, fillPaint)
+                }
+            }
+        }
+
+        // Встроенный iOS-индикатор приватности (зелёная точка камеры / оранжевая микрофона) поверх любой активной пилюли
+        if (ev.type != FluidType.PRIVACY && cfg.showPrivacyDots && (privacyCameraActive || privacyMicActive)) {
+            val dotCol = if (privacyCameraActive) ColorOSAssets.COLOR_PRIVACY_CAMERA else ColorOSAssets.COLOR_PRIVACY_MIC
+            val dotCx = (cameraCx + cameraHalfClear - 5f).coerceAtMost(r.right - 14f)
+            val pulse = 0.5f + 0.5f * sin((animTime * 4.2f).toDouble()).toFloat()
+            fillPaint.color = dotCol
+            fillPaint.alpha = ((52f + 38f * pulse) * alpha / 255f).toInt().coerceIn(0, 255)
+            canvas.drawCircle(dotCx, cy, 9.5f + 1.5f * pulse, fillPaint)
+            fillPaint.alpha = alpha
+            canvas.drawCircle(dotCx, cy, 5.2f, fillPaint)
         }
     }
 
@@ -2346,7 +2416,58 @@ class FluidCloudView(context: Context) : View(context) {
                 }
             }
 
+            FluidType.PRIVACY -> {
+                val pulse = 0.5f + 0.5f * sin((animTime * 4.0f).toDouble()).toFloat()
+                val col = ev.accentColor
+                val badgeR = 36f
+                val badgeCx = r.left + pad + badgeR
+                val badgeCy = topY + 46f
+
+                fillPaint.color = col
+                fillPaint.alpha = ((38f + 32f * pulse) * alpha / 255f).toInt().coerceIn(0, 255)
+                canvas.drawCircle(badgeCx, badgeCy, badgeR + 6f * pulse, fillPaint)
+                fillPaint.alpha = ((95f * alpha) / 255f).toInt().coerceIn(0, 255)
+                canvas.drawCircle(badgeCx, badgeCy, badgeR * 0.72f, fillPaint)
+                fillPaint.alpha = alpha
+                canvas.drawCircle(badgeCx, badgeCy, badgeR * 0.36f, fillPaint)
+
+                val tx = r.left + pad + badgeR * 2f + 26f
+                val statusStr = ev.badge.ifBlank { "LIVE" }
+                chargePaint.color = col
+                chargePaint.alpha = alpha
+                chargePaint.textSize = 26f
+                chargePaint.textAlign = Paint.Align.RIGHT
+                val statusW = chargePaint.measureText(statusStr)
+                canvas.drawText(statusStr, r.right - pad, topY + 54f, chargePaint)
+                chargePaint.textAlign = Paint.Align.LEFT
+
+                val maxW = (r.right - pad - statusW - 22f - tx).coerceAtLeast(80f)
+                titlePaint.color = Color.WHITE
+                titlePaint.alpha = alpha
+                titlePaint.textSize = 36f
+                val tShown = TextUtils.ellipsize(ev.title, titlePaint, maxW, TextUtils.TruncateAt.END)
+                canvas.drawText(tShown, 0, tShown.length, tx, topY + 40f, titlePaint)
+
+                subPaint.color = Color.argb((alpha * 0.78f).toInt(), 255, 255, 255)
+                subPaint.textSize = 26f
+                val sShown = TextUtils.ellipsize(ev.subtitle, subPaint, maxW, TextUtils.TruncateAt.END)
+                canvas.drawText(sShown, 0, sShown.length, tx, topY + 78f, subPaint)
+            }
+
             FluidType.RINGER -> {}
+        }
+
+        // Индикатор приватности в верхнем левом углу раскрытой карточки, если камера/микрофон активны фоном
+        if (ev.type != FluidType.PRIVACY && cfg.showPrivacyDots && (privacyCameraActive || privacyMicActive)) {
+            val dotCol = if (privacyCameraActive) ColorOSAssets.COLOR_PRIVACY_CAMERA else ColorOSAssets.COLOR_PRIVACY_MIC
+            val dx = r.left + pad + 8f
+            val dy = r.top + 42f
+            val pulse = 0.5f + 0.5f * sin((animTime * 4.2f).toDouble()).toFloat()
+            fillPaint.color = dotCol
+            fillPaint.alpha = ((50f + 35f * pulse) * alpha / 255f).toInt().coerceIn(0, 255)
+            canvas.drawCircle(dx, dy, 12f + 2f * pulse, fillPaint)
+            fillPaint.alpha = alpha
+            canvas.drawCircle(dx, dy, 6.2f, fillPaint)
         }
 
         // Нижний индикатор свайпа вверх (ColorOS 17 grabber)
@@ -2923,15 +3044,15 @@ class FluidCloudView(context: Context) : View(context) {
                 if (mode == FluidMode.COMPACT && wasDropTouch) {
                     when {
                         abs(dx) > 46f && abs(dx) > abs(dy) * 1.1f -> {
-                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            taptic.switchActivity()
                             onCycleLiveActivity?.invoke(if (dx < 0f) 1 else -1)
                         }
                         dy < -42f -> {
-                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            taptic.collapse()
                             secondary?.let { onDismissEvent?.invoke(it) }
                         }
                         abs(dx) <= 56f && abs(dy) <= 48f -> {
-                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            taptic.switchActivity()
                             onSwapSecondary?.invoke()
                         }
                     }
@@ -2947,20 +3068,25 @@ class FluidCloudView(context: Context) : View(context) {
                 when {
                     wasOnSlider && mode == FluidMode.EXPANDED && ev.type == FluidType.MEDIA && ev.durationMs > 0L && !sliderHit.isEmpty -> {
                         val frac = ((x - sliderHit.left) / sliderHit.width().coerceAtLeast(1f)).coerceIn(0f, 1f)
-                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        taptic.tap()
                         triggerWaveRipple(x.coerceIn(sliderHit.left, sliderHit.right), sliderHit.centerY(), ev.accentColor)
                         onMediaSeek?.invoke((ev.durationMs * frac).toLong())
                     }
                     isHorizontalCycle -> {
-                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        taptic.switchActivity()
                         triggerWaveRipple(bodyRect.centerX(), bodyRect.centerY(), ev.accentColor)
                         onCycleLiveActivity?.invoke(if (dx < 0f) 1 else -1)
                     }
-                    isDismissSwipe -> onDismissEvent?.invoke(ev)
+                    isDismissSwipe -> {
+                        taptic.collapse()
+                        onDismissEvent?.invoke(ev)
+                    }
                     isCollapseSwipe -> setExpanded(false)
                     isExpandSwipe -> {
-                        if (ev.type == FluidType.RINGER) onDismissEvent?.invoke(ev)
-                        else setExpanded(true)
+                        if (ev.type == FluidType.RINGER) {
+                            taptic.collapse()
+                            onDismissEvent?.invoke(ev)
+                        } else setExpanded(true)
                     }
                     abs(dx) <= 48f && abs(dy) <= 44f -> {
                         if (mode == FluidMode.EXPANDED) {
@@ -2968,55 +3094,57 @@ class FluidCloudView(context: Context) : View(context) {
                             val hitAct = findHitActionIndex(x, y)
                             when {
                                 hitChip in chipEvents.indices -> {
-                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    taptic.switchActivity()
                                     onSelectStacked?.invoke(chipEvents[hitChip].key)
                                 }
                                 hitAct in 0 until activeActionsCount -> {
                                     val act = activeActionsBuf[hitAct]
                                     if (act != null) {
-                                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                        taptic.impact()
                                         triggerWaveRipple(x, y, ev.accentColor)
                                         onTriggerAction?.invoke(ev, act)
                                     }
                                 }
                                 btnPlay.contains(x, y) -> {
-                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    taptic.impact()
                                     triggerWaveRipple(btnPlay.centerX(), btnPlay.centerY(), ev.accentColor)
                                     onMediaPlayPause?.invoke()
                                 }
                                 btnPrev.contains(x, y) -> {
-                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    taptic.impact()
                                     triggerWaveRipple(btnPrev.centerX(), btnPrev.centerY(), ev.accentColor)
                                     onMediaPrev?.invoke()
                                 }
                                 btnNext.contains(x, y) -> {
-                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    taptic.impact()
                                     triggerWaveRipple(btnNext.centerX(), btnNext.centerY(), ev.accentColor)
                                     onMediaNext?.invoke()
                                 }
                                 ev.type == FluidType.MEDIA && ev.durationMs > 0L && sliderHit.contains(x, y) -> {
                                     val frac = ((x - sliderHit.left) / sliderHit.width().coerceAtLeast(1f)).coerceIn(0f, 1f)
-                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    taptic.tap()
                                     triggerWaveRipple(x, sliderHit.centerY(), ev.accentColor)
                                     onMediaSeek?.invoke((ev.durationMs * frac).toLong())
                                 }
                                 !btnOpen.isEmpty && btnOpen.contains(x, y) -> {
-                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    taptic.impact()
                                     onOpenEvent?.invoke(ev)
                                 }
                                 !cardHeaderHit.isEmpty && cardHeaderHit.contains(x, y) -> {
-                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    taptic.impact()
                                     onOpenEvent?.invoke(ev)
                                 }
                                 ev.type == FluidType.NOTIFICATION -> {
-                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    taptic.impact()
                                     onOpenEvent?.invoke(ev)
                                 }
                                 else -> setExpanded(false)
                             }
                         } else if (mode == FluidMode.COMPACT) {
-                            if (ev.type == FluidType.RINGER) onDismissEvent?.invoke(ev)
-                            else setExpanded(true)
+                            if (ev.type == FluidType.RINGER) {
+                                taptic.collapse()
+                                onDismissEvent?.invoke(ev)
+                            } else setExpanded(true)
                         }
                     }
                 }

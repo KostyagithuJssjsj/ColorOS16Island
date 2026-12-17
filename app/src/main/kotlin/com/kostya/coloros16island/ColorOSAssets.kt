@@ -53,6 +53,10 @@ object ColorOSAssets {
     const val COLOR_X_SILVER = 0xFFE7E9EA.toInt()
     const val COLOR_X_GRAY = 0xFF71767B.toInt()
 
+    // iOS Dynamic Island индикаторы приватности (Камера = зелёный, Микрофон = оранжевый)
+    const val COLOR_PRIVACY_CAMERA = 0xFF30D158.toInt()
+    const val COLOR_PRIVACY_MIC = 0xFFFF9F0A.toInt()
+
     // Кольцевой кэш акцента обложек (0 мс на повторных вызовах) + переиспользуемый HSV-буфер
     private const val ACCENT_CACHE_SIZE = 8
     private val accentCacheIds = IntArray(ACCENT_CACHE_SIZE)
@@ -135,7 +139,10 @@ data class FluidConfig(
     val hideHeadsUp: Boolean = true,
     val hideStatusBarIcons: Boolean = true, // Скрывать все значки статус-бара и шторки пока открыт остров
     val liquidGlass: Boolean = true,        // ColorOS 17 Liquid Acrylic (стекло, блики, желе-физика и контурное свечение)
-    val showMusicFireworks: Boolean = true, // Оптоволоконный фейерверк со взрывами (zero-lag batch GPU)
+    val tapticHaptics: Boolean = true,      // Apple Taptic Engine через VibrationEffect.Composition
+    val showPrivacyDots: Boolean = true,    // iOS-индикаторы камеры (зелёный) и микрофона (оранжевый)
+    val showOnLockscreen: Boolean = true,   // Отображение Dynamic Island на экране блокировки
+    val showMusicFireworks: Boolean = true, // Длинные ч/б кометы X под музыку (batch GPU)
     val alwaysShowOnAudio: Boolean = true,  // Показывать остров при любом звуке (даже не сворачивая YouTube)
     val showLiveUpdates: Boolean = true,    // Android 17 Live Updates (ProgressStyle/MetricStyle) + точка доступа
     val showCalls: Boolean = true,
@@ -156,6 +163,9 @@ data class FluidConfig(
         const val KEY_HIDE_HEADSUP = "cos16_island_hide_headsup"
         const val KEY_HIDE_SB_ICONS = "cos16_island_hide_sb_icons"
         const val KEY_LIQUID_GLASS = "cos17_island_liquid_glass"
+        const val KEY_TAPTIC = "ios_island_taptic"
+        const val KEY_PRIVACY_DOTS = "ios_island_privacy_dots"
+        const val KEY_LOCKSCREEN = "ios_island_lockscreen"
         const val KEY_MUSIC_FIREWORKS = "cos16_island_fireworks"
         const val KEY_ALWAYS_AUDIO = "cos16_island_always_audio"
         const val KEY_LIVE_UPDATES = "cos17_island_live_updates"
@@ -181,6 +191,9 @@ data class FluidConfig(
                 hideHeadsUp = Settings.Global.getInt(cr, KEY_HIDE_HEADSUP, 1) == 1,
                 hideStatusBarIcons = Settings.Global.getInt(cr, KEY_HIDE_SB_ICONS, 1) == 1,
                 liquidGlass = Settings.Global.getInt(cr, KEY_LIQUID_GLASS, 1) == 1,
+                tapticHaptics = Settings.Global.getInt(cr, KEY_TAPTIC, 1) == 1,
+                showPrivacyDots = Settings.Global.getInt(cr, KEY_PRIVACY_DOTS, 1) == 1,
+                showOnLockscreen = Settings.Global.getInt(cr, KEY_LOCKSCREEN, 1) == 1,
                 showMusicFireworks = Settings.Global.getInt(cr, KEY_MUSIC_FIREWORKS, 1) == 1,
                 alwaysShowOnAudio = Settings.Global.getInt(cr, KEY_ALWAYS_AUDIO, 1) == 1,
                 showLiveUpdates = Settings.Global.getInt(cr, KEY_LIVE_UPDATES, 1) == 1,

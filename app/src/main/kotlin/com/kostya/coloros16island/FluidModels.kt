@@ -17,7 +17,8 @@ enum class FluidType(val priority: Int) {
     NOTIFICATION(10),
     CHARGING(10),
     RINGER(10),
-    BLUETOOTH(10)
+    BLUETOOTH(10),
+    PRIVACY(5)
 }
 
 enum class FluidMode {
