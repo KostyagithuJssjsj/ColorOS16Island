@@ -124,6 +124,7 @@ class ControlCenterView(context: Context) : View(context) {
     var onVolumeChanged: ((Float) -> Unit)? = null
 
     private val dm = resources.displayMetrics
+    private val taptic = TapticEngine(context)
     private fun dp(v: Float): Float = v * dm.density
     private fun sp(v: Float): Float = v * dm.density
 
@@ -288,7 +289,7 @@ class ControlCenterView(context: Context) : View(context) {
         if (shouldOpen) {
             spOpen.target = 1f
             spDismissY.target = 0f
-            TapticEngine.tap()
+            taptic.tap()
         } else {
             spOpen.target = 0f
             spDismissY.target = 0f
@@ -908,7 +909,7 @@ class ControlCenterView(context: Context) : View(context) {
         val step = (frac * 20f).roundToInt()
         if (step != lastHapticStep) {
             lastHapticStep = step
-            TapticEngine.tap()
+            taptic.tap()
         }
         if (sliderHit == HIT_BRIGHTNESS) {
             spBrightFill.snapTo(frac)
@@ -1021,7 +1022,7 @@ class ControlCenterView(context: Context) : View(context) {
     }
 
     private fun dispatchHit(hit: Int) {
-        TapticEngine.tap()
+        taptic.tap()
         when (hit) {
             HIT_POWER -> { close(); onOpenPowerMenu?.invoke() }
             HIT_SETTINGS -> { close(); onOpenSettings?.invoke() }
