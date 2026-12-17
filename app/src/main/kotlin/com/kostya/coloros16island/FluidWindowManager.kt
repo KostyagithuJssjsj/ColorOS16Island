@@ -502,6 +502,24 @@ class FluidWindowManager(private val context: Context) {
         }
     }
 
+    /** Быстрый путь обновления позиции трека раз в секунду без пересборки стека и touchableRegion. */
+    fun updateMediaProgress(event: FluidEvent, playingChanged: Boolean) {
+        main.post {
+            val cfg = FluidConfig.current
+            if (!cfg.enabled || !cfg.showMedia) return@post
+            val normalized = event.copy(key = "media_active", persistent = true)
+            if (!liveActivities.containsKey("media_active") || playingChanged) {
+                upsertLive(normalized)
+                return@post
+            }
+            liveActivities["media_active"] = normalized
+            val cur = view.currentEvent()
+            if (cur != null && cur.key == "media_active" && view.currentMode() != FluidMode.HIDDEN) {
+                view.updateInPlace(normalized)
+            }
+        }
+    }
+
     fun removeByKey(key: String) {
         main.post {
             dismissByKeyInternal(key)

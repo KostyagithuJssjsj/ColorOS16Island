@@ -85,6 +85,8 @@ class ColorOSIslandModule : XposedModule() {
     private val takenNotifKeys = LinkedHashMap<String, Long>(256, 0.75f, true)
     private val recentNotifs = HashMap<String, Long>()
     private val notifMediaArtByPkg = LinkedHashMap<String, Bitmap>(16, 0.75f, true)
+    private val appLabelCache = LinkedHashMap<String, String>(40, 0.75f, true)
+    private val appIconBitmapCache = LinkedHashMap<String, Bitmap>(24, 0.75f, true)
     private val activeCallNotifKeys = HashSet<String>()
     private val activeRecordingKeysByPkg = HashMap<String, MutableSet<String>>()
     private val liveStartTimeByKey = HashMap<String, Long>()
@@ -1363,8 +1365,7 @@ class ColorOSIslandModule : XposedModule() {
 
             val label = if (pkg != null) appLabel(ctx, pkg) else "Воспроизведение звука"
             val iconBmp = if (pkg != null) {
-                notifMediaArtByPkg[pkg]
-                    ?: drawableToBitmap(runCatching { ctx.packageManager.getApplicationIcon(pkg) }.getOrNull())
+                notifMediaArtByPkg[pkg] ?: cachedAppIconBitmap(ctx, pkg)
             } else null
             val accent = ColorOSAssets.extractAccentColor(iconBmp)
 
@@ -1489,7 +1490,7 @@ class ColorOSIslandModule : XposedModule() {
 
         if (artBmp == null) {
             artBmp = notifMediaArtByPkg[controller.packageName]
-                ?: ctx?.let { drawableToBitmap(runCatching { it.packageManager.getApplicationIcon(controller.packageName) }.getOrNull()) }
+                ?: ctx?.let { cachedAppIconBitmap(it, controller.packageName) }
         }
 
         val accent = ColorOSAssets.extractAccentColor(artBmp)
@@ -1539,10 +1540,11 @@ class ColorOSIslandModule : XposedModule() {
                 val stCode = st?.state
                 val playing = stCode == PlaybackState.STATE_PLAYING || stCode == PlaybackState.STATE_BUFFERING
                 val pos = computeRealPosition(st, ev.durationMs)
+                val playingChanged = (ev.isPlaying != playing)
                 val updated = ev.copy(isPlaying = playing, positionMs = pos)
                 currentMediaEvent = updated
-                windowMgr?.updateMedia(updated)
-                if (ev.isPlaying != playing) syncAudioSpectrumState()
+                windowMgr?.updateMediaProgress(updated, playingChanged)
+                if (playingChanged) syncAudioSpectrumState()
                 if (playing) main.postDelayed(this, 1000L)
             }
         }
@@ -1555,10 +1557,31 @@ class ColorOSIslandModule : XposedModule() {
         mediaTicker = null
     }
 
-    private fun appLabel(ctx: Context, pkg: String): String = runCatching {
-        val ai = ctx.packageManager.getApplicationInfo(pkg, 0)
-        ctx.packageManager.getApplicationLabel(ai).toString()
-    }.getOrDefault(pkg)
+    private fun appLabel(ctx: Context, pkg: String): String {
+        appLabelCache[pkg]?.let { return it }
+        val resolved = runCatching {
+            val ai = ctx.packageManager.getApplicationInfo(pkg, 0)
+            ctx.packageManager.getApplicationLabel(ai).toString()
+        }.getOrDefault(pkg)
+        if (appLabelCache.size >= 40) {
+            appLabelCache.keys.firstOrNull()?.let { appLabelCache.remove(it) }
+        }
+        appLabelCache[pkg] = resolved
+        return resolved
+    }
+
+    private fun cachedAppIconBitmap(ctx: Context, pkg: String): Bitmap? {
+        appIconBitmapCache[pkg]?.let { cached ->
+            if (!cached.isRecycled) return cached
+            appIconBitmapCache.remove(pkg)
+        }
+        val bmp = drawableToBitmap(runCatching { ctx.packageManager.getApplicationIcon(pkg) }.getOrNull()) ?: return null
+        if (appIconBitmapCache.size >= 24) {
+            appIconBitmapCache.keys.firstOrNull()?.let { appIconBitmapCache.remove(it) }
+        }
+        appIconBitmapCache[pkg] = bmp
+        return bmp
+    }
 
     private fun drawableToBitmap(d: Drawable?): Bitmap? {
         if (d == null) return null

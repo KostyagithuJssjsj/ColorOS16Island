@@ -47,48 +47,80 @@ object ColorOSAssets {
         }
     }
 
-    /** Извлечение сочного акцентного цвета из обложки альбома (14×14 сетка, без сторонних библиотек). */
+    // Палитра X (Twitter) монохром для длинных комет
+    const val COLOR_X_BLACK = 0xFF000000.toInt()
+    const val COLOR_X_WHITE = 0xFFFFFFFF.toInt()
+    const val COLOR_X_SILVER = 0xFFE7E9EA.toInt()
+    const val COLOR_X_GRAY = 0xFF71767B.toInt()
+
+    // Кольцевой кэш акцента обложек (0 мс на повторных вызовах) + переиспользуемый HSV-буфер
+    private const val ACCENT_CACHE_SIZE = 8
+    private val accentCacheIds = IntArray(ACCENT_CACHE_SIZE)
+    private val accentCacheDims = IntArray(ACCENT_CACHE_SIZE)
+    private val accentCacheColors = IntArray(ACCENT_CACHE_SIZE)
+    private var accentCacheCursor = 0
+    private val accentLock = Any()
+    private val accentHsv = FloatArray(3)
+
+    /** Извлечение сочного акцентного цвета из обложки альбома (10×10 сетка + кэш по Bitmap). */
     fun extractAccentColor(bmp: Bitmap?): Int {
-        if (bmp == null || bmp.width <= 0 || bmp.height <= 0) return COLOR_RING_ACCENT
-        return runCatching {
-            val stepX = (bmp.width / 14).coerceAtLeast(1)
-            val stepY = (bmp.height / 14).coerceAtLeast(1)
+        if (bmp == null || bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return COLOR_RING_ACCENT
+        val id = System.identityHashCode(bmp)
+        val dimKey = (bmp.width shl 16) xor bmp.height
+        synchronized(accentLock) {
+            for (i in 0 until ACCENT_CACHE_SIZE) {
+                if (accentCacheIds[i] == id && accentCacheDims[i] == dimKey) {
+                    return accentCacheColors[i]
+                }
+            }
+        }
+        val computed = runCatching {
+            val stepX = (bmp.width / 10).coerceAtLeast(1)
+            val stepY = (bmp.height / 10).coerceAtLeast(1)
             var bestColor = COLOR_RING_ACCENT
             var bestScore = -1f
             var fallbackColor = COLOR_RING_ACCENT
             var fallbackBright = -1f
-            val hsv = FloatArray(3)
-            var y = stepY / 2
-            while (y < bmp.height) {
-                var x = stepX / 2
-                while (x < bmp.width) {
-                    val c = bmp.getPixel(x, y)
-                    if (Color.alpha(c) > 180) {
-                        Color.colorToHSV(c, hsv)
-                        val sat = hsv[1]
-                        val valB = hsv[2]
-                        // Предпочитаем насыщенные цвета обложки (игнорируем чисто белые/чёрные поля)
-                        if (sat > 0.18f && valB > 0.22f) {
-                            val score = sat * 0.82f + valB * 0.18f
-                            if (score > bestScore) {
-                                bestScore = score
-                                bestColor = c
+            synchronized(accentLock) {
+                var y = stepY / 2
+                while (y < bmp.height) {
+                    var x = stepX / 2
+                    while (x < bmp.width) {
+                        val c = bmp.getPixel(x, y)
+                        if (Color.alpha(c) > 180) {
+                            Color.colorToHSV(c, accentHsv)
+                            val sat = accentHsv[1]
+                            val valB = accentHsv[2]
+                            if (sat > 0.18f && valB > 0.22f) {
+                                val score = sat * 0.82f + valB * 0.18f
+                                if (score > bestScore) {
+                                    bestScore = score
+                                    bestColor = c
+                                }
+                            } else if (valB in 0.20f..0.88f && valB > fallbackBright) {
+                                fallbackBright = valB
+                                fallbackColor = c
                             }
-                        } else if (valB in 0.20f..0.88f && valB > fallbackBright) {
-                            fallbackBright = valB
-                            fallbackColor = c
                         }
+                        x += stepX
                     }
-                    x += stepX
+                    y += stepY
                 }
-                y += stepY
+                val chosen = if (bestScore > 0f) bestColor else fallbackColor
+                Color.colorToHSV(chosen, accentHsv)
+                accentHsv[1] = if (bestScore > 0f) accentHsv[1].coerceIn(0.52f, 0.96f) else accentHsv[1].coerceIn(0.18f, 0.45f)
+                accentHsv[2] = accentHsv[2].coerceIn(0.72f, 1.0f)
+                Color.HSVToColor(accentHsv)
             }
-            val chosen = if (bestScore > 0f) bestColor else fallbackColor
-            Color.colorToHSV(chosen, hsv)
-            hsv[1] = if (bestScore > 0f) hsv[1].coerceIn(0.52f, 0.96f) else hsv[1].coerceIn(0.18f, 0.45f)
-            hsv[2] = hsv[2].coerceIn(0.72f, 1.0f)
-            Color.HSVToColor(hsv)
         }.getOrDefault(COLOR_RING_ACCENT)
+
+        synchronized(accentLock) {
+            accentCacheIds[accentCacheCursor] = id
+            accentCacheDims[accentCacheCursor] = dimKey
+            accentCacheColors[accentCacheCursor] = computed
+            accentCacheCursor = (accentCacheCursor + 1) % ACCENT_CACHE_SIZE
+        }
+        return computed
     }
 
     fun darkTintFromAccent(accent: Int): Int {

@@ -72,7 +72,7 @@ class MainActivity : Activity() {
         addSwitch(swCard, "Liquid Acrylic (стекло, желе и блики)", cfg.liquidGlass) { putGlobal(FluidConfig.KEY_LIQUID_GLASS, if (it) 1 else 0) }
         addSwitch(swCard, "Android 17 Live Updates и точка доступа", cfg.showLiveUpdates) { putGlobal(FluidConfig.KEY_LIVE_UPDATES, if (it) 1 else 0) }
         addSwitch(swCard, "Скрывать ВСЕ значки статус-бара", cfg.hideStatusBarIcons) { putGlobal(FluidConfig.KEY_HIDE_SB_ICONS, if (it) 1 else 0) }
-        addSwitch(swCard, "Падающие белые звёзды под музыку", cfg.showMusicFireworks) { putGlobal(FluidConfig.KEY_MUSIC_FIREWORKS, if (it) 1 else 0) }
+        addSwitch(swCard, "Длинные ч/б кометы X под музыку", cfg.showMusicFireworks) { putGlobal(FluidConfig.KEY_MUSIC_FIREWORKS, if (it) 1 else 0) }
         addSwitch(swCard, "Всегда при любом звуке (YouTube и др.)", cfg.alwaysShowOnAudio) { putGlobal(FluidConfig.KEY_ALWAYS_AUDIO, if (it) 1 else 0) }
         addSwitch(swCard, "Скрывать системные баннеры", cfg.hideHeadsUp) { putGlobal(FluidConfig.KEY_HIDE_HEADSUP, if (it) 1 else 0) }
         addSwitch(swCard, "Звонки (Сотовые и VoIP)", cfg.showCalls) { putGlobal(FluidConfig.KEY_CALLS, if (it) 1 else 0) }

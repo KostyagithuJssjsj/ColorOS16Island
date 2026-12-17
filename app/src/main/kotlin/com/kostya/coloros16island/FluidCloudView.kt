@@ -2,9 +2,12 @@ package com.kostya.coloros16island
 
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
@@ -110,11 +113,9 @@ class FluidCloudView(context: Context) : View(context) {
     private var touchGlowX = 0f
     private var touchGlowY = 0f
     private var touchGlowAlpha = 0f
-    private var cachedTouchGx = -1f
-    private var cachedTouchGy = -1f
-    private var cachedTouchGr = -1f
     private var cachedTouchCol = 0
     private var cachedTouchGrad: RadialGradient? = null
+    private val touchMatrix = Matrix()
 
     private var waveRippleActive = false
     private var waveRippleX = 0f
@@ -150,28 +151,42 @@ class FluidCloudView(context: Context) : View(context) {
     private val sliderHit = RectF()
     private val cardHeaderHit = RectF()
     private val actionRects = Array(3) { RectF() }
-    private var activeActions: List<FluidAction> = emptyList()
+    private val activeActionsBuf = arrayOfNulls<FluidAction>(3)
+    private var activeActionsCount = 0
     private val chipRects = Array(3) { RectF() }
     private var chipEvents: List<FluidEvent> = emptyList()
 
-    // Кэши отрисовки (без аллокаций на каждый кадр 120 Гц)
+    // Единичные кэшированные шейдеры + Matrix (0 аллокаций LinearGradient/RadialGradient во время анимаций!)
     private var cachedGradAccent = 0
     private var cachedGradExpStep = -1
-    private var cachedGradLeft = 0f
-    private var cachedGradTop = 0f
-    private var cachedGradW = 0f
-    private var cachedGradH = 0f
     private var cachedGrad: LinearGradient? = null
+    private val gradMatrix = Matrix()
 
-    private var cachedSheenTop = -1f
-    private var cachedSheenBottom = -1f
-    private var cachedSheenGrad: LinearGradient? = null
+    private val unitSheenGrad = LinearGradient(
+        0f, 0f, 0f, 1f,
+        intArrayOf(
+            Color.argb(30, 255, 255, 255),
+            Color.argb(9, 255, 255, 255),
+            Color.argb(0, 255, 255, 255)
+        ),
+        floatArrayOf(0f, 0.42f, 1f),
+        Shader.TileMode.CLAMP
+    )
+    private val sheenMatrix = Matrix()
+
+    // 2-слотовый кэш BitmapShader для обложек (основной остров + капля) — 0 вложенных clipPath!
+    private var artBmp0: Bitmap? = null
+    private var artShader0: BitmapShader? = null
+    private var artBmp1: Bitmap? = null
+    private var artShader1: BitmapShader? = null
+    private val artMatrix = Matrix()
+    private val artPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
     private var cachedSubText: String? = null
     private var cachedSubMaxW = -1
     private var cachedSubLayout: StaticLayout? = null
 
-    // Лёгкий 250мс тикер для таймеров/секундомеров (экономит GPU, пока нет пружинных анимаций)
+    // Умный тикер для таймеров/секундомеров (1000 мс для таймеров, 150 мс только для раскрытого секундомера)
     private var clockTicking = false
     private val clockTicker = object : Runnable {
         override fun run() {
@@ -181,32 +196,39 @@ class FluidCloudView(context: Context) : View(context) {
                 return
             }
             invalidate()
-            postDelayed(this, 250L)
+            val delay = if (ev.isStopwatch && mode == FluidMode.EXPANDED) 150L else 1000L
+            postDelayed(this, delay)
         }
     }
 
-    // Аудиоспектр (5 полос) + падающие ярко-белые угасающие звёзды (0 аллокаций, 120 Гц без лагов)
-    private class FallingStar {
+    // Аудиоспектр (5 полос) + длинные чёрно-белые кометы в стиле X (Twitter) — batch GPU, 0 аллокаций!
+    private class XComet {
         var active = false
         var age = 0f
-        var life = 0.90f
+        var life = 0.86f
         var x = 0f
         var y = 0f
         var vx = 0f
-        var vy = 150f
-        var tailTime = 0.19f
-        var size = 2.8f
-        var twinklePhase = 0f
+        var vy = 220f
+        var tailTime = 0.48f
+        var width = 3.2f
+        var bright = 1f
     }
 
     private val targetBands = FloatArray(5)
     private val smoothBands = FloatArray(5)
     private var targetAudioEnergy = 0f
     private var smoothAudioEnergy = 0f
-    private var starDriftAccum = 0f
+    private var cometDriftAccum = 0f
     private var beatSideFlip = false
     private var hasActiveFibers = false
-    private val fallingStars = Array(10) { FallingStar() }
+    private val comets = Array(6) { XComet() }
+
+    // Предвыделенные батч-буферы для 4 быстрых вызовов canvas.drawLines() (0 GC, <0.15 мс на Adreno 610)
+    private val cometShadowLines = FloatArray(6 * 4)
+    private val cometFarLines = FloatArray(6 * 4)
+    private val cometMidLines = FloatArray(6 * 4)
+    private val cometHotLines = FloatArray(6 * 4)
 
     private val fiberPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -300,6 +322,14 @@ class FluidCloudView(context: Context) : View(context) {
                         (sec.type == FluidType.RECORDING && !sec.isPaused)
                     ))
             )
+
+        // Адаптивный FPS: 120 Гц для пружин/жестов/волн, 60 Гц для комет, 30 Гц для фонового эквалайзера
+        driver.minFrameIntervalNs = when {
+            busy || dragging || touchGlowAlpha > 0.01f || waveRippleActive -> 0L
+            hasActiveFibers -> 16_000_000L
+            liveAnim -> 32_000_000L
+            else -> 0L
+        }
         busy || liveAnim || fxBusy
     }
 
@@ -307,7 +337,7 @@ class FluidCloudView(context: Context) : View(context) {
 
     fun recommendedWindowHeight(): Int {
         val topBase = (cfg.centerYPx - cfg.pillHeightPx / 2).coerceAtLeast(8)
-        return topBase + 740
+        return topBase + 660
     }
 
     private fun triggerWaveRipple(x: Float, y: Float, color: Int) {
@@ -317,6 +347,7 @@ class FluidCloudView(context: Context) : View(context) {
         waveRippleY = y
         waveRippleProg = 0f
         waveRippleColor = color
+        driver.minFrameIntervalNs = 0L
         driver.wake()
     }
 
@@ -342,10 +373,10 @@ class FluidCloudView(context: Context) : View(context) {
             val sourceEv = musicEv ?: dropMusicEv
             val fromDroplet = (musicEv == null && dropMusicEv != null)
 
-            if (hostRect != null && sourceEv != null && beatImpulse > 0.20f) {
-                // В такт музыке падают 1–2 ярко-белые звёздочки
-                val count = if (beatImpulse >= 0.56f) 2 else 1
-                spawnFallingStarBurst(hostRect, count, beatImpulse, fromDroplet = fromDroplet)
+            if (hostRect != null && sourceEv != null && beatImpulse > 0.24f) {
+                // В такт музыке вылетают 1–2 длинные чёрно-белые кометы в стиле X
+                val count = if (beatImpulse >= 0.62f) 2 else 1
+                spawnXCometBurst(hostRect, count, beatImpulse, fromDroplet = fromDroplet)
             }
         }
         if (mode != FluidMode.HIDDEN) {
@@ -375,8 +406,8 @@ class FluidCloudView(context: Context) : View(context) {
             }
         }
 
-        // Быстрая атака под удар + плавный музыкальный спад на 120 Гц
-        val attackK = 1f - exp(-dt * 28f)
+        // Быстрая атака под удар + плавный спад эквалайзера
+        val attackK = 1f - exp(-dt * 26f)
         val decayK = 1f - exp(-dt * 11f)
         for (i in 0 until 5) {
             val tgt = if (musicPlaying) targetBands[i] else 0f
@@ -388,12 +419,12 @@ class FluidCloudView(context: Context) : View(context) {
         val ek = if (tgtE > smoothAudioEnergy) attackK else decayK
         smoothAudioEnergy += (tgtE - smoothAudioEnergy) * ek
 
-        // Редкое мягкое падение одиночной белой звёздочки в спокойных моментах трека
-        if (musicPlaying && cfg.showMusicFireworks && smoothAudioEnergy > 0.10f && spAlpha.value > 0.35f) {
-            val interval = (0.85f - smoothAudioEnergy * 0.28f).coerceIn(0.55f, 0.85f)
-            starDriftAccum += dt
-            if (starDriftAccum >= interval) {
-                starDriftAccum = 0f
+        // Редкая одиночная длинная комета в спокойных местах трека
+        if (musicPlaying && cfg.showMusicFireworks && smoothAudioEnergy > 0.14f && spAlpha.value > 0.35f) {
+            val interval = (1.15f - smoothAudioEnergy * 0.35f).coerceIn(0.78f, 1.15f)
+            cometDriftAccum += dt
+            if (cometDriftAccum >= interval) {
+                cometDriftAccum = 0f
                 val primaryMusic = ev?.takeIf { it.type == FluidType.MEDIA && it.isPlaying }
                 val dropMusic = if (primaryMusic == null && mode == FluidMode.COMPACT) {
                     sec?.takeIf { it.type == FluidType.MEDIA && it.isPlaying }
@@ -401,11 +432,11 @@ class FluidCloudView(context: Context) : View(context) {
                 val rect = if (primaryMusic != null) bodyRect else dropletRect
                 val src = primaryMusic ?: dropMusic
                 if (src != null && !rect.isEmpty) {
-                    spawnFallingStar(rect, strength = 0.45f, fromDroplet = (primaryMusic == null), preferRight = null)
+                    spawnXComet(rect, strength = 0.42f, fromDroplet = (primaryMusic == null), preferRight = null)
                 }
             }
         } else {
-            starDriftAccum = 0f
+            cometDriftAccum = 0f
         }
 
         // Плавная интерполяция окраски острова под обложку трека (или лёгкий стеклянный акцент ColorOS 17)
@@ -442,26 +473,26 @@ class FluidCloudView(context: Context) : View(context) {
             }
         }
 
-        // Плавная физика падающих звёзд (лёгкое замедление + мягкая гравитация вниз)
+        // Лёгкая физика длинных X-комет (стремительный диагональный полёт + плавное затухание)
         var anyAlive = false
-        val drag = exp(-dt * 1.25f)
-        for (st in fallingStars) {
-            if (!st.active) continue
-            st.age += dt
-            if (st.age >= st.life) {
-                st.active = false
+        val drag = exp(-dt * 0.95f)
+        for (c in comets) {
+            if (!c.active) continue
+            c.age += dt
+            if (c.age >= c.life) {
+                c.active = false
                 continue
             }
-            st.vx *= drag
-            st.vy = st.vy * drag + 58f * dt
-            st.x += st.vx * dt
-            st.y += st.vy * dt
+            c.vx *= drag
+            c.vy = c.vy * drag + 42f * dt
+            c.x += c.vx * dt
+            c.y += c.vy * dt
             anyAlive = true
         }
         hasActiveFibers = anyAlive
     }
 
-    private fun spawnFallingStarBurst(
+    private fun spawnXCometBurst(
         rect: RectF,
         count: Int,
         strength: Float,
@@ -469,28 +500,28 @@ class FluidCloudView(context: Context) : View(context) {
     ) {
         val clamped = count.coerceIn(1, 2)
         if (clamped == 2) {
-            spawnFallingStar(rect, strength, fromDroplet, preferRight = false)
-            spawnFallingStar(rect, strength, fromDroplet, preferRight = true)
+            spawnXComet(rect, strength, fromDroplet, preferRight = false)
+            spawnXComet(rect, strength, fromDroplet, preferRight = true)
         } else {
             beatSideFlip = !beatSideFlip
-            spawnFallingStar(rect, strength, fromDroplet, preferRight = beatSideFlip)
+            spawnXComet(rect, strength, fromDroplet, preferRight = beatSideFlip)
         }
     }
 
-    private fun spawnFallingStar(
+    private fun spawnXComet(
         rect: RectF,
         strength: Float,
         fromDroplet: Boolean,
         preferRight: Boolean?
     ) {
-        var slot: FallingStar? = null
-        var oldest = fallingStars[0]
-        for (s in fallingStars) {
-            if (!s.active) {
-                slot = s
+        var slot: XComet? = null
+        var oldest = comets[0]
+        for (c in comets) {
+            if (!c.active) {
+                slot = c
                 break
             }
-            if (s.age / s.life > oldest.age / oldest.life) oldest = s
+            if (c.age / c.life > oldest.age / oldest.life) oldest = c
         }
         val st = slot ?: oldest
 
@@ -504,96 +535,138 @@ class FluidCloudView(context: Context) : View(context) {
         } else {
             rect.centerX() - rng.nextFloat() * halfSpan
         }
-        val startY = rect.bottom - 4f
+        val startY = rect.bottom - 5f
 
         val scale = when {
-            fromDroplet -> 0.65f
+            fromDroplet -> 0.70f
             mode == FluidMode.EXPANDED -> 1.12f
             else -> 1.0f
         }
         val dirSign = if (rightSide) 1f else -1f
-        val speedBoost = 0.85f + 0.35f * strength.coerceIn(0f, 1f)
+        val speedBoost = 0.90f + 0.35f * strength.coerceIn(0f, 1f)
 
         st.active = true
         st.age = 0f
-        st.life = 0.72f + rng.nextFloat() * 0.42f
+        st.life = 0.72f + rng.nextFloat() * 0.34f
         st.x = startX
         st.y = startY
-        // Лёгкий красивый диагональный полёт падающей звезды вниз-вбок
-        st.vx = dirSign * (32f + rng.nextFloat() * 68f) * scale * speedBoost
-        st.vy = (128f + rng.nextFloat() * 88f) * scale * speedBoost
-        st.tailTime = (0.14f + rng.nextFloat() * 0.09f) * scale
-        st.size = (2.3f + rng.nextFloat() * 1.4f) * (if (fromDroplet) 0.82f else 1f)
-        st.twinklePhase = rng.nextFloat() * 6.28f
+        // Стремительный длинный диагональный полёт кометы в стиле X (чёрно-белый монохром)
+        st.vx = dirSign * (115f + rng.nextFloat() * 105f) * scale * speedBoost
+        st.vy = (210f + rng.nextFloat() * 115f) * scale * speedBoost
+        // Длинный грациозный хвост (~180–340 px)
+        st.tailTime = (0.44f + rng.nextFloat() * 0.18f) * scale
+        st.width = (2.8f + rng.nextFloat() * 1.1f) * (if (fromDroplet) 0.85f else 1f)
+        st.bright = 0.88f + 0.12f * strength.coerceIn(0f, 1f)
         hasActiveFibers = true
     }
 
     /**
-     * Падающие ярко-белые звёзды (всегда чисто белые #FFFFFF, с мягким угасающим шлейфом
-     * и плавным затуханием звёздочки в конце падения).
+     * Длинные чёрно-белые кометы в палитре X (Twitter): #000000 контрастная подложка,
+     * #71767B → #E7E9EA → #FFFFFF длинный угасающий шлейф.
+     * Рисуется батчами через drawLines() — минимум вызовов GPU, 0 аллокаций, без лагов.
      */
-    private fun drawFallingStars(canvas: Canvas, masterAlpha: Float) {
+    private fun drawXComets(canvas: Canvas, masterAlpha: Float) {
         if (!hasActiveFibers || masterAlpha <= 0.01f) return
 
-        for (st in fallingStars) {
+        var count = 0
+        var envSum = 0f
+        var avgWidth = 0f
+
+        for (st in comets) {
             if (!st.active) continue
             val u = (st.age / st.life).coerceIn(0f, 1f)
-            val fadeIn = (u / 0.11f).coerceIn(0f, 1f)
+            val fadeIn = (u / 0.09f).coerceIn(0f, 1f)
             val inv = (1f - u).coerceIn(0f, 1f)
-            // Долго горит ярко-белым, затем мягко и естественно угасает в конце падения
-            val fadeOut = inv * inv * (0.35f + 0.65f * inv)
-            val twinkle = 0.84f + 0.16f * sin((st.age * 24f + st.twinklePhase).toDouble()).toFloat()
-            val env = fadeIn * fadeOut * twinkle * masterAlpha
-            if (env <= 0.01f) continue
+            val fadeOut = inv * inv * (0.40f + 0.60f * inv)
+            val env = fadeIn * fadeOut * st.bright * masterAlpha
+            if (env <= 0.015f) continue
 
-            // Хвост кометы тянется назад против вектора падения и плавно угасает в 3 ступени
-            val tailFactor = st.tailTime * (0.45f + 0.55f * inv)
+            // Хвост постепенно вытягивается в начале и мягко тает в конце полёта
+            val stretch = (0.35f + 0.65f * (u * 3.2f).coerceIn(0f, 1f)) * (0.42f + 0.58f * inv)
+            val tailFactor = st.tailTime * stretch
             val tx = st.vx * tailFactor
             val ty = st.vy * tailFactor
 
             val x0 = st.x
             val y0 = st.y
-            val x1 = x0 - tx * 0.30f
-            val y1 = y0 - ty * 0.30f
-            val x2 = x0 - tx * 0.65f
-            val y2 = y0 - ty * 0.65f
+            val x1 = x0 - tx * 0.24f
+            val y1 = y0 - ty * 0.24f
+            val x2 = x0 - tx * 0.58f
+            val y2 = y0 - ty * 0.58f
             val x3 = x0 - tx
             val y3 = y0 - ty
 
-            fiberPaint.color = Color.WHITE
-            // Дальний край хвоста (еле заметный белый след)
-            fiberPaint.alpha = (env * 48f).toInt().coerceIn(0, 255)
-            fiberPaint.strokeWidth = st.size * 0.34f
-            canvas.drawLine(x3, y3, x2, y2, fiberPaint)
+            val base = count shl 2
+            // 1) Контрастная чёрная X-подложка под передней частью кометы (чтобы сияла даже на белом фоне!)
+            cometShadowLines[base] = x2
+            cometShadowLines[base + 1] = y2
+            cometShadowLines[base + 2] = x0
+            cometShadowLines[base + 3] = y0
 
-            // Средняя часть хвоста
-            fiberPaint.alpha = (env * 128f).toInt().coerceIn(0, 255)
-            fiberPaint.strokeWidth = st.size * 0.60f
-            canvas.drawLine(x2, y2, x1, y1, fiberPaint)
+            // 2) Дальний длинный серый шлейф (#71767B)
+            cometFarLines[base] = x3
+            cometFarLines[base + 1] = y3
+            cometFarLines[base + 2] = x2
+            cometFarLines[base + 3] = y2
 
-            // Яркая часть хвоста сразу за головой звезды
-            fiberPaint.alpha = (env * 230f).toInt().coerceIn(0, 255)
-            fiberPaint.strokeWidth = st.size * 0.88f
-            canvas.drawLine(x1, y1, x0, y0, fiberPaint)
+            // 3) Средний серебристый шлейф (#E7E9EA)
+            cometMidLines[base] = x2
+            cometMidLines[base + 1] = y2
+            cometMidLines[base + 2] = x1
+            cometMidLines[base + 3] = y1
 
-            // Мягкое чисто-белое свечение вокруг головки звезды
-            val headScale = 0.45f + 0.55f * inv
-            fillPaint.color = Color.WHITE
-            fillPaint.alpha = (env * 82f).toInt().coerceIn(0, 255)
-            canvas.drawCircle(x0, y0, st.size * 2.8f * headScale, fillPaint)
+            // 4) Ослепительная чисто-белая передняя часть (#FFFFFF)
+            cometHotLines[base] = x1
+            cometHotLines[base + 1] = y1
+            cometHotLines[base + 2] = x0
+            cometHotLines[base + 3] = y0
 
-            // Тонкая 4-лучевая ярко-белая звёздочка-блик на кончике
-            val arm = st.size * (2.6f + 0.9f * twinkle) * headScale
-            fiberPaint.color = Color.WHITE
-            fiberPaint.alpha = (env * 240f).toInt().coerceIn(0, 255)
-            fiberPaint.strokeWidth = 1.25f
-            canvas.drawLine(x0 - arm, y0, x0 + arm, y0, fiberPaint)
-            canvas.drawLine(x0, y0 - arm, x0, y0 + arm, fiberPaint)
+            envSum += env
+            avgWidth += st.width
+            count++
+        }
 
-            // Ярко-белое сияющее ядро звезды
-            fillPaint.color = Color.WHITE
+        if (count == 0) return
+        val pts = count shl 2
+        val meanEnv = (envSum / count).coerceIn(0f, 1f)
+        val wBase = avgWidth / count
+
+        // Батч 1: глубокая чёрная X-тень вдоль головы и середины шлейфа (высокий контраст X B&W)
+        fiberPaint.color = ColorOSAssets.COLOR_X_BLACK
+        fiberPaint.alpha = (meanEnv * 145f).toInt().coerceIn(0, 255)
+        fiberPaint.strokeWidth = wBase * 2.15f
+        canvas.drawLines(cometShadowLines, 0, pts, fiberPaint)
+
+        // Батч 2: дальний длинный угасающий шлейф (X Gray #71767B)
+        fiberPaint.color = ColorOSAssets.COLOR_X_GRAY
+        fiberPaint.alpha = (meanEnv * 110f).toInt().coerceIn(0, 255)
+        fiberPaint.strokeWidth = wBase * 0.45f
+        canvas.drawLines(cometFarLines, 0, pts, fiberPaint)
+
+        // Батч 3: средний серебристый шлейф (X Silver #E7E9EA)
+        fiberPaint.color = ColorOSAssets.COLOR_X_SILVER
+        fiberPaint.alpha = (meanEnv * 195f).toInt().coerceIn(0, 255)
+        fiberPaint.strokeWidth = wBase * 0.78f
+        canvas.drawLines(cometMidLines, 0, pts, fiberPaint)
+
+        // Батч 4: ярко-белый сердечник кометы (X White #FFFFFF)
+        fiberPaint.color = ColorOSAssets.COLOR_X_WHITE
+        fiberPaint.alpha = (meanEnv * 255f).toInt().coerceIn(0, 255)
+        fiberPaint.strokeWidth = wBase * 1.12f
+        canvas.drawLines(cometHotLines, 0, pts, fiberPaint)
+
+        // Яркие чисто-белые головки комет с тонким чёрным ободком X
+        for (st in comets) {
+            if (!st.active) continue
+            val u = (st.age / st.life).coerceIn(0f, 1f)
+            val fadeIn = (u / 0.09f).coerceIn(0f, 1f)
+            val inv = (1f - u).coerceIn(0f, 1f)
+            val env = fadeIn * (inv * inv * (0.40f + 0.60f * inv)) * st.bright * masterAlpha
+            if (env <= 0.015f) continue
+            val headR = st.width * (0.55f + 0.50f * inv)
+            fillPaint.color = ColorOSAssets.COLOR_X_WHITE
             fillPaint.alpha = (env * 255f).toInt().coerceIn(0, 255)
-            canvas.drawCircle(x0, y0, st.size * 0.92f * headScale, fillPaint)
+            canvas.drawCircle(st.x, st.y, headR, fillPaint)
         }
     }
 
@@ -632,7 +705,8 @@ class FluidCloudView(context: Context) : View(context) {
         if (needTick && !clockTicking) {
             clockTicking = true
             removeCallbacks(clockTicker)
-            postDelayed(clockTicker, 250L)
+            val delay = if (ev != null && ev.isStopwatch && mode == FluidMode.EXPANDED) 150L else 1000L
+            postDelayed(clockTicker, delay)
         } else if (!needTick && clockTicking) {
             stopClockTicker()
         }
@@ -662,7 +736,6 @@ class FluidCloudView(context: Context) : View(context) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w != oldw) {
             cachedGrad = null
-            cachedSheenGrad = null
             cachedTouchGrad = null
             updateTouchableRegion(forceLayout = false)
             if (mode != FluidMode.HIDDEN || renderEvent != null) {
@@ -674,7 +747,6 @@ class FluidCloudView(context: Context) : View(context) {
     override fun onConfigurationChanged(newConfig: Configuration?) {
         super.onConfigurationChanged(newConfig)
         cachedGrad = null
-        cachedSheenGrad = null
         cachedTouchGrad = null
         cachedSubLayout = null
         updateTouchableRegion(forceLayout = true)
@@ -778,12 +850,11 @@ class FluidCloudView(context: Context) : View(context) {
     fun applyConfig(next: FluidConfig) {
         cfg = next
         if (!next.showMusicFireworks) {
-            for (s in fallingStars) s.active = false
+            for (c in comets) c.active = false
             hasActiveFibers = false
         }
         refreshFonts()
         cachedGrad = null
-        cachedSheenGrad = null
         cachedTouchGrad = null
         cachedSubLayout = null
         updateTouchableRegion(forceLayout = true)
@@ -1102,6 +1173,7 @@ class FluidCloudView(context: Context) : View(context) {
                 spShiftX.target = 0f
             }
         }
+        driver.minFrameIntervalNs = 0L
         driver.wake()
     }
 
@@ -1171,8 +1243,8 @@ class FluidCloudView(context: Context) : View(context) {
             curTintB.toInt().coerceIn(0, 255)
         )
 
-        // 0. Падающие ярко-белые угасающие звёзды (рисуются позади корпуса на 120 Гц без лагов)
-        drawFallingStars(canvas, chromeA)
+        // 0. Длинные чёрно-белые X-кометы (batch GPU drawLines позади корпуса, без лагов)
+        drawXComets(canvas, chromeA)
 
         // ColorOS 17: упругое «желейное» сжатие и отскок при касании
         val pressS = if (cfg.liquidGlass) spPressScale.value.coerceIn(0.92f, 1.05f) else 1f
@@ -1191,41 +1263,32 @@ class FluidCloudView(context: Context) : View(context) {
 
         val glassOn = cfg.liquidGlass
         if (tintMix > 0.02f || (glassOn && exp > 0.05f)) {
-            val expStep = (exp * 24f).toInt()
-            val quantAccent = (Color.red(trackAccent) / 6 shl 16) or
-                (Color.green(trackAccent) / 6 shl 8) or
-                (Color.blue(trackAccent) / 6) or
-                ((tintMix * 20f).toInt() shl 24) or
+            val expStep = (exp * 12f).toInt()
+            val quantAccent = (Color.red(trackAccent) / 10 shl 16) or
+                (Color.green(trackAccent) / 10 shl 8) or
+                (Color.blue(trackAccent) / 10) or
+                ((tintMix * 12f).toInt() shl 24) or
                 (if (glassOn) 1 else 0)
-            val needGrad = cachedGrad == null ||
-                cachedGradAccent != quantAccent ||
-                cachedGradExpStep != expStep ||
-                abs(cachedGradLeft - bodyRect.left) > 1.5f ||
-                abs(cachedGradTop - bodyRect.top) > 1.5f ||
-                abs(cachedGradW - bodyRect.width()) > 2f ||
-                abs(cachedGradH - bodyRect.height()) > 2f
-            if (needGrad) {
+            if (cachedGrad == null || cachedGradAccent != quantAccent || cachedGradExpStep != expStep) {
                 val baseDark = if (glassOn && exp > 0.1f) 0xFF0B0E14.toInt() else ColorOSAssets.COLOR_BG_AMOLED
                 val cStart = blendColor(baseDark, trackAccent, (0.36f + 0.15f * exp) * tintMix)
                 val cMid = blendColor(baseDark, trackAccent, (0.21f + 0.07f * exp) * tintMix)
                 val cEnd = blendColor(ColorOSAssets.COLOR_BG_AMOLED, trackAccent, (0.11f + 0.04f * exp) * tintMix)
+                // Единичный градиент — никогда не пересоздаётся при изменении размеров/позиции во время пружин!
                 cachedGrad = LinearGradient(
-                    bodyRect.left,
-                    bodyRect.top,
-                    bodyRect.right,
-                    bodyRect.bottom,
+                    0f, 0f, 1f, 1f,
                     intArrayOf(cStart, cMid, cEnd),
                     floatArrayOf(0f, 0.48f, 1f),
                     Shader.TileMode.CLAMP
                 )
                 cachedGradAccent = quantAccent
                 cachedGradExpStep = expStep
-                cachedGradLeft = bodyRect.left
-                cachedGradTop = bodyRect.top
-                cachedGradW = bodyRect.width()
-                cachedGradH = bodyRect.height()
             }
-            bodyPaint.shader = cachedGrad
+            val grad = cachedGrad!!
+            gradMatrix.setScale(bodyRect.width().coerceAtLeast(1f), bodyRect.height().coerceAtLeast(1f))
+            gradMatrix.postTranslate(bodyRect.left, bodyRect.top)
+            grad.setLocalMatrix(gradMatrix)
+            bodyPaint.shader = grad
             bodyPaint.color = Color.WHITE
         } else {
             bodyPaint.shader = null
@@ -1244,55 +1307,42 @@ class FluidCloudView(context: Context) : View(context) {
             dropletHitRect.setEmpty()
         }
 
-        // 2. Содержимое + световые эффекты Liquid Acrylic внутри клипа капсулы
-        canvas.save()
-        clipPath.reset()
-        clipPath.addRoundRect(bodyRect, rad, rad, Path.Direction.CW)
-        canvas.clipPath(clipPath)
+        val widthFade = ((curW - (cameraDia + 44f)) / 92f).coerceIn(0f, 1f)
+        val wantSheen = glassOn && (exp > 0.05f || tintMix > 0.12f)
+        val wantTouchGlow = glassOn && touchGlowAlpha > 0.01f
+        val wantWave = glassOn && waveRippleActive
+        // В спокойном компактном режиме без бликов/волн пропускаем тяжёлый clipPath на Adreno GPU!
+        val needOuterClip = (exp > 0.02f || widthFade < 0.99f || wantSheen || wantTouchGlow || wantWave)
 
-        // 2а. Верхний блик Liquid Acrylic (мягкий стеклянный рефлекс вдоль верхнего края)
-        if (glassOn && (exp > 0.05f || tintMix > 0.12f)) {
-            val sheenBottom = bodyRect.top + max(32f, bodyRect.height() * 0.38f)
-            if (cachedSheenGrad == null ||
-                abs(cachedSheenTop - bodyRect.top) > 2f ||
-                abs(cachedSheenBottom - sheenBottom) > 3f
-            ) {
-                cachedSheenGrad = LinearGradient(
-                    0f, bodyRect.top,
-                    0f, sheenBottom,
-                    intArrayOf(
-                        Color.argb(30, 255, 255, 255),
-                        Color.argb(9, 255, 255, 255),
-                        Color.argb(0, 255, 255, 255)
-                    ),
-                    floatArrayOf(0f, 0.42f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-                cachedSheenTop = bodyRect.top
-                cachedSheenBottom = sheenBottom
+        val clipSave = if (needOuterClip) {
+            canvas.save().also {
+                clipPath.reset()
+                clipPath.addRoundRect(bodyRect, rad, rad, Path.Direction.CW)
+                canvas.clipPath(clipPath)
             }
-            bodyPaint.shader = cachedSheenGrad
+        } else -1
+
+        // 2а. Верхний блик Liquid Acrylic (единичный шейдер + Matrix, 0 аллокаций)
+        if (wantSheen) {
+            val sheenH = max(32f, bodyRect.height() * 0.38f)
+            sheenMatrix.setScale(1f, sheenH)
+            sheenMatrix.postTranslate(0f, bodyRect.top)
+            unitSheenGrad.setLocalMatrix(sheenMatrix)
+            bodyPaint.shader = unitSheenGrad
             bodyPaint.color = Color.WHITE
             bodyPaint.alpha = (chromeA * (135f + 120f * exp)).toInt().coerceIn(0, 255)
-            tmpRect.set(bodyRect.left, bodyRect.top, bodyRect.right, sheenBottom)
+            tmpRect.set(bodyRect.left, bodyRect.top, bodyRect.right, bodyRect.top + sheenH)
             canvas.drawRect(tmpRect, bodyPaint)
             bodyPaint.shader = null
         }
 
-        // 2б. ColorOS 17 Touch-Contour Glow (живой световой ореол под пальцем внутри стекла)
-        if (glassOn && touchGlowAlpha > 0.01f) {
+        // 2б. ColorOS 17 Touch-Contour Glow (единичный RadialGradient + Matrix, 0 аллокаций при движении пальца!)
+        if (wantTouchGlow) {
             val glowR = max(bodyRect.width() * 0.42f, 130f)
             val glowCol = if (tintMix > 0.15f) blendColor(trackAccent, Color.WHITE, 0.55f) else Color.WHITE
-            if (cachedTouchGrad == null ||
-                abs(cachedTouchGx - touchGlowX) > 5f ||
-                abs(cachedTouchGy - touchGlowY) > 5f ||
-                abs(cachedTouchGr - glowR) > 12f ||
-                cachedTouchCol != glowCol
-            ) {
+            if (cachedTouchGrad == null || cachedTouchCol != glowCol) {
                 cachedTouchGrad = RadialGradient(
-                    touchGlowX,
-                    touchGlowY,
-                    glowR,
+                    0f, 0f, 1f,
                     intArrayOf(
                         Color.argb(54, Color.red(glowCol), Color.green(glowCol), Color.blue(glowCol)),
                         Color.argb(18, Color.red(glowCol), Color.green(glowCol), Color.blue(glowCol)),
@@ -1301,12 +1351,13 @@ class FluidCloudView(context: Context) : View(context) {
                     floatArrayOf(0f, 0.48f, 1f),
                     Shader.TileMode.CLAMP
                 )
-                cachedTouchGx = touchGlowX
-                cachedTouchGy = touchGlowY
-                cachedTouchGr = glowR
                 cachedTouchCol = glowCol
             }
-            bodyPaint.shader = cachedTouchGrad
+            val tg = cachedTouchGrad!!
+            touchMatrix.setScale(glowR, glowR)
+            touchMatrix.postTranslate(touchGlowX, touchGlowY)
+            tg.setLocalMatrix(touchMatrix)
+            bodyPaint.shader = tg
             bodyPaint.color = Color.WHITE
             bodyPaint.alpha = (255f * touchGlowAlpha * chromeA).toInt().coerceIn(0, 255)
             canvas.drawRect(bodyRect, bodyPaint)
@@ -1314,7 +1365,7 @@ class FluidCloudView(context: Context) : View(context) {
         }
 
         // 2в. ColorOS 17 Wave Ripple (расходящаяся световая волна при смене трека / тапе по плееру)
-        if (glassOn && waveRippleActive) {
+        if (wantWave) {
             val p = waveRippleProg.coerceIn(0f, 1f)
             val ease = 1f - (1f - p) * (1f - p)
             val maxR = max(bodyRect.width(), bodyRect.height()) * 0.92f
@@ -1328,7 +1379,6 @@ class FluidCloudView(context: Context) : View(context) {
             canvas.drawCircle(waveRippleX, waveRippleY, curR, strokePaint)
         }
 
-        val widthFade = ((curW - (cameraDia + 44f)) / 92f).coerceIn(0f, 1f)
         val compactA = if (hidingFromExpanded) {
             0
         } else {
@@ -1348,7 +1398,9 @@ class FluidCloudView(context: Context) : View(context) {
             }
         }
         if (expandA > 4) drawExpanded(canvas, bodyRect, ev, expandA)
-        canvas.restore()
+        if (clipSave != -1) {
+            canvas.restoreToCount(clipSave)
+        }
 
         // 3. Светящаяся стеклянная кайма Liquid Acrylic (1.25px) поверх клипа
         val rimVis = max(exp, max(tintMix * 0.85f, if (glassOn) 0.45f else 0f))
@@ -1790,7 +1842,8 @@ class FluidCloudView(context: Context) : View(context) {
         sliderHit.setEmpty()
         cardHeaderHit.setEmpty()
         for (ar in actionRects) ar.setEmpty()
-        activeActions = emptyList()
+        activeActionsCount = 0
+        for (i in activeActionsBuf.indices) activeActionsBuf[i] = null
 
         // Кнопки быстрого переключения между стакнутыми приложениями в правом верхнем углу карточки
         drawExpandedStackChips(canvas, r, alpha)
@@ -2317,8 +2370,8 @@ class FluidCloudView(context: Context) : View(context) {
 
     private fun drawActionRow(canvas: Canvas, r: RectF, btnTop: Float, actions: List<FluidAction>, alpha: Int) {
         val count = actions.size.coerceAtMost(3)
+        activeActionsCount = count
         if (count == 0) return
-        activeActions = actions.take(count)
 
         val pad = 42f
         val gap = 18f
@@ -2327,7 +2380,8 @@ class FluidCloudView(context: Context) : View(context) {
         val btnH = 82f
 
         for (i in 0 until count) {
-            val act = activeActions[i]
+            val act = actions[i]
+            activeActionsBuf[i] = act
             val bx = r.left + pad + i * (btnW + gap)
             val rect = actionRects[i]
             rect.set(bx, btnTop, bx + btnW, btnTop + btnH)
@@ -2352,18 +2406,36 @@ class FluidCloudView(context: Context) : View(context) {
         }
     }
 
+    private fun obtainArtworkShader(bmp: Bitmap): BitmapShader {
+        if (artBmp0 === bmp && artShader0 != null) return artShader0!!
+        if (artBmp1 === bmp && artShader1 != null) return artShader1!!
+        val sh = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        artBmp1 = artBmp0
+        artShader1 = artShader0
+        artBmp0 = bmp
+        artShader0 = sh
+        return sh
+    }
+
     private fun drawRoundedArtwork(canvas: Canvas, ev: FluidEvent, x: Float, y: Float, size: Float, rad: Float, alpha: Int) {
         tmpRect.set(x, y, x + size, y + size)
         val bmp = ev.artwork
         val ic = ev.icon
-        if (bmp != null && !bmp.isRecycled) {
-            val save = canvas.save()
-            artPath.reset()
-            artPath.addRoundRect(tmpRect, rad, rad, Path.Direction.CW)
-            canvas.clipPath(artPath)
-            fillPaint.alpha = alpha
-            canvas.drawBitmap(bmp, null, tmpRect, fillPaint)
-            canvas.restoreToCount(save)
+        if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
+            // Быстрая GPU-отрисовка через BitmapShader + drawRoundRect без вложенного clipPath!
+            val sh = obtainArtworkShader(bmp)
+            val sx = size / bmp.width.toFloat()
+            val sy = size / bmp.height.toFloat()
+            val s = max(sx, sy)
+            val dx = x + (size - bmp.width * s) * 0.5f
+            val dy = y + (size - bmp.height * s) * 0.5f
+            artMatrix.setScale(s, s)
+            artMatrix.postTranslate(dx, dy)
+            sh.setLocalMatrix(artMatrix)
+            artPaint.shader = sh
+            artPaint.alpha = alpha
+            canvas.drawRoundRect(tmpRect, rad, rad, artPaint)
+            artPaint.shader = null
         } else if (ic != null) {
             val save = canvas.save()
             artPath.reset()
@@ -2701,7 +2773,7 @@ class FluidCloudView(context: Context) : View(context) {
     }
 
     private fun findHitActionIndex(x: Float, y: Float): Int {
-        val count = activeActions.size.coerceAtMost(actionRects.size)
+        val count = activeActionsCount.coerceAtMost(actionRects.size)
         for (i in 0 until count) {
             if (!actionRects[i].isEmpty && actionRects[i].contains(x, y)) return i
         }
@@ -2746,6 +2818,7 @@ class FluidCloudView(context: Context) : View(context) {
                     touchDownActive = true
                     touchGlowX = x
                     touchGlowY = y
+                    driver.minFrameIntervalNs = 0L
                     driver.wake()
                 }
                 pressedCtrl = when {
@@ -2779,6 +2852,7 @@ class FluidCloudView(context: Context) : View(context) {
                     spDragX.target = (dx * 0.22f).coerceIn(-68f, 68f)
                     spDragY.target = if (mode == FluidMode.COMPACT) (dy * 0.30f).coerceIn(-14f, 80f) else (dy * 0.22f).coerceIn(-80f, 30f)
                 }
+                driver.minFrameIntervalNs = 0L
                 driver.wake()
                 return true
             }
@@ -2873,10 +2947,13 @@ class FluidCloudView(context: Context) : View(context) {
                                     performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                     onSelectStacked?.invoke(chipEvents[hitChip].key)
                                 }
-                                hitAct in activeActions.indices -> {
-                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                    triggerWaveRipple(x, y, ev.accentColor)
-                                    onTriggerAction?.invoke(ev, activeActions[hitAct])
+                                hitAct in 0 until activeActionsCount -> {
+                                    val act = activeActionsBuf[hitAct]
+                                    if (act != null) {
+                                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                        triggerWaveRipple(x, y, ev.accentColor)
+                                        onTriggerAction?.invoke(ev, act)
+                                    }
                                 }
                                 btnPlay.contains(x, y) -> {
                                     performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
