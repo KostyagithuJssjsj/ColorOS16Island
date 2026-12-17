@@ -15,6 +15,7 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.graphics.Shader
@@ -217,6 +218,8 @@ object AppleCamlEngine {
         val transform: TransformSpec,
         val compositingFilter: String?,
         val contentsSrc: String?,
+        val contentsMultiplyColor: Int?,
+        val beginTime: Float,
         val gaussianBlurRadius: Float,
         val biasAmount: Float,
         // CAShapeLayer
@@ -404,16 +407,18 @@ object AppleCamlEngine {
         val ay = anchor.getOrElse(1) { 0.5f }
 
         val opacity = parser.getAttributeValue(null, "opacity")?.toFloatOrNull() ?: 1f
-        val hidden = parser.getAttributeValue(null, "hidden") == "true"
-        val masksToBounds = parser.getAttributeValue(null, "masksToBounds") == "true"
-        val geometryFlipped = parser.getAttributeValue(null, "geometryFlipped") == "true"
+        val hidden = isBoolTrue(parser.getAttributeValue(null, "hidden"))
+        val masksToBounds = isBoolTrue(parser.getAttributeValue(null, "masksToBounds"))
+        val geometryFlipped = isBoolTrue(parser.getAttributeValue(null, "geometryFlipped"))
         val cornerRadius = parser.getAttributeValue(null, "cornerRadius")?.toFloatOrNull() ?: 0f
-        val continuousCorners = parser.getAttributeValue(null, "continuousCorners") == "true" ||
+        val continuousCorners = isBoolTrue(parser.getAttributeValue(null, "continuousCorners")) ||
             parser.getAttributeValue(null, "cornerCurve") == "continuous"
         var bgColor = parseColor(parser.getAttributeValue(null, "backgroundColor"))
         var borderColor = parseColor(parser.getAttributeValue(null, "borderColor"))
         val borderWidth = parser.getAttributeValue(null, "borderWidth")?.toFloatOrNull() ?: 0f
         val transform = parseTransform(parser.getAttributeValue(null, "transform"))
+        val contentsMultiplyColor = parseColor(parser.getAttributeValue(null, "contentsMultiplyColor"))
+        val layerBeginTime = parser.getAttributeValue(null, "beginTime")?.toFloatOrNull() ?: 0f
 
         // Shape attributes
         val path = ParsedPath.parse(parser.getAttributeValue(null, "path"))
@@ -457,23 +462,38 @@ object AppleCamlEngine {
 
             when (parser.name) {
                 "backgroundColor" -> {
-                    parseColor(parser.getAttributeValue(null, "value"))?.let { bgColor = it }
+                    parseColor(
+                        parser.getAttributeValue(null, "value"),
+                        parser.getAttributeValue(null, "opacity")
+                    )?.let { bgColor = it }
                     skipElement(parser)
                 }
                 "borderColor" -> {
-                    parseColor(parser.getAttributeValue(null, "value"))?.let { borderColor = it }
+                    parseColor(
+                        parser.getAttributeValue(null, "value"),
+                        parser.getAttributeValue(null, "opacity")
+                    )?.let { borderColor = it }
                     skipElement(parser)
                 }
                 "fillColor" -> {
-                    parseColor(parser.getAttributeValue(null, "value"))?.let { fillColor = it }
+                    parseColor(
+                        parser.getAttributeValue(null, "value"),
+                        parser.getAttributeValue(null, "opacity")
+                    )?.let { fillColor = it }
                     skipElement(parser)
                 }
                 "strokeColor" -> {
-                    parseColor(parser.getAttributeValue(null, "value"))?.let { strokeColor = it }
+                    parseColor(
+                        parser.getAttributeValue(null, "value"),
+                        parser.getAttributeValue(null, "opacity")
+                    )?.let { strokeColor = it }
                     skipElement(parser)
                 }
                 "foregroundColor" -> {
-                    parseColor(parser.getAttributeValue(null, "value"))?.let { foregroundColor = it }
+                    parseColor(
+                        parser.getAttributeValue(null, "value"),
+                        parser.getAttributeValue(null, "opacity")
+                    )?.let { foregroundColor = it }
                     skipElement(parser)
                 }
                 "contents" -> {
@@ -498,11 +518,15 @@ object AppleCamlEngine {
                         val fe = parser.next()
                         if (fe == XmlPullParser.END_DOCUMENT || (fe == XmlPullParser.END_TAG && parser.depth == d)) break
                         if (fe == XmlPullParser.START_TAG && parser.name == "CAFilter") {
+                            val enabledAttr = parser.getAttributeValue(null, "enabled")
+                            val isEnabled = enabledAttr == null || isBoolTrue(enabledAttr)
                             val fn = parser.getAttributeValue(null, "filter") ?: parser.getAttributeValue(null, "name")
-                            if (fn == "gaussianBlur") {
-                                gaussianBlur = parser.getAttributeValue(null, "inputRadius")?.toFloatOrNull() ?: 0f
-                            } else if (fn == "bias") {
-                                biasAmount = parser.getAttributeValue(null, "inputAmount")?.toFloatOrNull() ?: 0f
+                            if (isEnabled) {
+                                if (fn == "gaussianBlur") {
+                                    gaussianBlur = parser.getAttributeValue(null, "inputRadius")?.toFloatOrNull() ?: 0f
+                                } else if (fn == "bias") {
+                                    biasAmount = parser.getAttributeValue(null, "inputAmount")?.toFloatOrNull() ?: 0f
+                                }
                             }
                             skipElement(parser)
                         }
@@ -527,7 +551,7 @@ object AppleCamlEngine {
                     while (true) {
                         val ae = parser.next()
                         if (ae == XmlPullParser.END_DOCUMENT || (ae == XmlPullParser.END_TAG && parser.depth == d)) break
-                        if (ae == XmlPullParser.START_TAG && parser.name == "p") {
+                        if (ae == XmlPullParser.START_TAG && (parser.name == "p" || parser.name == "animation")) {
                             parseAnimationElement(parser, parser.getAttributeValue(null, "key"))?.let {
                                 staticAnims.add(it)
                             }
@@ -564,6 +588,8 @@ object AppleCamlEngine {
             transform = transform,
             compositingFilter = compositingFilter,
             contentsSrc = contentsSrc,
+            contentsMultiplyColor = contentsMultiplyColor,
+            beginTime = layerBeginTime,
             gaussianBlurRadius = gaussianBlur,
             biasAmount = biasAmount,
             path = path,
@@ -612,7 +638,10 @@ object AppleCamlEngine {
             val ev = parser.next()
             if (ev == XmlPullParser.END_DOCUMENT || (ev == XmlPullParser.END_TAG && parser.depth == d)) break
             if (ev == XmlPullParser.START_TAG && parser.name == "CGColor") {
-                parseColor(parser.getAttributeValue(null, "value"))?.let { out.add(it) }
+                parseColor(
+                    parser.getAttributeValue(null, "value"),
+                    parser.getAttributeValue(null, "opacity")
+                )?.let { out.add(it) }
                 skipElement(parser)
             }
         }
@@ -714,7 +743,7 @@ object AppleCamlEngine {
         val duration = parser.getAttributeValue(null, "duration")?.toFloatOrNull() ?: 0.35f
         val beginTime = parser.getAttributeValue(null, "beginTime")?.toFloatOrNull() ?: 0f
         val speed = parser.getAttributeValue(null, "speed")?.toFloatOrNull() ?: 1f
-        val autoreverses = parser.getAttributeValue(null, "autoreverses") == "true"
+        val autoreverses = isBoolTrue(parser.getAttributeValue(null, "autoreverses"))
         val repeatStr = parser.getAttributeValue(null, "repeatCount")
         val repeatCount = when {
             repeatStr == null -> 1f
@@ -811,14 +840,17 @@ object AppleCamlEngine {
         )
     }
 
+    private fun isBoolTrue(v: String?): Boolean = v == "true" || v == "1"
+
     private fun parseTypedValue(parser: XmlPullParser): Any? {
         val type = parser.getAttributeValue(null, "type") ?: ""
         val raw = parser.getAttributeValue(null, "value")
+        val op = parser.getAttributeValue(null, "opacity")
         return when (type) {
             "real", "float", "double" -> raw?.toFloatOrNull() ?: 0f
             "integer" -> raw?.toFloatOrNull() ?: 0f
-            "bool" -> raw == "true" || raw == "1"
-            "CGColor" -> parseColor(raw)
+            "bool" -> isBoolTrue(raw)
+            "CGColor" -> parseColor(raw, op)
             "CGPoint" -> parseFloatList(raw)
             "CGPath" -> ParsedPath.parse(raw)
             "string" -> raw ?: ""
@@ -829,9 +861,10 @@ object AppleCamlEngine {
     private fun parseElementValue(parser: XmlPullParser): Any? {
         val tag = parser.name
         val raw = parser.getAttributeValue(null, "value")
+        val op = parser.getAttributeValue(null, "opacity")
         return when (tag) {
             "real", "integer" -> raw?.toFloatOrNull() ?: 0f
-            "CGColor" -> parseColor(raw)
+            "CGColor" -> parseColor(raw, op)
             "string" -> raw ?: ""
             else -> parseTypedValue(parser)
         }
@@ -855,33 +888,34 @@ object AppleCamlEngine {
     }
 
     /**
-     * Parses Apple CAML color strings:
+     * Parses Apple CAML color strings with optional XML `opacity` attribute:
      *  - "r g b" (Display-P3 / sRGB floats, clamped to [0, 1])
      *  - "r g b a"
      *  - "g" or "g a" (grayscale)
      */
-    fun parseColor(raw: String?): Int? {
+    fun parseColor(raw: String?, opacityAttr: String? = null): Int? {
         if (raw.isNullOrBlank()) return null
         val f = parseFloatList(raw)
         if (f.isEmpty()) return null
+        val opMult = opacityAttr?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 1f
         return when (f.size) {
             1 -> {
                 val g = (f[0].coerceIn(0f, 1f) * 255f).toInt()
-                Color.argb(255, g, g, g)
+                Color.argb((255f * opMult).toInt().coerceIn(0, 255), g, g, g)
             }
             2 -> {
                 val g = (f[0].coerceIn(0f, 1f) * 255f).toInt()
-                val a = (f[1].coerceIn(0f, 1f) * 255f).toInt()
+                val a = (f[1].coerceIn(0f, 1f) * opMult * 255f).toInt().coerceIn(0, 255)
                 Color.argb(a, g, g, g)
             }
             3 -> Color.argb(
-                255,
+                (255f * opMult).toInt().coerceIn(0, 255),
                 (f[0].coerceIn(0f, 1f) * 255f).toInt(),
                 (f[1].coerceIn(0f, 1f) * 255f).toInt(),
                 (f[2].coerceIn(0f, 1f) * 255f).toInt()
             )
             else -> Color.argb(
-                (f[3].coerceIn(0f, 1f) * 255f).toInt(),
+                (f[3].coerceIn(0f, 1f) * opMult * 255f).toInt().coerceIn(0, 255),
                 (f[0].coerceIn(0f, 1f) * 255f).toInt(),
                 (f[1].coerceIn(0f, 1f) * 255f).toInt(),
                 (f[2].coerceIn(0f, 1f) * 255f).toInt()
@@ -1170,6 +1204,11 @@ object AppleCamlEngine {
             // Apply from base ancestor down to concrete state
             for (i in chain.indices.reversed()) {
                 for (sv in chain[i].setValues) {
+                    // Prevent competing position vs position.x/position.y animations (e.g. FaceID-Trailing.ca)
+                    if (sv.keyPath == "position") {
+                        out.remove(sv.targetId to "position.x")
+                        out.remove(sv.targetId to "position.y")
+                    }
                     out[sv.targetId to sv.keyPath] = sv.value
                 }
             }
@@ -1205,7 +1244,9 @@ object AppleCamlEngine {
             val cur = readProperty(rt, anim.keyPath)
             val fromV = anim.fromValue ?: cur
             val toV = anim.toValue ?: cur
-            activeAnims.add(ActiveAnim(targetId, anim.keyPath, anim, 0f, fromV, toV))
+            // Respect negative layer beginTime phase offset (e.g. FaceID-Trailing 3D orbital rings)
+            val phaseOffset = if (rt.def.beginTime < 0f) (-rt.def.beginTime) * anim.speed else 0f
+            activeAnims.add(ActiveAnim(targetId, anim.keyPath, anim, phaseOffset, fromV, toV))
         }
 
         private fun startTransitionAnim(
@@ -1540,7 +1581,8 @@ object AppleCamlEngine {
 
             val compFilter = rt.def.compositingFilter
             val hasMask = rt.mask != null
-            val needsSaveLayer = hasMask || !compFilter.isNullOrEmpty() || (rt.opacity < 0.995f && rt.sublayers.isNotEmpty())
+            val hasDestOutChild = rt.sublayers.any { !it.hidden && it.def.compositingFilter == "destOut" }
+            val needsSaveLayer = hasMask || hasDestOutChild || !compFilter.isNullOrEmpty() || (rt.opacity < 0.995f && rt.sublayers.isNotEmpty())
 
             canvas.save()
             if (!isRoot) {
@@ -1613,7 +1655,7 @@ object AppleCamlEngine {
             if (needsSaveLayer) {
                 layerPaint.reset()
                 layerPaint.isAntiAlias = true
-                layerPaint.alpha = if (hasMask || !compFilter.isNullOrEmpty()) (effAlpha * 255f).toInt() else (rt.opacity * 255f).toInt()
+                layerPaint.alpha = (effAlpha * 255f).toInt().coerceIn(0, 255)
                 applyCompositingFilter(layerPaint, compFilter)
                 // Generous offscreen bounds around layer
                 val pad = max(rt.boundsW, rt.boundsH).coerceAtLeast(120f) * 1.6f
@@ -1764,7 +1806,11 @@ object AppleCamlEngine {
                 if (bmp != null && bw > 0f && bh > 0f) {
                     bmpPaint.alpha = (alpha * 255f).toInt().coerceIn(0, 255)
                     bmpPaint.maskFilter = blurMask
-                    bmpPaint.colorFilter = biasFilter
+                    val mulCol = rt.def.contentsMultiplyColor
+                    bmpPaint.colorFilter = when {
+                        mulCol != null -> PorterDuffColorFilter(mulCol, PorterDuff.Mode.MULTIPLY)
+                        else -> biasFilter
+                    }
                     canvas.save()
                     if (yUp) {
                         // Flip image upright in Y-up CoreAnimation space

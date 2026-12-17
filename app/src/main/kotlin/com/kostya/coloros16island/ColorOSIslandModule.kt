@@ -54,6 +54,7 @@ import java.lang.ref.WeakReference
 import java.util.Locale
 import java.util.WeakHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 class ColorOSIslandModule : XposedModule() {
@@ -75,11 +76,12 @@ class ColorOSIslandModule : XposedModule() {
         private const val KEY_HOTSPOT = "hotspot_active"
         private const val KEY_CALL_FALLBACK = "call_telephony_fallback"
         private val TIME_PATTERN = Regex("\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b")
+        // Жёсткая гарантия единственного экземпляра острова на весь процесс com.android.systemui
+        private val globalBooted = AtomicBoolean(false)
     }
 
     private val main = Handler(Looper.getMainLooper())
     private val bgExecutor = Executors.newSingleThreadExecutor()
-    private var initialized = false
     private var sysCtx: Context? = null
     private var windowMgr: FluidWindowManager? = null
     private var controlCenterMgr: ControlCenterWindowManager? = null
@@ -125,8 +127,19 @@ class ColorOSIslandModule : XposedModule() {
     private var currentSbAlpha = 1f
     private var sbAnimator: ValueAnimator? = null
 
+    private fun isMainSystemUiProcess(): Boolean {
+        val proc = runCatching { Application.getProcessName() }.getOrNull()
+        return proc.isNullOrEmpty() || proc == SYSTEMUI_PKG
+    }
+
     override fun onPackageLoaded(param: PackageLoadedParam) {
         if (param.packageName != SYSTEMUI_PKG || !param.isFirstPackage) return
+        // Критично: отсекаем подпроцессы com.android.systemui:screenshot, :recents, :aod и т.д.
+        // Иначе в момент создания скриншота/анимации поднимается второй дублирующий остров!
+        if (!isMainSystemUiProcess()) {
+            Log.i(TAG, "Skipping non-main SystemUI subprocess: ${runCatching { Application.getProcessName() }.getOrNull()}")
+            return
+        }
         Log.i(TAG, "ColorOS16Island v5.0 loaded in $SYSTEMUI_PKG")
 
         val loader = param.defaultClassLoader
@@ -142,16 +155,6 @@ class ColorOSIslandModule : XposedModule() {
 
         val appCls = runCatching { loader.loadClass(Application::class.java.name) }.getOrNull()
         if (appCls != null) {
-            runCatching {
-                val attach = appCls.getDeclaredMethod("attach", Context::class.java)
-                attach.isAccessible = true
-                hook(attach).intercept { chain ->
-                    val res = chain.proceed()
-                    (chain.thisObject as? Application)?.let { safeBoot(it, loader) }
-                    res
-                }
-            }.onFailure { Log.e(TAG, "Application#attach hook failed", it) }
-
             runCatching {
                 val onCreate = appCls.getDeclaredMethod("onCreate")
                 onCreate.isAccessible = true
@@ -176,6 +179,7 @@ class ColorOSIslandModule : XposedModule() {
     }
 
     private fun safeBoot(app: Application, loader: ClassLoader) {
+        if (!isMainSystemUiProcess()) return
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main.post { safeBoot(app, loader) }
             return
@@ -183,13 +187,13 @@ class ColorOSIslandModule : XposedModule() {
         try {
             bootOnce(app, loader)
         } catch (t: Throwable) {
-            initialized = false
-            Log.e(TAG, "bootOnce crashed (will retry on next lifecycle hook)", t)
+            Log.e(TAG, "bootOnce crashed safely caught", t)
         }
     }
 
     private fun bootOnce(app: Application, loader: ClassLoader) {
-        if (initialized) return
+        if (!isMainSystemUiProcess()) return
+        if (!globalBooted.compareAndSet(false, true)) return
         sysCtx = app
 
         runCatching { ColorOSAssets.loadFromModule(app) }
@@ -306,9 +310,9 @@ class ColorOSIslandModule : XposedModule() {
             .onFailure { Log.w(TAG, "installPrivacyWatcher failed: ${it.message}") }
         runCatching { registerReceivers(app) }
             .onFailure { Log.e(TAG, "registerReceivers failed", it) }
-        syncKeyguardState(app)
+        runCatching { syncKeyguardState(app) }
+            .onFailure { Log.w(TAG, "syncKeyguardState failed: ${it.message}") }
 
-        initialized = true
         Log.i(TAG, "iOS 18 Island + Control Center booted OK (centerY=${FluidConfig.current.centerYPx}, pillH=${FluidConfig.current.pillHeightPx}, cc=${FluidConfig.current.showControlCenter})")
     }
 

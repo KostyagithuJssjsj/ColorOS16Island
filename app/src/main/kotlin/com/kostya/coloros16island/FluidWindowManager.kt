@@ -28,6 +28,7 @@ class FluidWindowManager(private val context: Context) {
         private const val BAL_ALLOW_ALWAYS_API36 = 3
         private const val FULLSCREEN_DEBOUNCE_MS = 90L
         private const val MAX_TRANSIENT_STACK = 3
+        @Volatile private var activeViewRef: java.lang.ref.WeakReference<View>? = null
     }
 
     private data class TimedTransient(
@@ -634,6 +635,14 @@ class FluidWindowManager(private val context: Context) {
 
     private fun ensureAttached() {
         if (attached) return
+        // Гарантия 1 окна: если остался старый экземпляр FluidCloudView, немедленно снимаем его
+        activeViewRef?.get()?.let { oldView ->
+            if (oldView !== view && oldView.isAttachedToWindow) {
+                runCatching { wm.removeViewImmediate(oldView) }
+                    .onFailure { runCatching { wm.removeView(oldView) } }
+                Log.w(TAG, "Removed stale duplicate FluidCloudView window before attaching new one")
+            }
+        }
         val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
             WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
@@ -672,6 +681,7 @@ class FluidWindowManager(private val context: Context) {
                 wm.addView(view, lp)
                 params = lp
                 attached = true
+                activeViewRef = java.lang.ref.WeakReference(view)
                 Log.i(TAG, "FluidCloud window attached (type=$candidateType, hwAccel=true)")
             }
             if (ok.isSuccess) return

@@ -177,6 +177,18 @@ class FluidCloudView(context: Context) : View(context) {
     private var caFaceId: AppleCamlEngine.CamlInstance? = null
     private var lastRingerModeForCa = -1
     private var unlockTransitionPosted = false
+    private var unlockAnimRunning = false
+    private val unlockOpenTask = Runnable {
+        caLock?.setState("Unlocked", animated = true)
+        caFaceId?.setState("success", animated = true)
+        driver.wake()
+    }
+    private val unlockSleepTask = Runnable {
+        caLock?.setState("Sleep", animated = true)
+        unlockTransitionPosted = false
+        unlockAnimRunning = false
+        driver.wake()
+    }
 
     private fun obtainCaml(
         current: AppleCamlEngine.CamlInstance?,
@@ -262,16 +274,15 @@ class FluidCloudView(context: Context) : View(context) {
             FluidType.UNLOCK -> {
                 val lockInst = obtainCaml(caLock, ColorOSAssets.CA_LOCK, "Locked") { caLock = it }
                 val faceInst = obtainCaml(caFaceId, ColorOSAssets.CA_FACE_ID, "Faceid") { caFaceId = it }
-                lockInst?.setState("Locked", animated = false)
-                faceInst?.setState("Faceid", animated = false)
-                if (!unlockTransitionPosted) {
+                if (!unlockAnimRunning) {
+                    unlockAnimRunning = true
                     unlockTransitionPosted = true
-                    postDelayed({
-                        unlockTransitionPosted = false
-                        caLock?.setState("Unlocked", animated = true)
-                        caFaceId?.setState("success", animated = true)
-                        driver.wake()
-                    }, 180L)
+                    removeCallbacks(unlockOpenTask)
+                    removeCallbacks(unlockSleepTask)
+                    lockInst?.setState("Locked", animated = false)
+                    faceInst?.setState("Faceid", animated = false)
+                    postDelayed(unlockOpenTask, 420L)
+                    postDelayed(unlockSleepTask, 1280L)
                 }
             }
             else -> {}
@@ -1135,6 +1146,10 @@ class FluidCloudView(context: Context) : View(context) {
 
         if (nextMode == FluidMode.HIDDEN) {
             stopClockTicker()
+            removeCallbacks(unlockOpenTask)
+            removeCallbacks(unlockSleepTask)
+            unlockTransitionPosted = false
+            unlockAnimRunning = false
             notifyVisibility(false)
             if (prevMode == FluidMode.HIDDEN && renderEvent == null && spAlpha.value <= 0.01f) {
                 active = null
@@ -1189,6 +1204,12 @@ class FluidCloudView(context: Context) : View(context) {
             }
         }
 
+        if (event?.type != FluidType.UNLOCK && unlockAnimRunning) {
+            removeCallbacks(unlockOpenTask)
+            removeCallbacks(unlockSleepTask)
+            unlockTransitionPosted = false
+            unlockAnimRunning = false
+        }
         active = event
         renderEvent = event
         syncCamlForEvent(event)
