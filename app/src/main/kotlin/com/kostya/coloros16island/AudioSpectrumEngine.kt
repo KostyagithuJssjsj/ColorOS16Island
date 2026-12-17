@@ -67,9 +67,9 @@ class AudioSpectrumEngine(
             pendingDispatch = false
             return@Runnable
         }
-        val e: Float
-        val b: Float
-        val s: Float
+        var e = 0f
+        var b = 0f
+        var s = 0f
         synchronized(dispatchLock) {
             pendingDispatch = false
             e = pendingEnergy
@@ -256,7 +256,7 @@ class AudioSpectrumEngine(
             lastSparkMs = now
         }
 
-        val shouldPost: Boolean
+        var shouldPost = false
         synchronized(dispatchLock) {
             pendingEnergy = energy
             if (beatImpulse > pendingBeat) pendingBeat = beatImpulse

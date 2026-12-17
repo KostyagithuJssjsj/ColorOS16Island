@@ -267,7 +267,9 @@ class FluidCloudView(context: Context) : View(context) {
         color = ColorOSAssets.COLOR_SUPERVOOC
     }
 
-    private val driver = SpringDriver { dt, t ->
+    private val driver: SpringDriver = SpringDriver(::onDriverTick)
+
+    private fun onDriverTick(dt: Float, t: Float): Boolean {
         animTime = t
         var busy = false
         busy = spW.step(dt) or busy
@@ -331,7 +333,7 @@ class FluidCloudView(context: Context) : View(context) {
             liveAnim -> 32_000_000L
             else -> 0L
         }
-        busy || liveAnim || fxBusy
+        return busy || liveAnim || fxBusy
     }
 
     fun isTouchableRegionSupported(): Boolean = touchableRegionSupported
