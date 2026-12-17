@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.CornerPathEffect
 import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
@@ -66,12 +67,17 @@ class FluidCloudView(context: Context) : View(context) {
     private val screenW: Int
         get() = resources.displayMetrics.widthPixels
 
+    private val density: Float
+        get() = resources.displayMetrics.density
+
+    private fun dp(v: Float): Float = v * density
+
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
         .toFloat().coerceAtLeast(24f)
 
-    private val cameraDia = 48f
-    private val cameraHalfClear = 34f // Гарантированный зазор от центра камеры до любого текста
-    private val dropletGap = 16f      // Чистый промежуток между пилюлей и отделённой каплей
+    private val cameraDia: Float get() = dp(20f)
+    private val cameraHalfClear: Float get() = dp(16f) // Зазор от центра камеры до контента
+    private val dropletGap: Float get() = dp(6.5f)     // Точный iOS-промежуток между капсулой и отделённой каплей
 
     private val taptic = TapticEngine(context)
     private var privacyCameraActive = false
@@ -248,13 +254,22 @@ class FluidCloudView(context: Context) : View(context) {
     private var tintInitialized = false
     private var tintAnimating = false
 
-    // Кисти (чистый плоский AMOLED без 3D-теней и цветных рамок)
+    // Кисти (100% чистый OLED #000000 как на iPhone 15 Pro / 16 Pro + мягкий SF CornerPathEffect)
     private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1f
+        strokeWidth = 1.2f
     }
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val sfGlyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        pathEffect = CornerPathEffect(dp(2.6f))
+    }
+    private val sfPlayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        pathEffect = CornerPathEffect(dp(3.8f))
+    }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -457,9 +472,9 @@ class FluidCloudView(context: Context) : View(context) {
             cometDriftAccum = 0f
         }
 
-        // Плавная интерполяция окраски острова под обложку трека (или лёгкий стеклянный акцент ColorOS 17)
+        // В стандартном 1:1 режиме iPhone корпус всегда чисто чёрный (#000000); цветная окраска только если включён опциональный акрил
         val tintEv = active ?: renderEvent
-        val wantMediaTint = (tintEv != null && tintEv.type == FluidType.MEDIA)
+        val wantMediaTint = cfg.liquidGlass && (tintEv != null && tintEv.type == FluidType.MEDIA)
         val wantGlassAccent = cfg.liquidGlass && tintEv != null && (
             tintEv.type == FluidType.LIVE_UPDATE ||
                 tintEv.type == FluidType.HOTSPOT ||
@@ -714,7 +729,7 @@ class FluidCloudView(context: Context) : View(context) {
 
         val wantDrop = (mode == FluidMode.COMPACT && sec != null)
         spDrop.target = if (wantDrop) 1f else 0f
-        spShiftX.target = if (wantDrop) -18f else 0f
+        spShiftX.target = if (wantDrop) -(cfg.pillHeightPx * 0.24f) else 0f
 
         if ((prevSec == null) != (sec == null) && mode == FluidMode.COMPACT) {
             spW.target = compactWidthFor(active)
@@ -839,30 +854,30 @@ class FluidCloudView(context: Context) : View(context) {
     private fun updateTouchableRegion(forceLayout: Boolean = false) {
         val centerX = (if (width > 0) width else screenW) / 2f
         val compactH = cfg.pillHeightPx.toFloat()
-        val topBase = (cfg.centerYPx - compactH / 2f).coerceAtLeast(8f)
+        val topBase = (cfg.centerYPx - compactH / 2f).coerceAtLeast(dp(4f))
 
         when (mode) {
             FluidMode.HIDDEN -> nextTouchRect.setEmpty()
             FluidMode.COMPACT -> {
                 val w = compactWidthFor(active)
                 val hasDrop = (secondary != null)
-                val shift = if (hasDrop) -18f else 0f
-                val extraRight = if (hasDrop) (dropletGap + compactH + 28f) else 24f
+                val shift = if (hasDrop) -(compactH * 0.24f) else 0f
+                val extraRight = if (hasDrop) (dropletGap + compactH + dp(12f)) else dp(10f)
                 nextTouchRect.set(
-                    (centerX + shift - w / 2f - 24f).toInt().coerceAtLeast(0),
-                    (topBase - 14f).toInt().coerceAtLeast(0),
+                    (centerX + shift - w / 2f - dp(10f)).toInt().coerceAtLeast(0),
+                    (topBase - dp(6f)).toInt().coerceAtLeast(0),
                     (centerX + shift + w / 2f + extraRight).toInt().coerceAtMost(screenW),
-                    (topBase + compactH + 30f).toInt()
+                    (topBase + compactH + dp(12f)).toInt()
                 )
             }
             FluidMode.EXPANDED -> {
-                val w = min(screenW - 56f, 1024f)
+                val w = min(screenW - dp(22f), dp(390f))
                 val h = expandedHeightFor(active)
                 nextTouchRect.set(
-                    (centerX - w / 2f - 12f).toInt().coerceAtLeast(0),
-                    (topBase - 12f).toInt().coerceAtLeast(0),
-                    (centerX + w / 2f + 12f).toInt().coerceAtMost(screenW),
-                    (topBase + h + 24f).toInt()
+                    (centerX - w / 2f - dp(6f)).toInt().coerceAtLeast(0),
+                    (topBase - dp(6f)).toInt().coerceAtLeast(0),
+                    (centerX + w / 2f + dp(6f)).toInt().coerceAtMost(screenW),
+                    (topBase + h + dp(12f)).toInt()
                 )
             }
         }
@@ -1001,8 +1016,10 @@ class FluidCloudView(context: Context) : View(context) {
             }
         } else if (mode == FluidMode.EXPANDED) {
             val nextH = expandedHeightFor(event)
-            if (abs(spH.target - nextH) > 1f) {
+            val nextRad = expandedRadiusFor(event, nextH)
+            if (abs(spH.target - nextH) > 1f || abs(spRad.target - nextRad) > 1f) {
                 spH.target = nextH
+                spRad.target = nextRad
                 updateTouchableRegion()
                 syncWindowBounds()
             }
@@ -1047,65 +1064,78 @@ class FluidCloudView(context: Context) : View(context) {
         val hasDrop = (secondary != null)
         val raw = if (hideSb) {
             when (ev?.type) {
-                FluidType.PRIVACY -> 196f
-                FluidType.MEDIA -> 324f
-                FluidType.TORCH -> 320f
-                FluidType.RECORDING -> 336f
-                FluidType.HOTSPOT -> 346f
-                FluidType.PROGRESS -> 348f
-                FluidType.TIMER -> 352f
-                FluidType.RINGER -> 356f
-                FluidType.CALL -> 384f
-                FluidType.CHARGING -> 388f
-                FluidType.BLUETOOTH -> 400f
-                FluidType.LIVE_UPDATE -> 408f
-                FluidType.NAVIGATION -> 410f
-                FluidType.NOTIFICATION -> if (hasDrop) 420f else 490f
+                FluidType.PRIVACY -> dp(104f)
+                FluidType.TORCH -> dp(172f)
+                FluidType.MEDIA -> dp(192f)
+                FluidType.TIMER -> dp(192f)
+                FluidType.RECORDING -> dp(192f)
+                FluidType.HOTSPOT -> dp(190f)
+                FluidType.PROGRESS -> dp(190f)
+                FluidType.BLUETOOTH -> dp(194f)
+                FluidType.RINGER -> dp(198f)
+                FluidType.CHARGING -> dp(210f)
+                FluidType.CALL -> dp(212f)
+                FluidType.NAVIGATION -> dp(208f)
+                FluidType.LIVE_UPDATE -> dp(210f)
+                FluidType.NOTIFICATION -> if (hasDrop) dp(216f) else dp(246f)
                 null -> cameraDia
             }
         } else {
             when (ev?.type) {
-                FluidType.PRIVACY -> 178f
-                FluidType.MEDIA -> 296f
-                FluidType.TORCH -> 296f
-                FluidType.RECORDING -> 304f
-                FluidType.HOTSPOT -> 312f
-                FluidType.PROGRESS -> 316f
-                FluidType.TIMER -> 318f
-                FluidType.RINGER -> 324f
-                FluidType.CALL -> 328f
-                FluidType.CHARGING -> 340f
-                FluidType.LIVE_UPDATE -> 344f
-                FluidType.NAVIGATION -> 344f
-                FluidType.BLUETOOTH -> 344f
-                FluidType.NOTIFICATION -> 428f
+                FluidType.PRIVACY -> dp(98f)
+                FluidType.TORCH -> dp(156f)
+                FluidType.MEDIA -> dp(170f)
+                FluidType.TIMER -> dp(172f)
+                FluidType.RECORDING -> dp(172f)
+                FluidType.HOTSPOT -> dp(172f)
+                FluidType.PROGRESS -> dp(172f)
+                FluidType.BLUETOOTH -> dp(174f)
+                FluidType.RINGER -> dp(180f)
+                FluidType.CHARGING -> dp(188f)
+                FluidType.CALL -> dp(186f)
+                FluidType.NAVIGATION -> dp(184f)
+                FluidType.LIVE_UPDATE -> dp(184f)
+                FluidType.NOTIFICATION -> dp(210f)
                 null -> cameraDia
             }
         }
         val cap = when {
-            hideSb && hasDrop -> (screenW - 220f).coerceAtMost(430f)
-            hideSb -> (screenW - 120f).coerceAtMost(540f)
-            ev?.type == FluidType.NOTIFICATION -> (screenW - 180f).coerceIn(320f, 900f)
-            else -> (screenW * 0.33f).coerceAtMost(352f)
+            hideSb && hasDrop -> (screenW - cfg.pillHeightPx - dp(38f)).coerceAtMost(dp(224f))
+            hideSb -> (screenW - dp(34f)).coerceAtMost(dp(270f))
+            ev?.type == FluidType.NOTIFICATION -> (screenW - dp(68f)).coerceIn(dp(180f), dp(260f))
+            else -> (screenW * 0.48f).coerceAtMost(dp(196f))
         }
         return raw.coerceAtMost(cap)
     }
 
     private fun expandedHeightFor(ev: FluidEvent?): Float = when (ev?.type) {
-        FluidType.MEDIA -> 478f
-        FluidType.CALL -> 368f
-        FluidType.LIVE_UPDATE -> 354f
-        FluidType.NAVIGATION -> 352f
-        FluidType.TIMER -> 344f
-        FluidType.RECORDING -> 336f
-        FluidType.PROGRESS -> 318f
-        FluidType.NOTIFICATION -> 364f
-        FluidType.CHARGING -> 288f
-        FluidType.TORCH -> 292f
-        FluidType.HOTSPOT -> 286f
-        FluidType.BLUETOOTH -> 280f
-        FluidType.PRIVACY -> 236f
-        else -> 260f
+        FluidType.MEDIA -> dp(186f)
+        FluidType.NOTIFICATION -> dp(148f)
+        FluidType.NAVIGATION -> dp(140f)
+        FluidType.LIVE_UPDATE -> dp(146f)
+        FluidType.PROGRESS -> dp(138f)
+        FluidType.HOTSPOT -> dp(116f)
+        FluidType.CALL -> dp(96f)
+        FluidType.TIMER -> dp(96f)
+        FluidType.RECORDING -> dp(96f)
+        FluidType.BLUETOOTH -> dp(94f)
+        FluidType.TORCH -> dp(94f)
+        FluidType.PRIVACY -> dp(88f)
+        FluidType.CHARGING -> dp(78f)
+        else -> dp(96f)
+    }
+
+    private fun expandedRadiusFor(ev: FluidEvent?, expH: Float): Float {
+        return when (ev?.type) {
+            FluidType.CALL,
+            FluidType.TIMER,
+            FluidType.RECORDING,
+            FluidType.BLUETOOTH,
+            FluidType.TORCH,
+            FluidType.PRIVACY,
+            FluidType.CHARGING -> min(expH * 0.5f, dp(46f))
+            else -> dp(44f)
+        }
     }
 
     private fun syncWindowBounds() {
@@ -1123,13 +1153,13 @@ class FluidCloudView(context: Context) : View(context) {
         when (mode) {
             FluidMode.HIDDEN -> onRequestWindowBounds?.invoke(2, 2, false, false)
             FluidMode.COMPACT -> {
-                val dropExtra = if (secondary != null) (dropletGap + cfg.pillHeightPx + 40f) else 0f
-                val w = (compactWidthFor(active) + 64f + dropExtra).toInt().coerceAtMost(screenW)
-                val h = topBase + cfg.pillHeightPx + 44
+                val dropExtra = if (secondary != null) (dropletGap + cfg.pillHeightPx + dp(16f)) else 0f
+                val w = (compactWidthFor(active) + dp(28f) + dropExtra).toInt().coerceAtMost(screenW)
+                val h = topBase + cfg.pillHeightPx + dp(20f).toInt()
                 onRequestWindowBounds?.invoke(w, h, false, true)
             }
             FluidMode.EXPANDED -> {
-                val h = topBase + expandedHeightFor(active).toInt() + 72
+                val h = topBase + expandedHeightFor(active).toInt() + dp(30f).toInt()
                 onRequestWindowBounds?.invoke(screenW, h, true, true)
             }
         }
@@ -1137,20 +1167,20 @@ class FluidCloudView(context: Context) : View(context) {
 
     private fun applyTargets(previousMode: FluidMode = mode) {
         val compactH = cfg.pillHeightPx.toFloat()
-        val compactTop = (cfg.centerYPx - compactH / 2f).coerceAtLeast(8f)
+        val compactTop = (cfg.centerYPx - compactH / 2f).coerceAtLeast(dp(4f))
 
         when (mode) {
             FluidMode.HIDDEN -> {
-                spW.configure(460f, 0.98f)
-                spH.configure(460f, 0.98f)
-                spTop.configure(460f, 0.98f)
-                spRad.configure(460f, 0.98f)
-                spExp.configure(500f, 0.98f)
-                spAlpha.configure(340f, 1.0f)
-                spDragX.configure(520f, 0.95f)
-                spDragY.configure(520f, 0.95f)
-                spDrop.configure(460f, 0.96f)
-                spShiftX.configure(460f, 0.96f)
+                spW.configure(460f, 0.94f)
+                spH.configure(460f, 0.94f)
+                spTop.configure(460f, 0.95f)
+                spRad.configure(460f, 0.94f)
+                spExp.configure(500f, 0.96f)
+                spAlpha.configure(380f, 1.0f)
+                spDragX.configure(520f, 0.92f)
+                spDragY.configure(520f, 0.92f)
+                spDrop.configure(460f, 0.94f)
+                spShiftX.configure(460f, 0.94f)
 
                 spW.target = cameraDia
                 spH.target = cameraDia
@@ -1164,24 +1194,25 @@ class FluidCloudView(context: Context) : View(context) {
                 spShiftX.target = 0f
             }
             FluidMode.COMPACT -> {
+                // Фирменная упругая пружина Apple Dynamic Island (лёгкий органический отскок)
                 if (previousMode == FluidMode.EXPANDED) {
-                    spW.configure(390f, 0.87f)
-                    spH.configure(390f, 0.87f)
-                    spTop.configure(400f, 0.90f)
-                    spRad.configure(390f, 0.88f)
-                    spExp.configure(430f, 0.92f)
+                    spW.configure(410f, 0.79f)
+                    spH.configure(410f, 0.79f)
+                    spTop.configure(420f, 0.84f)
+                    spRad.configure(410f, 0.80f)
+                    spExp.configure(440f, 0.86f)
                 } else {
-                    spW.configure(340f, 0.80f)
-                    spH.configure(340f, 0.80f)
-                    spTop.configure(380f, 0.86f)
-                    spRad.configure(340f, 0.82f)
-                    spExp.configure(360f, 0.86f)
+                    spW.configure(370f, 0.72f)
+                    spH.configure(370f, 0.74f)
+                    spTop.configure(400f, 0.80f)
+                    spRad.configure(370f, 0.76f)
+                    spExp.configure(380f, 0.80f)
                 }
-                spAlpha.configure(480f, 0.95f)
-                spDragX.configure(460f, 0.80f)
-                spDragY.configure(460f, 0.78f)
-                spDrop.configure(300f, 0.78f)
-                spShiftX.configure(320f, 0.84f)
+                spAlpha.configure(500f, 0.95f)
+                spDragX.configure(480f, 0.74f)
+                spDragY.configure(480f, 0.72f)
+                spDrop.configure(320f, 0.72f)
+                spShiftX.configure(340f, 0.78f)
 
                 val wantDrop = (secondary != null)
                 spW.target = compactWidthFor(active)
@@ -1191,24 +1222,26 @@ class FluidCloudView(context: Context) : View(context) {
                 spAlpha.target = 1f
                 spExp.target = 0f
                 spDrop.target = if (wantDrop) 1f else 0f
-                spShiftX.target = if (wantDrop) -18f else 0f
+                spShiftX.target = if (wantDrop) -(compactH * 0.24f) else 0f
             }
             FluidMode.EXPANDED -> {
-                spW.configure(330f, 0.82f)
-                spH.configure(330f, 0.82f)
-                spTop.configure(380f, 0.88f)
-                spRad.configure(330f, 0.84f)
-                spExp.configure(320f, 0.84f)
-                spAlpha.configure(480f, 0.95f)
-                spDragX.configure(460f, 0.80f)
-                spDragY.configure(460f, 0.78f)
-                spDrop.configure(420f, 0.92f)
-                spShiftX.configure(380f, 0.88f)
+                // Мягкое «жидкое» раскрытие iPhone Dynamic Island (dampingRatio 0.73)
+                spW.configure(340f, 0.73f)
+                spH.configure(340f, 0.73f)
+                spTop.configure(390f, 0.84f)
+                spRad.configure(340f, 0.76f)
+                spExp.configure(330f, 0.78f)
+                spAlpha.configure(500f, 0.95f)
+                spDragX.configure(480f, 0.74f)
+                spDragY.configure(480f, 0.72f)
+                spDrop.configure(440f, 0.88f)
+                spShiftX.configure(390f, 0.84f)
 
-                spW.target = min(screenW - 56f, 1024f)
-                spH.target = expandedHeightFor(active)
+                val expH = expandedHeightFor(active)
+                spW.target = min(screenW - dp(22f), dp(390f))
+                spH.target = expH
                 spTop.target = compactTop
-                spRad.target = 78f
+                spRad.target = expandedRadiusFor(active, expH)
                 spAlpha.target = 1f
                 spExp.target = 1f
                 spDrop.target = 0f
@@ -1285,11 +1318,13 @@ class FluidCloudView(context: Context) : View(context) {
             curTintB.toInt().coerceIn(0, 255)
         )
 
-        // 0. Длинные чёрно-белые X-кометы (batch GPU drawLines позади корпуса, без лагов)
-        drawXComets(canvas, chromeA)
+        // 0. Опциональные кометы (выключены по умолчанию для 1:1 iOS Dynamic Island)
+        if (cfg.showMusicFireworks) {
+            drawXComets(canvas, chromeA)
+        }
 
-        // ColorOS 17: упругое «желейное» сжатие и отскок при касании
-        val pressS = if (cfg.liquidGlass) spPressScale.value.coerceIn(0.92f, 1.05f) else 1f
+        // Упругий тактильный микро-отклик при нажатии пальцем на остров (как на iPhone)
+        val pressS = spPressScale.value.coerceIn(0.94f, 1.04f)
         val needJellyScale = abs(pressS - 1f) > 0.0015f
         val jellySave = if (needJellyScale) {
             canvas.save().also {
@@ -1297,27 +1332,37 @@ class FluidCloudView(context: Context) : View(context) {
             }
         } else -1
 
-        // 1. Жидкая отделяемая капля + ColorOS 17 Liquid Acrylic корпус
+        // 0б. Деликатная мягкая тень под раскрытым iOS Dynamic Island (визуальная глубина на светлых обоях)
+        if (exp > 0.06f) {
+            val shA = (46f * exp * bodyA).toInt().coerceIn(0, 60)
+            shadowPaint.color = Color.argb(shA, 0, 0, 0)
+            tmpRect.set(
+                bodyRect.left + dp(2f),
+                bodyRect.top + dp(5f) * exp,
+                bodyRect.right - dp(2f),
+                bodyRect.bottom + dp(8f) * exp
+            )
+            canvas.drawRoundRect(tmpRect, rad, rad, shadowPaint)
+        }
+
+        // 1. Жидкая отделяемая капля + чисто чёрный корпус iOS Dynamic Island (#000000)
         val dropP = spDrop.value.coerceIn(0f, 1.18f)
         val secEv = secondary ?: renderSecondary
         val dropVis = (1f - exp * 2.2f).coerceIn(0f, 1f)
         val drawDroplet = (secEv != null && dropP > 0.01f && dropVis > 0.01f)
 
         val glassOn = cfg.liquidGlass
-        if (tintMix > 0.02f || (glassOn && exp > 0.05f)) {
+        if (glassOn && (tintMix > 0.02f || exp > 0.05f)) {
             val expStep = (exp * 12f).toInt()
             val quantAccent = (Color.red(trackAccent) / 10 shl 16) or
                 (Color.green(trackAccent) / 10 shl 8) or
                 (Color.blue(trackAccent) / 10) or
-                ((tintMix * 12f).toInt() shl 24) or
-                (if (glassOn) 1 else 0)
+                ((tintMix * 12f).toInt() shl 24) or 1
             if (cachedGrad == null || cachedGradAccent != quantAccent || cachedGradExpStep != expStep) {
-                val baseDark = if (glassOn && exp > 0.1f) 0xFF10131A.toInt() else 0xFF0A0B0F.toInt()
-                // Насыщенная, чётко заметная окраска корпуса под обложку трека в компактном и раскрытом режимах
-                val cStart = blendColor(baseDark, trackAccent, (0.56f + 0.14f * exp) * tintMix)
-                val cMid = blendColor(baseDark, trackAccent, (0.38f + 0.10f * exp) * tintMix)
-                val cEnd = blendColor(ColorOSAssets.COLOR_BG_AMOLED, trackAccent, (0.22f + 0.08f * exp) * tintMix)
-                // Единичный градиент — никогда не пересоздаётся при изменении размеров/позиции во время пружин!
+                val baseDark = if (exp > 0.1f) 0xFF10131A.toInt() else 0xFF0A0B0F.toInt()
+                val cStart = blendColor(baseDark, trackAccent, (0.48f + 0.12f * exp) * tintMix)
+                val cMid = blendColor(baseDark, trackAccent, (0.30f + 0.08f * exp) * tintMix)
+                val cEnd = blendColor(ColorOSAssets.COLOR_BG_AMOLED, trackAccent, (0.16f + 0.06f * exp) * tintMix)
                 cachedGrad = LinearGradient(
                     0f, 0f, 1f, 1f,
                     intArrayOf(cStart, cMid, cEnd),
@@ -1334,11 +1379,11 @@ class FluidCloudView(context: Context) : View(context) {
             bodyPaint.shader = grad
             bodyPaint.color = Color.WHITE
         } else {
+            // 1:1 iPhone 15 Pro / 16 Pro: 100% глубокий OLED чёрный (#000000)
             bodyPaint.shader = null
             bodyPaint.color = ColorOSAssets.COLOR_BG_AMOLED
         }
-        // ColorOS 17 Liquid Acrylic: в раскрытой карточке лёгкая полупрозрачность акрила (~93%)
-        val acrylicAlpha = if (glassOn) (255f - 17f * exp) else 255f
+        val acrylicAlpha = if (glassOn) (255f - 14f * exp) else 255f
         bodyPaint.alpha = (acrylicAlpha * bodyA).toInt().coerceIn(0, 255)
         canvas.drawRoundRect(bodyRect, rad, rad, bodyPaint)
         bodyPaint.shader = null
@@ -1350,11 +1395,10 @@ class FluidCloudView(context: Context) : View(context) {
             dropletHitRect.setEmpty()
         }
 
-        val widthFade = ((curW - (cameraDia + 44f)) / 92f).coerceIn(0f, 1f)
+        val widthFade = ((curW - (cameraDia + dp(16f))) / dp(36f)).coerceIn(0f, 1f)
         val wantSheen = glassOn && (exp > 0.05f || tintMix > 0.12f)
         val wantTouchGlow = glassOn && touchGlowAlpha > 0.01f
         val wantWave = glassOn && waveRippleActive
-        // В спокойном компактном режиме без бликов/волн пропускаем тяжёлый clipPath на Adreno GPU!
         val needOuterClip = (exp > 0.02f || widthFade < 0.99f || wantSheen || wantTouchGlow || wantWave)
 
         val clipSave = if (needOuterClip) {
@@ -1365,7 +1409,7 @@ class FluidCloudView(context: Context) : View(context) {
             }
         } else -1
 
-        // 2а. Верхний блик Liquid Acrylic (единичный шейдер + Matrix, 0 аллокаций)
+        // 2а–2в. Опциональные эффекты акрила (в чистом iOS-режиме не рисуются)
         if (wantSheen) {
             val sheenH = max(32f, bodyRect.height() * 0.38f)
             sheenMatrix.setScale(1f, sheenH)
@@ -1373,13 +1417,12 @@ class FluidCloudView(context: Context) : View(context) {
             unitSheenGrad.setLocalMatrix(sheenMatrix)
             bodyPaint.shader = unitSheenGrad
             bodyPaint.color = Color.WHITE
-            bodyPaint.alpha = (chromeA * (135f + 120f * exp)).toInt().coerceIn(0, 255)
+            bodyPaint.alpha = (chromeA * (110f + 95f * exp)).toInt().coerceIn(0, 255)
             tmpRect.set(bodyRect.left, bodyRect.top, bodyRect.right, bodyRect.top + sheenH)
             canvas.drawRect(tmpRect, bodyPaint)
             bodyPaint.shader = null
         }
 
-        // 2б. ColorOS 17 Touch-Contour Glow (единичный RadialGradient + Matrix, 0 аллокаций при движении пальца!)
         if (wantTouchGlow) {
             val glowR = max(bodyRect.width() * 0.42f, 130f)
             val glowCol = if (tintMix > 0.15f) blendColor(trackAccent, Color.WHITE, 0.55f) else Color.WHITE
@@ -1407,7 +1450,6 @@ class FluidCloudView(context: Context) : View(context) {
             bodyPaint.shader = null
         }
 
-        // 2в. ColorOS 17 Wave Ripple (расходящаяся световая волна при смене трека / тапе по плееру)
         if (wantWave) {
             val p = waveRippleProg.coerceIn(0f, 1f)
             val ease = 1f - (1f - p) * (1f - p)
@@ -1425,12 +1467,12 @@ class FluidCloudView(context: Context) : View(context) {
         val compactA = if (hidingFromExpanded) {
             0
         } else {
-            ((1f - exp * 2.3f).coerceIn(0f, 1f) * widthFade * a * 255f).toInt().coerceIn(0, 255)
+            ((1f - exp * 2.4f).coerceIn(0f, 1f) * widthFade * a * 255f).toInt().coerceIn(0, 255)
         }
-        val expandA = (((exp - 0.30f) / 0.70f).coerceIn(0f, 1f) * a * 255f).toInt().coerceIn(0, 255)
+        val expandA = (((exp - 0.34f) / 0.66f).coerceIn(0f, 1f) * a * 255f).toInt().coerceIn(0, 255)
 
         if (compactA > 4) {
-            val scale = 0.88f + 0.12f * widthFade
+            val scale = 0.86f + 0.14f * widthFade
             if (scale < 0.998f) {
                 canvas.save()
                 canvas.scale(scale, scale, bodyRect.centerX(), bodyRect.centerY())
@@ -1440,28 +1482,33 @@ class FluidCloudView(context: Context) : View(context) {
                 drawCompact(canvas, bodyRect, cameraCx, ev, compactA)
             }
         }
-        if (expandA > 4) drawExpanded(canvas, bodyRect, ev, expandA)
+        if (expandA > 4) {
+            val eScale = 0.92f + 0.08f * ((exp - 0.34f) / 0.66f).coerceIn(0f, 1f)
+            if (eScale < 0.998f) {
+                canvas.save()
+                canvas.scale(eScale, eScale, bodyRect.centerX(), bodyRect.centerY())
+                drawExpanded(canvas, bodyRect, ev, expandA)
+                canvas.restore()
+            } else {
+                drawExpanded(canvas, bodyRect, ev, expandA)
+            }
+        }
         if (clipSave != -1) {
             canvas.restoreToCount(clipSave)
         }
 
-        // 3. Светящаяся стеклянная кайма Liquid Acrylic (1.5px) поверх клипа — подчёркивает окраску под трек
-        val rimVis = max(exp, max(tintMix * 0.95f, if (glassOn) 0.48f else 0f))
-        if (rimVis > 0.05f) {
-            val rimBaseA = when {
-                glassOn && tintMix > 0.15f -> 112f
-                glassOn -> 48f
-                tintMix > 0.1f -> 86f
-                else -> 28f
-            }
-            val rimA = (rimBaseA * rimVis * chromeA).toInt().coerceIn(0, 255)
-            if (rimA > 0) {
-                val rimBase = if (tintMix > 0.1f) blendColor(trackAccent, Color.WHITE, 0.35f) else Color.WHITE
-                rimPaint.strokeWidth = if (glassOn || tintMix > 0.15f) 1.5f else 1f
-                rimPaint.color = Color.argb(rimA, Color.red(rimBase), Color.green(rimBase), Color.blue(rimBase))
-                tmpRect.set(bodyRect.left + 0.8f, bodyRect.top + 0.8f, bodyRect.right - 0.8f, bodyRect.bottom - 0.8f)
-                canvas.drawRoundRect(tmpRect, rad, rad, rimPaint)
-            }
+        // 3. Деликатный 1px волосяной контур iOS (как в тёмной теме iPhone — еле заметный, без цветного неона!)
+        val rimA = if (glassOn && tintMix > 0.15f) {
+            (96f * max(exp, tintMix) * chromeA).toInt().coerceIn(0, 255)
+        } else {
+            ((24f + 12f * exp) * chromeA).toInt().coerceIn(0, 42)
+        }
+        if (rimA > 1) {
+            val rimBase = if (glassOn && tintMix > 0.15f) blendColor(trackAccent, Color.WHITE, 0.35f) else Color.WHITE
+            rimPaint.strokeWidth = if (glassOn && tintMix > 0.15f) 1.5f else 1.1f
+            rimPaint.color = Color.argb(rimA, Color.red(rimBase), Color.green(rimBase), Color.blue(rimBase))
+            tmpRect.set(bodyRect.left + 0.6f, bodyRect.top + 0.6f, bodyRect.right - 0.6f, bodyRect.bottom - 0.6f)
+            canvas.drawRoundRect(tmpRect, rad, rad, rimPaint)
         }
 
         if (jellySave != -1) {
@@ -1488,19 +1535,15 @@ class FluidCloudView(context: Context) : View(context) {
         dropletRect.set(dropCx - dropR, dropCy - dropR, dropCx + dropR, dropCy + dropR)
         if (mode == FluidMode.COMPACT) {
             dropletHitRect.set(
-                dropletRect.left - 12f,
-                (dropletRect.top - 12f).coerceAtLeast(0f),
-                dropletRect.right + 18f,
-                dropletRect.bottom + 28f
+                dropletRect.left - dp(4f),
+                (dropletRect.top - dp(4f)).coerceAtLeast(0f),
+                dropletRect.right + dp(6f),
+                dropletRect.bottom + dp(10f)
             )
         }
 
         bodyPaint.shader = null
-        bodyPaint.color = if (sec.type == FluidType.MEDIA) {
-            blendColor(ColorOSAssets.COLOR_BG_AMOLED, sec.accentColor, 0.30f)
-        } else {
-            ColorOSAssets.COLOR_BG_AMOLED
-        }
+        bodyPaint.color = ColorOSAssets.COLOR_BG_AMOLED
         bodyPaint.alpha = (255f * bodyAlpha).toInt().coerceIn(0, 255)
 
         // Жидкий метабол-перешеек при отделении и слиянии капли
@@ -1622,280 +1665,289 @@ class FluidCloudView(context: Context) : View(context) {
 
     private fun drawCompact(canvas: Canvas, r: RectF, cameraCx: Float, ev: FluidEvent, alpha: Int) {
         val cy = r.centerY()
-        val pad = 16f
-        val iconSz = (r.height() - 24f).coerceIn(36f, 48f)
+        val pad = dp(8f)
+        val iconSz = (r.height() - dp(12f)).coerceIn(dp(18f), dp(25f))
         val leftX = r.left + pad
         val iconTop = cy - iconSz / 2f
         val leftZoneEnd = cameraCx - cameraHalfClear
         val rightZoneStart = cameraCx + cameraHalfClear
-        val rightZoneEnd = r.right - pad - 4f
+        val rightZoneEnd = r.right - pad - dp(2f)
 
         when (ev.type) {
             FluidType.MEDIA -> {
-                drawRoundedArtwork(canvas, ev, leftX, iconTop, iconSz, iconSz * 0.28f, alpha)
-                drawVoiceprint(canvas, r.right - pad - 44f, cy, 40f, iconSz * 0.62f, ev.accentColor, alpha, ev.isPlaying)
+                // 1:1 iPhone: скруглённая обложка 22dp слева + 6-полосный цветной iOS-эквалайзер справа
+                drawRoundedArtwork(canvas, ev, leftX, iconTop, iconSz, dp(6f), alpha)
+                val wfW = dp(21f)
+                drawVoiceprint(canvas, rightZoneEnd - wfW, cy, wfW, dp(13.5f), ev.accentColor, alpha, ev.isPlaying)
             }
 
             FluidType.CALL -> {
-                val pulse = 0.5f + 0.5f * sin((animTime * 6.0f).toDouble()).toFloat()
-                drawPhoneBadge(canvas, leftX + iconSz / 2f, cy, iconSz * 0.46f, ev.isIncomingCall, pulse, alpha)
-
-                val leftTextX = leftX + iconSz + 10f
+                // 1:1 iPhone: зелёная трубка + таймер слева, живая зелёная волна справа
+                drawPhoneHandsetGlyph(canvas, leftX + iconSz * 0.42f, cy, iconSz * 0.34f, ColorOSAssets.COLOR_CALL_GREEN, decline = false, alpha = alpha)
+                val leftTextX = leftX + iconSz * 0.86f + dp(3f)
                 val leftAvail = (leftZoneEnd - leftTextX).coerceAtLeast(0f)
-                if (leftAvail > 48f) {
-                    titlePaint.color = Color.WHITE
-                    titlePaint.alpha = alpha
-                    titlePaint.textSize = 23f
-                    val shown = TextUtils.ellipsize(ev.title, titlePaint, leftAvail, TextUtils.TruncateAt.END)
-                    canvas.drawText(shown, 0, shown.length, leftTextX, cy + 8f, titlePaint)
+                if (leftAvail > dp(16f)) {
+                    val leftTxt = if (ev.isIncomingCall) "Вызов" else liveClockText(ev)
+                    chargePaint.color = ColorOSAssets.COLOR_CALL_GREEN
+                    chargePaint.alpha = alpha
+                    chargePaint.textSize = dp(12.5f)
+                    chargePaint.textAlign = Paint.Align.LEFT
+                    val shown = TextUtils.ellipsize(leftTxt, chargePaint, leftAvail, TextUtils.TruncateAt.END)
+                    canvas.drawText(shown, 0, shown.length, leftTextX, cy + dp(4.5f), chargePaint)
                 }
 
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
-                if (rightAvail > 20f) {
-                    val rightTxt = if (ev.isIncomingCall) "Вызов" else liveClockText(ev)
-                    chargePaint.color = ColorOSAssets.COLOR_CALL_GREEN
-                    chargePaint.alpha = alpha
-                    chargePaint.textSize = 26f
-                    chargePaint.textAlign = Paint.Align.RIGHT
-                    val shown = TextUtils.ellipsize(rightTxt, chargePaint, rightAvail, TextUtils.TruncateAt.END)
-                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + 9f, chargePaint)
-                    chargePaint.textAlign = Paint.Align.LEFT
+                if (rightAvail > dp(18f)) {
+                    val wfW = min(dp(22f), rightAvail)
+                    drawVoiceprint(canvas, rightZoneEnd - wfW, cy, wfW, dp(13.5f), ColorOSAssets.COLOR_CALL_GREEN, alpha, true, useAudioSpectrum = false)
                 }
             }
 
             FluidType.TIMER -> {
-                drawTimerIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.42f, ev.isStopwatch, ev.accentColor, alpha)
+                // 1:1 iPhone: оранжевый кольцевой индикатор таймера слева + табулярный отсчёт справа
+                drawTimerIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.44f, ev.isStopwatch, ev.accentColor, alpha)
 
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
-                if (rightAvail > 20f) {
+                if (rightAvail > dp(14f)) {
                     chargePaint.color = ev.accentColor
                     chargePaint.alpha = alpha
-                    chargePaint.textSize = 26f
+                    chargePaint.textSize = dp(13.5f)
                     chargePaint.textAlign = Paint.Align.RIGHT
                     val txt = if (ev.isPaused) "Пауза" else liveClockText(ev)
                     val shown = TextUtils.ellipsize(txt, chargePaint, rightAvail, TextUtils.TruncateAt.END)
-                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + 9f, chargePaint)
+                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + dp(4.8f), chargePaint)
                     chargePaint.textAlign = Paint.Align.LEFT
                 }
             }
 
             FluidType.RECORDING -> {
                 val pulse = if (ev.isPaused) 0.35f else (0.5f + 0.5f * sin((animTime * 5.2f).toDouble()).toFloat())
-                drawRecordDotIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.42f, pulse, alpha)
+                drawRecordDotIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.44f, pulse, alpha)
 
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
-                if (rightAvail > 20f) {
+                if (rightAvail > dp(14f)) {
                     chargePaint.color = if (ev.isPaused) ColorOSAssets.COLOR_TIMER_ORANGE else ColorOSAssets.COLOR_RECORD_RED
                     chargePaint.alpha = alpha
-                    chargePaint.textSize = 26f
+                    chargePaint.textSize = dp(13.5f)
                     chargePaint.textAlign = Paint.Align.RIGHT
                     val txt = if (ev.isPaused) "Пауза" else liveClockText(ev)
                     val shown = TextUtils.ellipsize(txt, chargePaint, rightAvail, TextUtils.TruncateAt.END)
-                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + 9f, chargePaint)
+                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + dp(4.8f), chargePaint)
                     chargePaint.textAlign = Paint.Align.LEFT
                 }
             }
 
             FluidType.NAVIGATION -> {
-                drawNavigationIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.44f, ev.accentColor, alpha)
+                drawNavigationIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.46f, ev.accentColor, alpha)
 
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
-                if (rightAvail > 20f) {
-                    subPaint.color = ColorOSAssets.COLOR_RING_ACCENT
-                    subPaint.alpha = alpha
-                    subPaint.textSize = 24f
-                    subPaint.textAlign = Paint.Align.RIGHT
-                    val shown = TextUtils.ellipsize(ev.badge.ifBlank { ev.subtitle.ifBlank { ev.title } }, subPaint, rightAvail, TextUtils.TruncateAt.END)
-                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + 8.5f, subPaint)
-                    subPaint.textAlign = Paint.Align.LEFT
+                if (rightAvail > dp(14f)) {
+                    titlePaint.color = Color.WHITE
+                    titlePaint.alpha = alpha
+                    titlePaint.textSize = dp(12.5f)
+                    titlePaint.textAlign = Paint.Align.RIGHT
+                    val shown = TextUtils.ellipsize(ev.badge.ifBlank { ev.subtitle.ifBlank { ev.title } }, titlePaint, rightAvail, TextUtils.TruncateAt.END)
+                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + dp(4.5f), titlePaint)
+                    titlePaint.textAlign = Paint.Align.LEFT
                 }
             }
 
             FluidType.PROGRESS -> {
                 val frac = if (ev.progressMax > 0) (ev.progress.toFloat() / ev.progressMax).coerceIn(0f, 1f) else 0f
-                drawProgressRing(canvas, leftX + iconSz / 2f, cy, iconSz * 0.42f, frac, ev.accentColor, alpha)
+                drawProgressRing(canvas, leftX + iconSz / 2f, cy, iconSz * 0.44f, frac, ev.accentColor, alpha)
 
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
-                if (rightAvail > 20f) {
+                if (rightAvail > dp(14f)) {
                     chargePaint.color = ev.accentColor
                     chargePaint.alpha = alpha
-                    chargePaint.textSize = 26f
+                    chargePaint.textSize = dp(13f)
                     chargePaint.textAlign = Paint.Align.RIGHT
                     val txt = ev.badge.ifBlank { "${(frac * 100f).toInt()}%" }
                     val shown = TextUtils.ellipsize(txt, chargePaint, rightAvail, TextUtils.TruncateAt.END)
-                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + 9f, chargePaint)
+                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + dp(4.6f), chargePaint)
                     chargePaint.textAlign = Paint.Align.LEFT
                 }
             }
 
             FluidType.TORCH -> {
-                drawTorchIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.44f, alpha)
+                drawTorchIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.46f, alpha)
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
-                if (rightAvail > 20f) {
+                if (rightAvail > dp(14f)) {
                     titlePaint.color = ColorOSAssets.COLOR_TORCH_AMBER
                     titlePaint.alpha = alpha
-                    titlePaint.textSize = 24f
+                    titlePaint.textSize = dp(12.5f)
                     titlePaint.textAlign = Paint.Align.RIGHT
                     val shown = TextUtils.ellipsize("Вкл", titlePaint, rightAvail, TextUtils.TruncateAt.END)
-                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + 8.5f, titlePaint)
+                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + dp(4.5f), titlePaint)
                     titlePaint.textAlign = Paint.Align.LEFT
                 }
             }
 
             FluidType.BLUETOOTH -> {
-                drawBluetoothIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.44f, alpha)
+                // 1:1 iPhone AirPods: силуэт наушников слева + зелёное кольцо заряда справа
+                drawHeadphonesGlyph(canvas, leftX + iconSz / 2f, cy, iconSz * 0.42f, Color.WHITE, alpha)
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
-                if (rightAvail > 20f) {
-                    chargePaint.color = if (ev.batteryPct > 0) ColorOSAssets.COLOR_SUPERVOOC else ColorOSAssets.COLOR_BT_BLUE
-                    chargePaint.alpha = alpha
-                    chargePaint.textSize = 25f
-                    chargePaint.textAlign = Paint.Align.RIGHT
-                    val label = if (ev.batteryPct > 0) "${ev.batteryPct}%" else ev.title.ifBlank { "BT" }
-                    val shown = TextUtils.ellipsize(label, chargePaint, rightAvail, TextUtils.TruncateAt.END)
-                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + 9f, chargePaint)
-                    chargePaint.textAlign = Paint.Align.LEFT
+                if (rightAvail > dp(16f)) {
+                    if (ev.batteryPct > 0) {
+                        val ringR = iconSz * 0.40f
+                        drawProgressRing(canvas, rightZoneEnd - ringR, cy, ringR, ev.batteryPct / 100f, ColorOSAssets.COLOR_SUPERVOOC, alpha)
+                    } else {
+                        titlePaint.color = Color.WHITE
+                        titlePaint.alpha = alpha
+                        titlePaint.textSize = dp(12f)
+                        titlePaint.textAlign = Paint.Align.RIGHT
+                        val shown = TextUtils.ellipsize(ev.title.ifBlank { "BT" }, titlePaint, rightAvail, TextUtils.TruncateAt.END)
+                        canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + dp(4.2f), titlePaint)
+                        titlePaint.textAlign = Paint.Align.LEFT
+                    }
                 }
             }
 
             FluidType.CHARGING -> {
-                drawBoltIcon(canvas, leftX + 14f, cy, iconSz * 0.36f, ColorOSAssets.COLOR_SUPERVOOC, alpha)
-                chargePaint.color = ColorOSAssets.COLOR_SUPERVOOC
-                chargePaint.alpha = alpha
-                chargePaint.textSize = 26f
-                chargePaint.textAlign = Paint.Align.LEFT
-                val pctAvail = (leftZoneEnd - (leftX + 32f)).coerceAtLeast(0f)
-                if (pctAvail > 16f) {
-                    val pctTxt = TextUtils.ellipsize("${ev.batteryPct}%", chargePaint, pctAvail, TextUtils.TruncateAt.END)
-                    canvas.drawText(pctTxt, 0, pctTxt.length, leftX + 32f, cy + 9f, chargePaint)
+                // 1:1 iPhone Charging: "Зарядка" слева, "84%" + оригинальная iOS-батарея справа
+                val leftAvail = (leftZoneEnd - (leftX + dp(4f))).coerceAtLeast(0f)
+                if (leftAvail > dp(18f)) {
+                    titlePaint.color = Color.WHITE
+                    titlePaint.alpha = alpha
+                    titlePaint.textSize = dp(12.5f)
+                    titlePaint.textAlign = Paint.Align.LEFT
+                    val lbl = TextUtils.ellipsize("Зарядка", titlePaint, leftAvail, TextUtils.TruncateAt.END)
+                    canvas.drawText(lbl, 0, lbl.length, leftX + dp(4f), cy + dp(4.5f), titlePaint)
                 }
 
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
-                if (rightAvail > 20f) {
-                    chargePaint.color = Color.WHITE
-                    chargePaint.alpha = alpha
-                    chargePaint.textSize = 25f
-                    chargePaint.textAlign = Paint.Align.RIGHT
-                    val wTxt = TextUtils.ellipsize(ev.wattsLabel.ifEmpty { "VOOC" }, chargePaint, rightAvail, TextUtils.TruncateAt.END)
-                    canvas.drawText(wTxt, 0, wTxt.length, rightZoneEnd, cy + 9f, chargePaint)
-                    chargePaint.textAlign = Paint.Align.LEFT
+                val batW = dp(24f)
+                val batH = dp(11.5f)
+                if (rightAvail >= batW + dp(4f)) {
+                    drawBatteryGlyph(canvas, rightZoneEnd - batW, cy - batH / 2f, batW, batH, ev.batteryPct, charging = true, alpha = alpha)
+                    val pctAvail = (rightZoneEnd - batW - dp(5f) - rightZoneStart).coerceAtLeast(0f)
+                    if (pctAvail > dp(14f)) {
+                        chargePaint.color = ColorOSAssets.COLOR_SUPERVOOC
+                        chargePaint.alpha = alpha
+                        chargePaint.textSize = dp(12.5f)
+                        chargePaint.textAlign = Paint.Align.RIGHT
+                        val pctTxt = TextUtils.ellipsize("${ev.batteryPct}%", chargePaint, pctAvail, TextUtils.TruncateAt.END)
+                        canvas.drawText(pctTxt, 0, pctTxt.length, rightZoneEnd - batW - dp(5f), cy + dp(4.5f), chargePaint)
+                        chargePaint.textAlign = Paint.Align.LEFT
+                    }
                 }
             }
 
             FluidType.RINGER -> {
-                drawRingerIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.35f, ev.ringerMode, ev.accentColor, alpha)
+                // 1:1 iPhone Silent/Ring: красная/серая капсула с колокольчиком слева + подпись справа
+                val isSilent = (ev.ringerMode == 0)
+                val badgeW = dp(28f)
+                val badgeH = dp(18f)
+                val bx = leftX + dp(2f)
+                fillPaint.color = if (isSilent) ColorOSAssets.COLOR_CALL_RED else ColorOSAssets.COLOR_IOS_BUTTON_DARK
+                fillPaint.alpha = alpha
+                tmpRect.set(bx, cy - badgeH / 2f, bx + badgeW, cy + badgeH / 2f)
+                canvas.drawRoundRect(tmpRect, badgeH / 2f, badgeH / 2f, fillPaint)
+                drawRingerIcon(canvas, bx + badgeW / 2f, cy, dp(5.5f), ev.ringerMode, Color.WHITE, alpha)
+
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
-                if (rightAvail > 20f) {
-                    titlePaint.color = Color.WHITE
+                if (rightAvail > dp(14f)) {
+                    titlePaint.color = if (isSilent) ColorOSAssets.COLOR_CALL_RED else Color.WHITE
                     titlePaint.alpha = alpha
-                    titlePaint.textSize = 23f
+                    titlePaint.textSize = dp(12.5f)
                     titlePaint.textAlign = Paint.Align.RIGHT
-                    val shown = TextUtils.ellipsize(ev.title, titlePaint, rightAvail, TextUtils.TruncateAt.END)
-                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + 8f, titlePaint)
+                    val label = if (isSilent) "Бесшумно" else ev.title.ifBlank { "Звук" }
+                    val shown = TextUtils.ellipsize(label, titlePaint, rightAvail, TextUtils.TruncateAt.END)
+                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + dp(4.5f), titlePaint)
                     titlePaint.textAlign = Paint.Align.LEFT
                 }
             }
 
             FluidType.NOTIFICATION -> {
-                drawRoundedArtwork(canvas, ev, leftX, iconTop, iconSz, iconSz / 2f, alpha)
-                val leftTextX = leftX + iconSz + 12f
+                drawRoundedArtwork(canvas, ev, leftX, iconTop, iconSz, dp(6.5f), alpha)
+                val leftTextX = leftX + iconSz + dp(6f)
                 val leftAvail = (leftZoneEnd - leftTextX).coerceAtLeast(0f)
-                if (leftAvail > 24f) {
+                if (leftAvail > dp(14f)) {
                     titlePaint.color = Color.WHITE
                     titlePaint.alpha = alpha
-                    titlePaint.textSize = 26f
+                    titlePaint.textSize = dp(12.5f)
                     val tShown = TextUtils.ellipsize(ev.title, titlePaint, leftAvail, TextUtils.TruncateAt.END)
-                    canvas.drawText(tShown, 0, tShown.length, leftTextX, cy + 9f, titlePaint)
+                    canvas.drawText(tShown, 0, tShown.length, leftTextX, cy + dp(4.5f), titlePaint)
                 }
 
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
                 val rightText = ev.subtitle.ifBlank { ev.title }
-                if (rightAvail > 24f) {
-                    subPaint.color = Color.argb((alpha * 0.82f).toInt(), 255, 255, 255)
-                    subPaint.textSize = 25f
+                if (rightAvail > dp(14f)) {
+                    subPaint.color = Color.argb((alpha * 0.85f).toInt(), 235, 235, 245)
+                    subPaint.textSize = dp(12f)
                     val sShown = TextUtils.ellipsize(rightText, subPaint, rightAvail, TextUtils.TruncateAt.END)
-                    canvas.drawText(sShown, 0, sShown.length, rightZoneStart, cy + 8.5f, subPaint)
+                    canvas.drawText(sShown, 0, sShown.length, rightZoneStart, cy + dp(4.3f), subPaint)
                 }
             }
 
             FluidType.LIVE_UPDATE -> {
                 val frac = if (ev.progressMax > 0) (ev.progress.toFloat() / ev.progressMax).coerceIn(0f, 1f) else 0.4f
                 if (ev.icon != null || (ev.artwork != null && !ev.artwork.isRecycled)) {
-                    drawRoundedArtwork(canvas, ev, leftX, iconTop, iconSz, iconSz / 2f, alpha)
+                    drawRoundedArtwork(canvas, ev, leftX, iconTop, iconSz, dp(6.5f), alpha)
                 } else {
                     drawProgressRing(canvas, leftX + iconSz / 2f, cy, iconSz * 0.44f, frac, ev.accentColor, alpha)
                 }
 
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
-                if (rightAvail > 20f) {
+                if (rightAvail > dp(14f)) {
                     val label = ev.shortCriticalText.ifBlank {
                         ev.badge.ifBlank { if (ev.progressMax > 0) "${(frac * 100f).toInt()}%" else "Live" }
                     }
                     chargePaint.color = ev.accentColor
                     chargePaint.alpha = alpha
-                    chargePaint.textSize = 25f
+                    chargePaint.textSize = dp(12.5f)
                     chargePaint.textAlign = Paint.Align.RIGHT
                     val shown = TextUtils.ellipsize(label, chargePaint, rightAvail, TextUtils.TruncateAt.END)
-                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + 9f, chargePaint)
+                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + dp(4.5f), chargePaint)
                     chargePaint.textAlign = Paint.Align.LEFT
                 }
             }
 
             FluidType.HOTSPOT -> {
-                drawHotspotIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.44f, ev.accentColor, alpha)
+                drawHotspotIcon(canvas, leftX + iconSz / 2f, cy, iconSz * 0.46f, ev.accentColor, alpha)
                 val rightAvail = (rightZoneEnd - rightZoneStart).coerceAtLeast(0f)
-                if (rightAvail > 20f) {
+                if (rightAvail > dp(14f)) {
                     chargePaint.color = ev.accentColor
                     chargePaint.alpha = alpha
-                    chargePaint.textSize = 24f
+                    chargePaint.textSize = dp(12.5f)
                     chargePaint.textAlign = Paint.Align.RIGHT
-                    val label = ev.badge.ifBlank { "Wi-Fi" }
+                    val label = ev.badge.ifBlank { "Модем" }
                     val shown = TextUtils.ellipsize(label, chargePaint, rightAvail, TextUtils.TruncateAt.END)
-                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + 8.5f, chargePaint)
+                    canvas.drawText(shown, 0, shown.length, rightZoneEnd, cy + dp(4.5f), chargePaint)
                     chargePaint.textAlign = Paint.Align.LEFT
                 }
             }
 
             FluidType.PRIVACY -> {
-                val pulse = 0.5f + 0.5f * sin((animTime * 4.0f).toDouble()).toFloat()
+                // 1:1 iPhone: чёткая чистая точка приватности (#30D158 / #FF9F0A) без размытого гало
                 val showCam = privacyCameraActive || ev.accentColor == ColorOSAssets.COLOR_PRIVACY_CAMERA
                 val showMic = privacyMicActive || ev.accentColor == ColorOSAssets.COLOR_PRIVACY_MIC
                 val primaryCol = if (showCam) ColorOSAssets.COLOR_PRIVACY_CAMERA else ColorOSAssets.COLOR_PRIVACY_MIC
-                val dotCx = ((rightZoneStart + rightZoneEnd) * 0.5f).coerceIn(cameraCx + cameraHalfClear + 6f, r.right - pad - 8f)
+                val dotR = dp(3.4f)
+                val dotCx = ((rightZoneStart + rightZoneEnd) * 0.5f).coerceIn(cameraCx + cameraHalfClear + dp(2f), r.right - pad - dp(4f))
 
-                if (showCam && showMic && (rightZoneEnd - rightZoneStart) >= 28f) {
-                    val camX = dotCx - 8f
-                    val micX = dotCx + 10f
+                if (showCam && showMic && (rightZoneEnd - rightZoneStart) >= dp(14f)) {
                     fillPaint.color = ColorOSAssets.COLOR_PRIVACY_CAMERA
-                    fillPaint.alpha = ((52f + 40f * pulse) * alpha / 255f).toInt().coerceIn(0, 255)
-                    canvas.drawCircle(camX, cy, 11.5f + 2f * pulse, fillPaint)
                     fillPaint.alpha = alpha
-                    canvas.drawCircle(camX, cy, 6.2f, fillPaint)
-
+                    canvas.drawCircle(dotCx - dp(4.2f), cy, dotR, fillPaint)
                     fillPaint.color = ColorOSAssets.COLOR_PRIVACY_MIC
-                    fillPaint.alpha = ((52f + 40f * pulse) * alpha / 255f).toInt().coerceIn(0, 255)
-                    canvas.drawCircle(micX, cy, 11.5f + 2f * pulse, fillPaint)
                     fillPaint.alpha = alpha
-                    canvas.drawCircle(micX, cy, 6.2f, fillPaint)
+                    canvas.drawCircle(dotCx + dp(4.2f), cy, dotR, fillPaint)
                 } else {
                     fillPaint.color = primaryCol
-                    fillPaint.alpha = ((55f + 45f * pulse) * alpha / 255f).toInt().coerceIn(0, 255)
-                    canvas.drawCircle(dotCx, cy, 13f + 2.5f * pulse, fillPaint)
                     fillPaint.alpha = alpha
-                    canvas.drawCircle(dotCx, cy, 7.2f, fillPaint)
+                    canvas.drawCircle(dotCx, cy, dotR, fillPaint)
                 }
             }
         }
 
-        // Встроенный iOS-индикатор приватности (зелёная точка камеры / оранжевая микрофона) поверх любой активной пилюли
+        // Встроенная iOS-точка приватности внутри любой активной пилюли (как на iPhone 15 Pro)
         if (ev.type != FluidType.PRIVACY && cfg.showPrivacyDots && (privacyCameraActive || privacyMicActive)) {
             val dotCol = if (privacyCameraActive) ColorOSAssets.COLOR_PRIVACY_CAMERA else ColorOSAssets.COLOR_PRIVACY_MIC
-            val dotCx = (cameraCx + cameraHalfClear - 5f).coerceAtMost(r.right - 14f)
-            val pulse = 0.5f + 0.5f * sin((animTime * 4.2f).toDouble()).toFloat()
+            val dotCx = (cameraCx + cameraHalfClear - dp(1.5f)).coerceAtMost(r.right - dp(6f))
             fillPaint.color = dotCol
-            fillPaint.alpha = ((52f + 38f * pulse) * alpha / 255f).toInt().coerceIn(0, 255)
-            canvas.drawCircle(dotCx, cy, 9.5f + 1.5f * pulse, fillPaint)
             fillPaint.alpha = alpha
-            canvas.drawCircle(dotCx, cy, 5.2f, fillPaint)
+            canvas.drawCircle(dotCx, cy, dp(2.8f), fillPaint)
         }
     }
 
@@ -1907,27 +1959,29 @@ class FluidCloudView(context: Context) : View(context) {
         val count = stackedOthers.size.coerceAtMost(chipRects.size)
         chipEvents = stackedOthers.take(count)
 
-        val chipDia = 48f
+        val chipDia = dp(24f)
         val chipR = chipDia / 2f
-        val gap = 12f
-        val cy = r.top + 42f
-        var rightEdge = r.right - 36f
+        val gap = dp(6f)
+        val cy = r.top + dp(18f)
+        var rightEdge = r.right - dp(22f)
 
         for (i in 0 until count) {
             val ev = chipEvents[i]
             val cx = rightEdge - chipR
-            chipRects[i].set(cx - chipR - 6f, cy - chipR - 6f, cx + chipR + 6f, cy + chipR + 6f)
+            chipRects[i].set(cx - chipR - dp(4f), cy - chipR - dp(4f), cx + chipR + dp(4f), cy + chipR + dp(4f))
 
-            fillPaint.color = Color.argb((34 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+            fillPaint.color = Color.argb((38 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
             canvas.drawCircle(cx, cy, chipR, fillPaint)
-            drawMiniActivityGlyph(canvas, cx, cy, chipR * 0.64f, ev, alpha)
+            drawMiniActivityGlyph(canvas, cx, cy, chipR * 0.62f, ev, alpha)
             rightEdge -= (chipDia + gap)
         }
     }
 
     private fun drawExpanded(canvas: Canvas, r: RectF, ev: FluidEvent, alpha: Int) {
-        val pad = 42f
-        val topY = r.top + 86f
+        val pad = dp(20f)
+        // Зазор сверху: аккуратно огибаем физический вырез камеры без лишней пустоты
+        val camClearY = (cfg.centerYPx + dp(9f) - r.top).coerceIn(dp(18f), dp(28f))
+        val topY = r.top + camClearY
 
         btnPrev.setEmpty()
         btnPlay.setEmpty()
@@ -1939,237 +1993,426 @@ class FluidCloudView(context: Context) : View(context) {
         activeActionsCount = 0
         for (i in activeActionsBuf.indices) activeActionsBuf[i] = null
 
-        // Кнопки быстрого переключения между стакнутыми приложениями в правом верхнем углу карточки
         drawExpandedStackChips(canvas, r, alpha)
 
         when (ev.type) {
             FluidType.MEDIA -> {
-                val artSz = 148f
-                drawRoundedArtwork(canvas, ev, r.left + pad, topY, artSz, 36f, alpha)
-                cardHeaderHit.set(r.left + pad, topY, r.right - pad, topY + artSz)
+                // ── 1:1 iPhone 15 Pro / 16 Pro (iOS 18) Dynamic Island Media Player ──
+                val artSz = dp(56f)
+                drawRoundedArtwork(canvas, ev, r.left + pad, topY, artSz, dp(14f), alpha)
+                cardHeaderHit.set(r.left + pad, topY, r.right - pad - dp(34f), topY + artSz)
 
-                val tx = r.left + pad + artSz + 30f
-                val eqW = 54f
-                val textMaxW = (r.right - pad - eqW - 24f - tx).coerceAtLeast(60f)
+                val tx = r.left + pad + artSz + dp(13f)
+                val eqW = dp(26f)
+                val textMaxW = (r.right - pad - eqW - dp(12f) - tx).coerceAtLeast(dp(40f))
 
-                titlePaint.color = ColorOSAssets.COLOR_TEXT_PRIMARY
+                titlePaint.color = Color.WHITE
                 titlePaint.alpha = alpha
-                titlePaint.textSize = 42f
+                titlePaint.textSize = dp(15.5f)
+                titlePaint.textAlign = Paint.Align.LEFT
                 val tShown = TextUtils.ellipsize(ev.title, titlePaint, textMaxW, TextUtils.TruncateAt.END)
-                canvas.drawText(tShown, 0, tShown.length, tx, topY + 56f, titlePaint)
+                canvas.drawText(tShown, 0, tShown.length, tx, topY + dp(23f), titlePaint)
 
                 subPaint.color = ColorOSAssets.COLOR_TEXT_SECONDARY
-                subPaint.alpha = ((0x8A / 255f) * alpha).toInt()
-                subPaint.textSize = 33f
+                subPaint.alpha = alpha
+                subPaint.textSize = dp(14.5f)
+                subPaint.textAlign = Paint.Align.LEFT
                 val sShown = TextUtils.ellipsize(ev.subtitle, subPaint, textMaxW, TextUtils.TruncateAt.END)
-                canvas.drawText(sShown, 0, sShown.length, tx, topY + 106f, subPaint)
+                canvas.drawText(sShown, 0, sShown.length, tx, topY + dp(43f), subPaint)
 
-                drawVoiceprint(canvas, r.right - pad - eqW, topY + 74f, eqW, 42f, ev.accentColor, alpha, ev.isPlaying)
+                // Фирменный 6-полосный эквалайзер iOS (окрашен в яркий акцент обложки)
+                drawVoiceprint(canvas, r.right - pad - eqW, topY + artSz * 0.5f, eqW, dp(18f), ev.accentColor, alpha, ev.isPlaying)
 
-                val sliderY = topY + artSz + 46f
-                val sliderL = r.left + pad
-                val sliderR = r.right - pad
-                sliderHit.set(sliderL, sliderY - 30f, sliderR, sliderY + 34f)
-                val progress = if (ev.durationMs > 0L) (ev.positionMs.toFloat() / ev.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+                // Фирменная строка прогресса iOS: "0:30  [====------]  -3:59" (таймкоды ПО БОКАМ!)
+                val scrubCy = topY + artSz + dp(25f)
+                val hasDur = ev.durationMs > 0L
+                val elapsedStr = if (hasDur) formatMediaTime(ev.positionMs) else "0:00"
+                val remainMs = if (hasDur) (ev.durationMs - ev.positionMs).coerceAtLeast(0L) else 0L
+                val remainStr = if (hasDur) "-${formatMediaTime(remainMs)}" else "-0:00"
 
-                fillPaint.color = Color.argb(((0x2E / 255f) * alpha).toInt(), 255, 255, 255)
-                tmpRect.set(sliderL, sliderY, sliderR, sliderY + 10f)
-                canvas.drawRoundRect(tmpRect, 5f, 5f, fillPaint)
+                subPaint.color = ColorOSAssets.COLOR_TEXT_SECONDARY
+                subPaint.alpha = alpha
+                subPaint.textSize = dp(11.5f)
+                val leftTimeW = subPaint.measureText(elapsedStr)
+                val rightTimeW = subPaint.measureText(remainStr)
+                val timeSlotL = max(dp(34f), leftTimeW + dp(8f))
+                val timeSlotR = max(dp(38f), rightTimeW + dp(8f))
 
-                val sliderTint = blendColor(ev.accentColor, Color.WHITE, 0.38f)
-                fillPaint.color = Color.argb(alpha, Color.red(sliderTint), Color.green(sliderTint), Color.blue(sliderTint))
-                val progW = (sliderR - sliderL) * progress
-                if (progW > 1f) {
-                    val progRight = sliderL + max(10f, progW)
-                    tmpRect.set(sliderL, sliderY, progRight, sliderY + 10f)
-                    canvas.drawRoundRect(tmpRect, 5f, 5f, fillPaint)
-                    if (cfg.liquidGlass) {
-                        val thumbX = progRight.coerceIn(sliderL + 6f, sliderR - 6f)
-                        val thumbY = sliderY + 5f
-                        fillPaint.color = Color.argb((72 * alpha / 255f).toInt(), Color.red(sliderTint), Color.green(sliderTint), Color.blue(sliderTint))
-                        canvas.drawCircle(thumbX, thumbY, 14f, fillPaint)
-                        fillPaint.color = Color.argb(alpha, 255, 255, 255)
-                        canvas.drawCircle(thumbX, thumbY, 8f, fillPaint)
-                    }
-                }
-
-                if (ev.durationMs > 0L) {
-                    subPaint.textSize = 24f
-                    subPaint.alpha = ((0x8A / 255f) * alpha).toInt()
-                    canvas.drawText(formatClock(ev.positionMs), sliderL, sliderY + 40f, subPaint)
+                if (hasDur) {
+                    subPaint.textAlign = Paint.Align.LEFT
+                    canvas.drawText(elapsedStr, r.left + pad, scrubCy + dp(4f), subPaint)
                     subPaint.textAlign = Paint.Align.RIGHT
-                    canvas.drawText(formatClock(ev.durationMs), sliderR, sliderY + 40f, subPaint)
+                    canvas.drawText(remainStr, r.right - pad, scrubCy + dp(4f), subPaint)
                     subPaint.textAlign = Paint.Align.LEFT
                 }
 
-                // ColorOS 17 Media Center 2.0: стеклянные круглые кнопки управления
-                val ctrlY = sliderY + 94f
-                val cx = r.centerX()
-                val hitR = 56f
-                btnPrev.set(cx - 178f - hitR, ctrlY - hitR, cx - 178f + hitR, ctrlY + hitR)
-                btnPlay.set(cx - hitR, ctrlY - hitR, cx + hitR, ctrlY + hitR)
-                btnNext.set(cx + 178f - hitR, ctrlY - hitR, cx + 178f + hitR, ctrlY + hitR)
+                val barL = r.left + pad + (if (hasDur) timeSlotL else 0f)
+                val barR = r.right - pad - (if (hasDur) timeSlotR else 0f)
+                val barH = if (downOnSlider) dp(9f) else dp(6f)
+                val barRRad = barH / 2f
+                sliderHit.set(barL - dp(8f), scrubCy - dp(16f), barR + dp(8f), scrubCy + dp(16f))
 
-                if (cfg.liquidGlass) {
-                    // Мягкие акриловые подложки для Prev / Next и акцентная капсула для Play/Pause
-                    fillPaint.color = Color.argb(((if (pressedCtrl == 1) 66 else 28) * alpha / 255f).toInt(), 255, 255, 255)
-                    canvas.drawCircle(btnPrev.centerX(), ctrlY, 44f, fillPaint)
-                    fillPaint.color = Color.argb(((if (pressedCtrl == 3) 66 else 28) * alpha / 255f).toInt(), 255, 255, 255)
-                    canvas.drawCircle(btnNext.centerX(), ctrlY, 44f, fillPaint)
+                val progress = if (hasDur) (ev.positionMs.toFloat() / ev.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+                fillPaint.color = Color.argb(((if (downOnSlider) 72 else 52) * alpha / 255f).toInt(), 255, 255, 255)
+                tmpRect.set(barL, scrubCy - barRRad, barR, scrubCy + barRRad)
+                canvas.drawRoundRect(tmpRect, barRRad, barRRad, fillPaint)
 
-                    val playTint = blendColor(ev.accentColor, Color.WHITE, 0.20f)
-                    fillPaint.color = Color.argb(((if (pressedCtrl == 2) 135 else 82) * alpha / 255f).toInt(), Color.red(playTint), Color.green(playTint), Color.blue(playTint))
-                    canvas.drawCircle(btnPlay.centerX(), ctrlY, 50f, fillPaint)
-                    strokePaint.color = Color.argb((80 * alpha / 255f).toInt(), 255, 255, 255)
-                    strokePaint.strokeWidth = 1.4f
-                    canvas.drawCircle(btnPlay.centerX(), ctrlY, 50f, strokePaint)
-                } else if (pressedCtrl in 1..3) {
-                    val pr = when (pressedCtrl) { 1 -> btnPrev; 2 -> btnPlay; else -> btnNext }
-                    fillPaint.color = Color.argb((44 * alpha / 255f).toInt(), 255, 255, 255)
-                    canvas.drawCircle(pr.centerX(), pr.centerY(), 46f, fillPaint)
+                val progW = (barR - barL) * progress
+                if (progW > 1f) {
+                    fillPaint.color = Color.argb(alpha, 255, 255, 255)
+                    tmpRect.set(barL, scrubCy - barRRad, barL + max(barH, progW), scrubCy + barRRad)
+                    canvas.drawRoundRect(tmpRect, barRRad, barRRad, fillPaint)
                 }
 
-                drawSkipGlyph(canvas, btnPrev.centerX(), ctrlY, next = false, alpha = alpha)
-                drawPlayPauseGlyph(canvas, btnPlay.centerX(), ctrlY, playing = ev.isPlaying, alpha = alpha)
-                drawSkipGlyph(canvas, btnNext.centerX(), ctrlY, next = true, alpha = alpha)
+                // Фирменные чистые белые SF Symbols кнопки управления iOS (БЕЗ кружков позади!) + AirPlay справа
+                val ctrlY = scrubCy + dp(38f)
+                val cx = r.centerX()
+                val ctrlStep = dp(66f)
+                val hitR = dp(26f)
+                btnPrev.set(cx - ctrlStep - hitR, ctrlY - hitR, cx - ctrlStep + hitR, ctrlY + hitR)
+                btnPlay.set(cx - hitR, ctrlY - hitR, cx + hitR, ctrlY + hitR)
+                btnNext.set(cx + ctrlStep - hitR, ctrlY - hitR, cx + ctrlStep + hitR, ctrlY + hitR)
+
+                val airX = r.right - pad - dp(12f)
+                btnOpen.set(airX - dp(20f), ctrlY - dp(20f), airX + dp(20f), ctrlY + dp(20f))
+
+                if (pressedCtrl in 1..3) {
+                    val pr = when (pressedCtrl) { 1 -> btnPrev; 2 -> btnPlay; else -> btnNext }
+                    fillPaint.color = Color.argb((38 * alpha / 255f).toInt(), 255, 255, 255)
+                    canvas.drawCircle(pr.centerX(), pr.centerY(), dp(22f), fillPaint)
+                }
+
+                drawSkipGlyph(canvas, btnPrev.centerX(), ctrlY, next = false, alpha = alpha, pressed = (pressedCtrl == 1))
+                drawPlayPauseGlyph(canvas, btnPlay.centerX(), ctrlY, playing = ev.isPlaying, alpha = alpha, pressed = (pressedCtrl == 2))
+                drawSkipGlyph(canvas, btnNext.centerX(), ctrlY, next = true, alpha = alpha, pressed = (pressedCtrl == 3))
+                drawAirPlayGlyph(canvas, airX, ctrlY, dp(10.5f), alpha)
             }
 
             FluidType.CALL -> {
-                val avSz = 108f
+                // ── 1:1 iPhone Dynamic Island Call Capsule (широкая горизонтальная пилюля с круглыми кнопками) ──
+                val cy = r.centerY()
+                val avSz = dp(48f)
+                val avX = r.left + dp(16f)
+                val avY = cy - avSz / 2f
                 val pulse = 0.5f + 0.5f * sin((animTime * 6.0f).toDouble()).toFloat()
                 if (ev.icon != null || (ev.artwork != null && !ev.artwork.isRecycled)) {
-                    drawRoundedArtwork(canvas, ev, r.left + pad, topY, avSz, avSz / 2f, alpha)
+                    drawRoundedArtwork(canvas, ev, avX, avY, avSz, avSz / 2f, alpha)
                 } else {
-                    drawPhoneBadge(canvas, r.left + pad + avSz / 2f, topY + avSz / 2f, avSz * 0.48f, ev.isIncomingCall, pulse, alpha)
+                    drawPhoneBadge(canvas, avX + avSz / 2f, cy, avSz * 0.48f, ev.isIncomingCall, pulse, alpha)
                 }
-                cardHeaderHit.set(r.left + pad, topY, r.right - pad, topY + avSz)
 
-                val tx = r.left + pad + avSz + 26f
-                val rightInfoW = 148f
-                val textMaxW = (r.right - pad - rightInfoW - tx).coerceAtLeast(80f)
+                val btnDia = dp(48f)
+                val btnR = btnDia / 2f
+                val btnGap = dp(10f)
+                val rightEdge = r.right - dp(16f)
+
+                var rightReserved = dp(16f)
+                if (ev.actions.isNotEmpty()) {
+                    val count = ev.actions.size.coerceAtMost(2)
+                    activeActionsCount = count
+                    var cursorR = rightEdge
+                    for (idx in count - 1 downTo 0) {
+                        val act = ev.actions[idx]
+                        activeActionsBuf[idx] = act
+                        val bx = cursorR - btnR
+                        actionRects[idx].set(bx - btnR, cy - btnR, bx + btnR, cy + btnR)
+                        val isAccept = (act.style == 1)
+                        val isDecline = (act.style == 2 || (!isAccept && count == 1))
+                        val bgCol = when {
+                            isAccept -> ColorOSAssets.COLOR_CALL_GREEN
+                            isDecline -> ColorOSAssets.COLOR_CALL_RED
+                            else -> ColorOSAssets.COLOR_IOS_BUTTON_DARK
+                        }
+                        val pressK = if (pressedActionIdx == idx) 0.78f else 1f
+                        fillPaint.color = bgCol
+                        fillPaint.alpha = (alpha * pressK).toInt().coerceIn(0, 255)
+                        canvas.drawCircle(bx, cy, btnR, fillPaint)
+                        drawPhoneHandsetGlyph(canvas, bx, cy, btnR * 0.46f, Color.WHITE, decline = isDecline, alpha = alpha)
+                        cursorR -= (btnDia + btnGap)
+                    }
+                    rightReserved = (r.right - cursorR) + dp(8f)
+                } else {
+                    val bx = rightEdge - btnR
+                    btnOpen.set(bx - btnR, cy - btnR, bx + btnR, cy + btnR)
+                    fillPaint.color = ColorOSAssets.COLOR_CALL_GREEN
+                    fillPaint.alpha = alpha
+                    canvas.drawCircle(bx, cy, btnR, fillPaint)
+                    drawPhoneHandsetGlyph(canvas, bx, cy, btnR * 0.46f, Color.WHITE, decline = false, alpha = alpha)
+                    rightReserved = btnDia + dp(24f)
+                }
+
+                val tx = avX + avSz + dp(12f)
+                val textMaxW = (r.right - rightReserved - tx).coerceAtLeast(dp(40f))
+                cardHeaderHit.set(avX, r.top, r.right - rightReserved, r.bottom)
+
+                subPaint.color = if (ev.isIncomingCall) ColorOSAssets.COLOR_TEXT_SECONDARY else ColorOSAssets.COLOR_CALL_GREEN
+                subPaint.alpha = alpha
+                subPaint.textSize = dp(12.5f)
+                val subTxt = if (ev.isIncomingCall) "Входящий вызов" else liveClockText(ev)
+                val sShown = TextUtils.ellipsize(subTxt, subPaint, textMaxW, TextUtils.TruncateAt.END)
+                canvas.drawText(sShown, 0, sShown.length, tx, cy - dp(4f), subPaint)
 
                 titlePaint.color = Color.WHITE
                 titlePaint.alpha = alpha
-                titlePaint.textSize = 40f
+                titlePaint.textSize = dp(17f)
                 val tShown = TextUtils.ellipsize(ev.title, titlePaint, textMaxW, TextUtils.TruncateAt.END)
-                canvas.drawText(tShown, 0, tShown.length, tx, topY + 46f, titlePaint)
-
-                subPaint.color = ColorOSAssets.COLOR_CALL_GREEN
-                subPaint.alpha = alpha
-                subPaint.textSize = 29f
-                val subTxt = if (ev.isIncomingCall) "Входящий вызов" else ev.subtitle.ifBlank { "Активный вызов" }
-                val sShown = TextUtils.ellipsize(subTxt, subPaint, textMaxW, TextUtils.TruncateAt.END)
-                canvas.drawText(sShown, 0, sShown.length, tx, topY + 90f, subPaint)
-
-                if (!ev.isIncomingCall) {
-                    chargePaint.color = ColorOSAssets.COLOR_CALL_GREEN
-                    chargePaint.alpha = alpha
-                    chargePaint.textSize = 38f
-                    chargePaint.textAlign = Paint.Align.RIGHT
-                    canvas.drawText(liveClockText(ev), r.right - pad, topY + 66f, chargePaint)
-                    chargePaint.textAlign = Paint.Align.LEFT
-                } else {
-                    drawVoiceprint(canvas, r.right - pad - 56f, topY + 54f, 52f, 44f, ColorOSAssets.COLOR_CALL_GREEN, alpha, true, useAudioSpectrum = false)
-                }
-
-                val btnTop = topY + avSz + 36f
-                if (ev.actions.isNotEmpty()) {
-                    drawActionRow(canvas, r, btnTop, ev.actions, alpha)
-                } else {
-                    drawSingleOpenButton(canvas, r, btnTop, "Открыть вызов", alpha)
-                }
+                canvas.drawText(tShown, 0, tShown.length, tx, cy + dp(16f), titlePaint)
             }
 
             FluidType.TIMER -> {
-                val iconR = 44f
-                val iconCx = r.left + pad + iconR
-                val iconCy = topY + 52f
-                drawTimerIcon(canvas, iconCx, iconCy, iconR, ev.isStopwatch, ev.accentColor, alpha)
-                cardHeaderHit.set(r.left + pad, topY, r.right - pad, topY + 106f)
+                // ── 1:1 iPhone Dynamic Island Timer Capsule: [Pause ○] [✕ ○]   Таймер  04:58 ──
+                val cy = r.centerY()
+                val btnDia = dp(46f)
+                val btnR = btnDia / 2f
+                val leftPad = dp(16f)
+                val btnGap = dp(10f)
 
-                val tx = r.left + pad + iconR * 2f + 24f
+                val acts = ev.actions
+                var leftEndX = leftPad
+                if (acts.isNotEmpty()) {
+                    val count = acts.size.coerceAtMost(2)
+                    activeActionsCount = count
+                    for (i in 0 until count) {
+                        val act = acts[i]
+                        activeActionsBuf[i] = act
+                        val bx = leftPad + btnR + i * (btnDia + btnGap)
+                        actionRects[i].set(bx - btnR, cy - btnR, bx + btnR, cy + btnR)
+                        val isCancel = (act.style == 2 || i == 1)
+                        val pressK = if (pressedActionIdx == i) 0.78f else 1f
+                        if (!isCancel) {
+                            fillPaint.color = Color.argb((68 * alpha / 255f * pressK).toInt().coerceIn(0, 255), 255, 159, 10)
+                            canvas.drawCircle(bx, cy, btnR, fillPaint)
+                            drawMiniPausePlay(canvas, bx, cy, dp(8.5f), playing = !ev.isPaused, color = ev.accentColor, alpha = alpha)
+                        } else {
+                            fillPaint.color = Color.argb((255 * alpha / 255f * pressK).toInt().coerceIn(0, 255), 44, 44, 46)
+                            canvas.drawCircle(bx, cy, btnR, fillPaint)
+                            drawCloseXGlyph(canvas, bx, cy, dp(7.5f), Color.WHITE, alpha)
+                        }
+                        leftEndX = bx + btnR + dp(10f)
+                    }
+                } else {
+                    val bx = leftPad + btnR
+                    drawTimerIcon(canvas, bx, cy, btnR * 0.85f, ev.isStopwatch, ev.accentColor, alpha)
+                    btnOpen.set(bx - btnR, cy - btnR, bx + btnR, cy + btnR)
+                    leftEndX = bx + btnR + dp(10f)
+                }
+
                 val clockStr = liveClockText(ev)
                 chargePaint.color = ev.accentColor
                 chargePaint.alpha = alpha
-                chargePaint.textSize = 58f
+                chargePaint.textSize = dp(30f)
                 chargePaint.textAlign = Paint.Align.RIGHT
                 val clockW = chargePaint.measureText(clockStr)
-                canvas.drawText(clockStr, r.right - pad, topY + 68f, chargePaint)
+                canvas.drawText(clockStr, r.right - dp(20f), cy + dp(11f), chargePaint)
                 chargePaint.textAlign = Paint.Align.LEFT
 
-                val labelMaxW = (r.right - pad - clockW - 22f - tx).coerceAtLeast(60f)
-                titlePaint.color = Color.WHITE
-                titlePaint.alpha = alpha
-                titlePaint.textSize = 34f
-                val tShown = TextUtils.ellipsize(ev.title, titlePaint, labelMaxW, TextUtils.TruncateAt.END)
-                canvas.drawText(tShown, 0, tShown.length, tx, topY + 46f, titlePaint)
-
-                subPaint.color = Color.argb((alpha * 0.72f).toInt(), 255, 255, 255)
-                subPaint.textSize = 27f
-                val sShown = TextUtils.ellipsize(ev.subtitle, subPaint, labelMaxW, TextUtils.TruncateAt.END)
-                canvas.drawText(sShown, 0, sShown.length, tx, topY + 86f, subPaint)
-
-                val btnTop = topY + 124f
-                if (ev.actions.isNotEmpty()) {
-                    drawActionRow(canvas, r, btnTop, ev.actions, alpha)
-                } else {
-                    drawSingleOpenButton(canvas, r, btnTop, "Открыть часы", alpha)
+                val labelX = r.right - dp(20f) - clockW - dp(8f)
+                val labelAvail = (labelX - leftEndX).coerceAtLeast(0f)
+                if (labelAvail > dp(24f)) {
+                    subPaint.color = ev.accentColor
+                    subPaint.alpha = (alpha * 0.88f).toInt()
+                    subPaint.textSize = dp(13f)
+                    subPaint.textAlign = Paint.Align.RIGHT
+                    val lbl = TextUtils.ellipsize(ev.title, subPaint, labelAvail, TextUtils.TruncateAt.END)
+                    canvas.drawText(lbl, 0, lbl.length, labelX, cy + dp(5f), subPaint)
+                    subPaint.textAlign = Paint.Align.LEFT
                 }
+                cardHeaderHit.set(leftEndX, r.top, r.right, r.bottom)
             }
 
             FluidType.RECORDING -> {
+                // ── 1:1 iPhone Dynamic Island Voice/Screen Recording Capsule ──
+                val cy = r.centerY()
                 val pulse = if (ev.isPaused) 0.35f else (0.5f + 0.5f * sin((animTime * 5.2f).toDouble()).toFloat())
-                val iconR = 42f
-                drawRecordDotIcon(canvas, r.left + pad + iconR, topY + 50f, iconR, pulse, alpha)
-                cardHeaderHit.set(r.left + pad, topY, r.right - pad, topY + 104f)
+                val btnDia = dp(46f)
+                val btnR = btnDia / 2f
+                val leftPad = dp(16f)
+
+                val bx = leftPad + btnR
+                if (ev.actions.isNotEmpty()) {
+                    activeActionsCount = 1
+                    activeActionsBuf[0] = ev.actions[0]
+                    actionRects[0].set(bx - btnR, cy - btnR, bx + btnR, cy + btnR)
+                } else {
+                    btnOpen.set(bx - btnR, cy - btnR, bx + btnR, cy + btnR)
+                }
+                fillPaint.color = Color.argb((64 * alpha / 255f).toInt(), 255, 59, 48)
+                canvas.drawCircle(bx, cy, btnR, fillPaint)
+                drawRecordDotIcon(canvas, bx, cy, btnR * 0.62f, pulse, alpha)
 
                 val clockStr = if (ev.isPaused) "Пауза" else liveClockText(ev)
                 chargePaint.color = if (ev.isPaused) ColorOSAssets.COLOR_TIMER_ORANGE else ColorOSAssets.COLOR_RECORD_RED
                 chargePaint.alpha = alpha
-                chargePaint.textSize = 52f
+                chargePaint.textSize = dp(24f)
                 chargePaint.textAlign = Paint.Align.RIGHT
                 val clockW = chargePaint.measureText(clockStr)
-                canvas.drawText(clockStr, r.right - pad, topY + 64f, chargePaint)
+                canvas.drawText(clockStr, r.right - dp(20f), cy + dp(9f), chargePaint)
                 chargePaint.textAlign = Paint.Align.LEFT
 
-                val tx = r.left + pad + iconR * 2f + 24f
-                val labelMaxW = (r.right - pad - clockW - 22f - tx).coerceAtLeast(60f)
+                val tx = bx + btnR + dp(12f)
+                val maxW = (r.right - dp(20f) - clockW - dp(10f) - tx).coerceAtLeast(dp(40f))
                 titlePaint.color = Color.WHITE
                 titlePaint.alpha = alpha
-                titlePaint.textSize = 35f
-                val tShown = TextUtils.ellipsize(ev.title, titlePaint, labelMaxW, TextUtils.TruncateAt.END)
-                canvas.drawText(tShown, 0, tShown.length, tx, topY + 44f, titlePaint)
+                titlePaint.textSize = dp(15.5f)
+                val tShown = TextUtils.ellipsize(ev.title, titlePaint, maxW, TextUtils.TruncateAt.END)
+                canvas.drawText(tShown, 0, tShown.length, tx, cy - dp(2f), titlePaint)
 
-                subPaint.color = Color.argb((alpha * 0.72f).toInt(), 255, 255, 255)
-                subPaint.textSize = 27f
-                val sShown = TextUtils.ellipsize(ev.subtitle, subPaint, labelMaxW, TextUtils.TruncateAt.END)
-                canvas.drawText(sShown, 0, sShown.length, tx, topY + 84f, subPaint)
+                subPaint.color = ColorOSAssets.COLOR_TEXT_SECONDARY
+                subPaint.alpha = alpha
+                subPaint.textSize = dp(13f)
+                val sShown = TextUtils.ellipsize(ev.subtitle, subPaint, maxW, TextUtils.TruncateAt.END)
+                canvas.drawText(sShown, 0, sShown.length, tx, cy + dp(16f), subPaint)
+                cardHeaderHit.set(tx, r.top, r.right, r.bottom)
+            }
 
-                val btnTop = topY + 118f
-                if (ev.actions.isNotEmpty()) {
-                    drawActionRow(canvas, r, btnTop, ev.actions, alpha)
-                } else {
-                    drawSingleOpenButton(canvas, r, btnTop, "Открыть", alpha)
+            FluidType.CHARGING -> {
+                // ── 1:1 iPhone Charging Capsule: "Зарядка"  ····  84% [===]⚡ ──
+                val cy = r.centerY()
+                titlePaint.color = Color.WHITE
+                titlePaint.alpha = alpha
+                titlePaint.textSize = dp(16f)
+                titlePaint.textAlign = Paint.Align.LEFT
+                canvas.drawText("Зарядка", r.left + dp(24f), cy + dp(6f), titlePaint)
+
+                val batW = dp(34f)
+                val batH = dp(16f)
+                val batX = r.right - dp(24f) - batW
+                drawBatteryGlyph(canvas, batX, cy - batH / 2f, batW, batH, ev.batteryPct, charging = true, alpha = alpha)
+
+                chargePaint.color = ColorOSAssets.COLOR_SUPERVOOC
+                chargePaint.alpha = alpha
+                chargePaint.textSize = dp(17f)
+                chargePaint.textAlign = Paint.Align.RIGHT
+                canvas.drawText("${ev.batteryPct}%", batX - dp(8f), cy + dp(6f), chargePaint)
+                chargePaint.textAlign = Paint.Align.LEFT
+            }
+
+            FluidType.BLUETOOTH -> {
+                // ── 1:1 iPhone AirPods/BT Capsule: [🎧] Подключено / AirPods   (85%) ──
+                val cy = r.centerY()
+                val avR = dp(24f)
+                val avCx = r.left + dp(16f) + avR
+                fillPaint.color = ColorOSAssets.COLOR_IOS_BUTTON_DARK
+                fillPaint.alpha = alpha
+                canvas.drawCircle(avCx, cy, avR, fillPaint)
+                drawHeadphonesGlyph(canvas, avCx, cy, avR * 0.56f, Color.WHITE, alpha)
+
+                val ringR = dp(21f)
+                val ringCx = r.right - dp(18f) - ringR
+                var rightEdge = r.right - dp(20f)
+                if (ev.batteryPct > 0) {
+                    drawProgressRing(canvas, ringCx, cy, ringR, ev.batteryPct / 100f, ColorOSAssets.COLOR_SUPERVOOC, alpha)
+                    chargePaint.color = Color.WHITE
+                    chargePaint.alpha = alpha
+                    chargePaint.textSize = dp(12f)
+                    chargePaint.textAlign = Paint.Align.CENTER
+                    canvas.drawText("${ev.batteryPct}", ringCx, cy + dp(4.5f), chargePaint)
+                    chargePaint.textAlign = Paint.Align.LEFT
+                    rightEdge = ringCx - ringR - dp(12f)
                 }
+
+                val tx = avCx + avR + dp(12f)
+                val maxW = (rightEdge - tx).coerceAtLeast(dp(40f))
+                subPaint.color = ColorOSAssets.COLOR_TEXT_SECONDARY
+                subPaint.alpha = alpha
+                subPaint.textSize = dp(12.5f)
+                canvas.drawText(ev.subtitle.ifBlank { "Подключено" }, tx, cy - dp(4f), subPaint)
+
+                titlePaint.color = Color.WHITE
+                titlePaint.alpha = alpha
+                titlePaint.textSize = dp(16f)
+                val tShown = TextUtils.ellipsize(ev.title, titlePaint, maxW, TextUtils.TruncateAt.END)
+                canvas.drawText(tShown, 0, tShown.length, tx, cy + dp(15f), titlePaint)
+            }
+
+            FluidType.TORCH -> {
+                // ── 1:1 iOS 18 Dynamic Island Flashlight Capsule ──
+                val cy = r.centerY()
+                val btnR = dp(24f)
+                val bx = r.left + dp(16f) + btnR
+                fillPaint.color = Color.argb((54 * alpha / 255f).toInt(), 255, 214, 10)
+                canvas.drawCircle(bx, cy, btnR, fillPaint)
+                drawTorchIcon(canvas, bx, cy, btnR * 0.85f, alpha)
+
+                val offW = dp(86f)
+                val offH = dp(38f)
+                val offX = r.right - dp(16f) - offW
+                if (ev.actions.isNotEmpty()) {
+                    activeActionsCount = 1
+                    activeActionsBuf[0] = ev.actions[0]
+                    actionRects[0].set(offX, cy - offH / 2f, offX + offW, cy + offH / 2f)
+                } else {
+                    btnOpen.set(offX, cy - offH / 2f, offX + offW, cy + offH / 2f)
+                }
+                fillPaint.color = ColorOSAssets.COLOR_IOS_BUTTON_DARK
+                fillPaint.alpha = alpha
+                tmpRect.set(offX, cy - offH / 2f, offX + offW, cy + offH / 2f)
+                canvas.drawRoundRect(tmpRect, offH / 2f, offH / 2f, fillPaint)
+                titlePaint.color = Color.WHITE
+                titlePaint.alpha = alpha
+                titlePaint.textSize = dp(13.5f)
+                titlePaint.textAlign = Paint.Align.CENTER
+                canvas.drawText("Выкл", offX + offW / 2f, cy + dp(5f), titlePaint)
+                titlePaint.textAlign = Paint.Align.LEFT
+
+                val tx = bx + btnR + dp(12f)
+                val maxW = (offX - dp(10f) - tx).coerceAtLeast(dp(40f))
+                titlePaint.color = Color.WHITE
+                titlePaint.alpha = alpha
+                titlePaint.textSize = dp(16f)
+                val tShown = TextUtils.ellipsize(ev.title, titlePaint, maxW, TextUtils.TruncateAt.END)
+                canvas.drawText(tShown, 0, tShown.length, tx, cy - dp(2f), titlePaint)
+
+                subPaint.color = ColorOSAssets.COLOR_TORCH_AMBER
+                subPaint.alpha = alpha
+                subPaint.textSize = dp(13f)
+                canvas.drawText("Включён", tx, cy + dp(16f), subPaint)
+            }
+
+            FluidType.PRIVACY -> {
+                // ── 1:1 iPhone Privacy Capsule ──
+                val cy = r.centerY()
+                val col = ev.accentColor
+                val badgeR = dp(20f)
+                val badgeCx = r.left + dp(18f) + badgeR
+                fillPaint.color = Color.argb((46 * alpha / 255f).toInt(), Color.red(col), Color.green(col), Color.blue(col))
+                canvas.drawCircle(badgeCx, cy, badgeR, fillPaint)
+                fillPaint.color = col
+                fillPaint.alpha = alpha
+                canvas.drawCircle(badgeCx, cy, dp(6.5f), fillPaint)
+
+                val tx = badgeCx + badgeR + dp(12f)
+                val maxW = (r.right - dp(20f) - tx).coerceAtLeast(dp(40f))
+                titlePaint.color = Color.WHITE
+                titlePaint.alpha = alpha
+                titlePaint.textSize = dp(15.5f)
+                val tShown = TextUtils.ellipsize(ev.title, titlePaint, maxW, TextUtils.TruncateAt.END)
+                canvas.drawText(tShown, 0, tShown.length, tx, cy - dp(2f), titlePaint)
+
+                subPaint.color = col
+                subPaint.alpha = alpha
+                subPaint.textSize = dp(12.5f)
+                val sShown = TextUtils.ellipsize(ev.subtitle, subPaint, maxW, TextUtils.TruncateAt.END)
+                canvas.drawText(sShown, 0, sShown.length, tx, cy + dp(15f), subPaint)
             }
 
             FluidType.NAVIGATION -> {
-                val avSz = 96f
+                val avSz = dp(44f)
                 drawNavigationIcon(canvas, r.left + pad + avSz / 2f, topY + avSz / 2f, avSz * 0.48f, ev.accentColor, alpha)
-                cardHeaderHit.set(r.left + pad, topY, r.right - pad, topY + avSz + 10f)
+                cardHeaderHit.set(r.left + pad, topY, r.right - pad, topY + avSz + dp(6f))
 
-                val tx = r.left + pad + avSz + 26f
-                val maxW = (r.right - pad - tx).toInt().coerceAtLeast(80)
+                val tx = r.left + pad + avSz + dp(12f)
+                val maxW = (r.right - pad - tx).toInt().coerceAtLeast(dp(40f).toInt())
 
                 titlePaint.color = Color.WHITE
                 titlePaint.alpha = alpha
-                titlePaint.textSize = 37f
+                titlePaint.textSize = dp(16f)
                 val tShown = TextUtils.ellipsize(ev.title, titlePaint, maxW.toFloat(), TextUtils.TruncateAt.END)
-                canvas.drawText(tShown, 0, tShown.length, tx, topY + 38f, titlePaint)
+                canvas.drawText(tShown, 0, tShown.length, tx, topY + dp(17f), titlePaint)
 
-                drawMultilineSubtitle(canvas, ev.subtitle, tx, topY + 48f, maxW, alpha)
+                drawMultilineSubtitle(canvas, ev.subtitle, tx, topY + dp(22f), maxW, alpha)
 
-                val btnTop = topY + avSz + 36f
+                val btnTop = topY + avSz + dp(16f)
                 if (ev.actions.isNotEmpty()) {
                     drawActionRow(canvas, r, btnTop, ev.actions, alpha)
                 } else {
@@ -2178,121 +2421,71 @@ class FluidCloudView(context: Context) : View(context) {
             }
 
             FluidType.PROGRESS -> {
-                val avSz = 84f
-                drawRoundedArtwork(canvas, ev, r.left + pad, topY, avSz, 24f, alpha)
+                val avSz = dp(40f)
+                drawRoundedArtwork(canvas, ev, r.left + pad, topY, avSz, dp(10f), alpha)
                 cardHeaderHit.set(r.left + pad, topY, r.right - pad, topY + avSz)
 
                 val frac = if (ev.progressMax > 0) (ev.progress.toFloat() / ev.progressMax).coerceIn(0f, 1f) else 0f
                 val pctStr = ev.badge.ifBlank { "${(frac * 100f).toInt()}%" }
                 chargePaint.color = ev.accentColor
                 chargePaint.alpha = alpha
-                chargePaint.textSize = 42f
+                chargePaint.textSize = dp(17f)
                 chargePaint.textAlign = Paint.Align.RIGHT
                 val pctW = chargePaint.measureText(pctStr)
-                canvas.drawText(pctStr, r.right - pad, topY + 52f, chargePaint)
+                canvas.drawText(pctStr, r.right - pad, topY + dp(24f), chargePaint)
                 chargePaint.textAlign = Paint.Align.LEFT
 
-                val tx = r.left + pad + avSz + 24f
-                val maxW = (r.right - pad - pctW - 20f - tx).coerceAtLeast(80f)
+                val tx = r.left + pad + avSz + dp(11f)
+                val maxW = (r.right - pad - pctW - dp(10f) - tx).coerceAtLeast(dp(40f))
                 titlePaint.color = Color.WHITE
                 titlePaint.alpha = alpha
-                titlePaint.textSize = 34f
+                titlePaint.textSize = dp(15f)
                 val tShown = TextUtils.ellipsize(ev.title, titlePaint, maxW, TextUtils.TruncateAt.END)
-                canvas.drawText(tShown, 0, tShown.length, tx, topY + 36f, titlePaint)
+                canvas.drawText(tShown, 0, tShown.length, tx, topY + dp(16f), titlePaint)
 
-                subPaint.color = Color.argb((alpha * 0.78f).toInt(), 255, 255, 255)
-                subPaint.textSize = 26f
+                subPaint.color = ColorOSAssets.COLOR_TEXT_SECONDARY
+                subPaint.alpha = alpha
+                subPaint.textSize = dp(12.5f)
                 val sShown = TextUtils.ellipsize(ev.subtitle, subPaint, maxW, TextUtils.TruncateAt.END)
-                canvas.drawText(sShown, 0, sShown.length, tx, topY + 74f, subPaint)
+                canvas.drawText(sShown, 0, sShown.length, tx, topY + dp(34f), subPaint)
 
-                val barY = topY + avSz + 28f
+                val barY = topY + avSz + dp(14f)
                 val barW = r.width() - pad * 2f
-                fillPaint.color = Color.argb((42 * alpha / 255f).toInt(), 255, 255, 255)
-                tmpRect.set(r.left + pad, barY, r.left + pad + barW, barY + 18f)
-                canvas.drawRoundRect(tmpRect, 9f, 9f, fillPaint)
+                val barH = dp(6f)
+                fillPaint.color = Color.argb((46 * alpha / 255f).toInt(), 255, 255, 255)
+                tmpRect.set(r.left + pad, barY, r.left + pad + barW, barY + barH)
+                canvas.drawRoundRect(tmpRect, barH / 2f, barH / 2f, fillPaint)
 
                 fillPaint.color = ev.accentColor
                 fillPaint.alpha = alpha
-                tmpRect.set(r.left + pad, barY, r.left + pad + max(18f, barW * frac), barY + 18f)
-                canvas.drawRoundRect(tmpRect, 9f, 9f, fillPaint)
+                tmpRect.set(r.left + pad, barY, r.left + pad + max(barH, barW * frac), barY + barH)
+                canvas.drawRoundRect(tmpRect, barH / 2f, barH / 2f, fillPaint)
 
-                val btnTop = barY + 36f
+                val btnTop = barY + dp(16f)
                 if (ev.actions.isNotEmpty()) {
                     drawActionRow(canvas, r, btnTop, ev.actions, alpha)
                 } else {
                     drawSingleOpenButton(canvas, r, btnTop, "Открыть", alpha)
-                }
-            }
-
-            FluidType.TORCH -> {
-                val iconR = 38f
-                drawTorchIcon(canvas, r.left + pad + iconR, topY + 42f, iconR, alpha)
-                val tx = r.left + pad + iconR * 2f + 24f
-                titlePaint.color = Color.WHITE
-                titlePaint.alpha = alpha
-                titlePaint.textSize = 36f
-                canvas.drawText(ev.title, tx, topY + 38f, titlePaint)
-
-                subPaint.color = Color.argb((alpha * 0.78f).toInt(), 255, 255, 255)
-                subPaint.textSize = 26f
-                canvas.drawText(ev.subtitle, tx, topY + 74f, subPaint)
-
-                drawActionRow(canvas, r, topY + 98f, ev.actions, alpha)
-            }
-
-            FluidType.BLUETOOTH -> {
-                val iconR = 38f
-                drawBluetoothIcon(canvas, r.left + pad + iconR, topY + 42f, iconR, alpha)
-                val tx = r.left + pad + iconR * 2f + 24f
-                val maxW = (r.right - pad - tx - 90f).coerceAtLeast(80f)
-                titlePaint.color = Color.WHITE
-                titlePaint.alpha = alpha
-                titlePaint.textSize = 36f
-                val tShown = TextUtils.ellipsize(ev.title, titlePaint, maxW, TextUtils.TruncateAt.END)
-                canvas.drawText(tShown, 0, tShown.length, tx, topY + 38f, titlePaint)
-
-                subPaint.color = Color.argb((alpha * 0.78f).toInt(), 255, 255, 255)
-                subPaint.textSize = 26f
-                canvas.drawText(ev.subtitle, tx, topY + 74f, subPaint)
-
-                if (ev.batteryPct > 0) {
-                    chargePaint.color = ColorOSAssets.COLOR_SUPERVOOC
-                    chargePaint.alpha = alpha
-                    chargePaint.textSize = 42f
-                    chargePaint.textAlign = Paint.Align.RIGHT
-                    canvas.drawText("${ev.batteryPct}%", r.right - pad, topY + 56f, chargePaint)
-                    chargePaint.textAlign = Paint.Align.LEFT
-
-                    val barY = topY + 106f
-                    val barW = r.width() - pad * 2f
-                    fillPaint.color = Color.argb((42 * alpha / 255f).toInt(), 255, 255, 255)
-                    tmpRect.set(r.left + pad, barY, r.left + pad + barW, barY + 18f)
-                    canvas.drawRoundRect(tmpRect, 9f, 9f, fillPaint)
-
-                    fillPaint.color = ColorOSAssets.COLOR_SUPERVOOC
-                    fillPaint.alpha = alpha
-                    tmpRect.set(r.left + pad, barY, r.left + pad + max(18f, barW * (ev.batteryPct / 100f)), barY + 18f)
-                    canvas.drawRoundRect(tmpRect, 9f, 9f, fillPaint)
                 }
             }
 
             FluidType.NOTIFICATION -> {
-                val avSz = 104f
-                drawRoundedArtwork(canvas, ev, r.left + pad, topY, avSz, avSz / 2f, alpha)
+                val avSz = dp(46f)
+                drawRoundedArtwork(canvas, ev, r.left + pad, topY, avSz, dp(12f), alpha)
                 cardHeaderHit.set(r.left + pad, topY, r.right - pad, topY + avSz)
 
-                val tx = r.left + pad + avSz + 28f
-                val maxW = (r.right - pad - tx).toInt().coerceAtLeast(80)
+                val tx = r.left + pad + avSz + dp(12f)
+                val maxW = (r.right - pad - tx).toInt().coerceAtLeast(dp(40f).toInt())
 
                 titlePaint.color = Color.WHITE
                 titlePaint.alpha = alpha
-                titlePaint.textSize = 37f
+                titlePaint.textSize = dp(15.5f)
                 val tShown = TextUtils.ellipsize(ev.title, titlePaint, maxW.toFloat(), TextUtils.TruncateAt.END)
-                canvas.drawText(tShown, 0, tShown.length, tx, topY + 38f, titlePaint)
+                canvas.drawText(tShown, 0, tShown.length, tx, topY + dp(16f), titlePaint)
 
-                drawMultilineSubtitle(canvas, ev.subtitle, tx, topY + 50f, maxW, alpha)
+                drawMultilineSubtitle(canvas, ev.subtitle, tx, topY + dp(22f), maxW, alpha)
 
-                val btnTop = topY + avSz + 38f
+                val btnTop = topY + avSz + dp(16f)
                 if (ev.actions.isNotEmpty()) {
                     drawActionRow(canvas, r, btnTop, ev.actions, alpha)
                 } else {
@@ -2300,80 +2493,54 @@ class FluidCloudView(context: Context) : View(context) {
                 }
             }
 
-            FluidType.CHARGING -> {
-                chargePaint.color = ColorOSAssets.COLOR_SUPERVOOC
-                chargePaint.alpha = alpha
-                chargePaint.textSize = 68f
-                canvas.drawText("${ev.batteryPct}%", r.left + pad, topY + 64f, chargePaint)
-
-                titlePaint.color = Color.WHITE
-                titlePaint.alpha = alpha
-                titlePaint.textSize = 36f
-                titlePaint.textAlign = Paint.Align.RIGHT
-                canvas.drawText(ev.wattsLabel.ifEmpty { "Charging" }, r.right - pad, topY + 58f, titlePaint)
-                titlePaint.textAlign = Paint.Align.LEFT
-
-                val barY = topY + 108f
-                val barW = r.width() - pad * 2f
-                fillPaint.color = Color.argb((42 * alpha / 255f).toInt(), 255, 255, 255)
-                tmpRect.set(r.left + pad, barY, r.left + pad + barW, barY + 22f)
-                canvas.drawRoundRect(tmpRect, 11f, 11f, fillPaint)
-
-                fillPaint.color = ColorOSAssets.COLOR_SUPERVOOC
-                fillPaint.alpha = alpha
-                tmpRect.set(r.left + pad, barY, r.left + pad + max(22f, barW * (ev.batteryPct / 100f)), barY + 22f)
-                canvas.drawRoundRect(tmpRect, 11f, 11f, fillPaint)
-            }
-
             FluidType.LIVE_UPDATE -> {
-                val avSz = 86f
+                val avSz = dp(42f)
                 val frac = if (ev.progressMax > 0) (ev.progress.toFloat() / ev.progressMax).coerceIn(0f, 1f) else 0.5f
                 if (ev.icon != null || (ev.artwork != null && !ev.artwork.isRecycled)) {
-                    drawRoundedArtwork(canvas, ev, r.left + pad, topY, avSz, 26f, alpha)
+                    drawRoundedArtwork(canvas, ev, r.left + pad, topY, avSz, dp(11f), alpha)
                 } else {
                     drawProgressRing(canvas, r.left + pad + avSz / 2f, topY + avSz / 2f, avSz * 0.46f, frac, ev.accentColor, alpha)
                 }
                 cardHeaderHit.set(r.left + pad, topY, r.right - pad, topY + avSz)
 
-                // Стеклянный бейдж shortCriticalText (Android 17 Live Updates)
                 val chipTxt = ev.shortCriticalText.ifBlank {
                     ev.badge.ifBlank { "${(frac * 100f).toInt()}%" }
                 }
-                chargePaint.textSize = 29f
-                val chipTextW = chargePaint.measureText(chipTxt)
-                val chipW = (chipTextW + 34f).coerceIn(82f, 200f)
-                val chipH = 48f
-                val chipR = r.right - pad
-                val chipL = chipR - chipW
-                val chipT = topY + 14f
-                fillPaint.color = Color.argb((54 * alpha / 255f).toInt(), Color.red(ev.accentColor), Color.green(ev.accentColor), Color.blue(ev.accentColor))
-                tmpRect.set(chipL, chipT, chipR, chipT + chipH)
-                canvas.drawRoundRect(tmpRect, chipH / 2f, chipH / 2f, fillPaint)
-                chargePaint.color = blendColor(ev.accentColor, Color.WHITE, 0.25f)
+                chargePaint.color = ev.accentColor
                 chargePaint.alpha = alpha
+                chargePaint.textSize = dp(13f)
+                val chipTextW = chargePaint.measureText(chipTxt)
+                val chipPadH = dp(10f)
+                val chipW = chipTextW + chipPadH * 2f
+                val chipH = dp(26f)
+                val chipL = r.right - pad - chipW
+                val chipT = topY + dp(8f)
+                fillPaint.color = Color.argb((42 * alpha / 255f).toInt(), Color.red(ev.accentColor), Color.green(ev.accentColor), Color.blue(ev.accentColor))
+                tmpRect.set(chipL, chipT, chipL + chipW, chipT + chipH)
+                canvas.drawRoundRect(tmpRect, chipH / 2f, chipH / 2f, fillPaint)
                 chargePaint.textAlign = Paint.Align.CENTER
-                val shownChip = TextUtils.ellipsize(chipTxt, chargePaint, chipW - 18f, TextUtils.TruncateAt.END)
-                canvas.drawText(shownChip, 0, shownChip.length, tmpRect.centerX(), tmpRect.centerY() + 10f, chargePaint)
+                canvas.drawText(chipTxt, chipL + chipW / 2f, chipT + chipH * 0.67f, chargePaint)
                 chargePaint.textAlign = Paint.Align.LEFT
 
-                val tx = r.left + pad + avSz + 24f
-                val maxW = (chipL - 18f - tx).coerceAtLeast(80f)
+                val tx = r.left + pad + avSz + dp(12f)
+                val maxW = (chipL - dp(10f) - tx).coerceAtLeast(dp(40f))
                 titlePaint.color = Color.WHITE
                 titlePaint.alpha = alpha
-                titlePaint.textSize = 35f
+                titlePaint.textSize = dp(15.5f)
                 val tShown = TextUtils.ellipsize(ev.title, titlePaint, maxW, TextUtils.TruncateAt.END)
-                canvas.drawText(tShown, 0, tShown.length, tx, topY + 36f, titlePaint)
+                canvas.drawText(tShown, 0, tShown.length, tx, topY + dp(16f), titlePaint)
 
-                subPaint.color = Color.argb((alpha * 0.80f).toInt(), 255, 255, 255)
-                subPaint.textSize = 27f
+                subPaint.color = ColorOSAssets.COLOR_TEXT_SECONDARY
+                subPaint.alpha = alpha
+                subPaint.textSize = dp(13f)
                 val sShown = TextUtils.ellipsize(ev.subtitle, subPaint, maxW, TextUtils.TruncateAt.END)
-                canvas.drawText(sShown, 0, sShown.length, tx, topY + 76f, subPaint)
+                canvas.drawText(sShown, 0, sShown.length, tx, topY + dp(35f), subPaint)
 
-                // Сегментированная шкала маршрута Android 17 ProgressStyle (с точками этапов и светящимся трекером)
-                val barY = topY + avSz + 36f
-                drawSegmentedJourneyBar(canvas, r.left + pad, barY, r.width() - pad * 2f, ev, alpha)
+                val barY = topY + avSz + dp(14f)
+                val barW = r.width() - pad * 2f
+                drawSegmentedJourneyBar(canvas, r.left + pad, barY, barW, ev, alpha)
 
-                val btnTop = barY + 42f
+                val btnTop = barY + dp(18f)
                 if (ev.actions.isNotEmpty()) {
                     drawActionRow(canvas, r, btnTop, ev.actions, alpha)
                 } else {
@@ -2382,76 +2549,34 @@ class FluidCloudView(context: Context) : View(context) {
             }
 
             FluidType.HOTSPOT -> {
-                val iconR = 40f
-                drawHotspotIcon(canvas, r.left + pad + iconR, topY + 44f, iconR, ev.accentColor, alpha)
-                cardHeaderHit.set(r.left + pad, topY, r.right - pad, topY + 90f)
+                val cy = r.centerY()
+                val iconR = dp(22f)
+                val iconCx = r.left + dp(18f) + iconR
+                drawHotspotIcon(canvas, iconCx, cy, iconR, ev.accentColor, alpha)
+                cardHeaderHit.set(r.left + pad, r.top, r.right - pad, r.bottom)
 
-                val tx = r.left + pad + iconR * 2f + 24f
-                val statusStr = "Активна"
+                val statusStr = ev.badge.ifBlank { "Активна" }
                 chargePaint.color = ev.accentColor
                 chargePaint.alpha = alpha
-                chargePaint.textSize = 28f
+                chargePaint.textSize = dp(13.5f)
                 chargePaint.textAlign = Paint.Align.RIGHT
                 val statusW = chargePaint.measureText(statusStr)
-                canvas.drawText(statusStr, r.right - pad, topY + 54f, chargePaint)
+                canvas.drawText(statusStr, r.right - dp(20f), cy + dp(5f), chargePaint)
                 chargePaint.textAlign = Paint.Align.LEFT
 
-                val maxW = (r.right - pad - statusW - 20f - tx).coerceAtLeast(80f)
+                val tx = iconCx + iconR + dp(12f)
+                val maxW = (r.right - dp(20f) - statusW - dp(10f) - tx).coerceAtLeast(dp(40f))
                 titlePaint.color = Color.WHITE
                 titlePaint.alpha = alpha
-                titlePaint.textSize = 36f
+                titlePaint.textSize = dp(15.5f)
                 val tShown = TextUtils.ellipsize(ev.title, titlePaint, maxW, TextUtils.TruncateAt.END)
-                canvas.drawText(tShown, 0, tShown.length, tx, topY + 38f, titlePaint)
+                canvas.drawText(tShown, 0, tShown.length, tx, cy - dp(2f), titlePaint)
 
-                subPaint.color = Color.argb((alpha * 0.78f).toInt(), 255, 255, 255)
-                subPaint.textSize = 26f
+                subPaint.color = ColorOSAssets.COLOR_TEXT_SECONDARY
+                subPaint.alpha = alpha
+                subPaint.textSize = dp(13f)
                 val sShown = TextUtils.ellipsize(ev.subtitle, subPaint, maxW, TextUtils.TruncateAt.END)
-                canvas.drawText(sShown, 0, sShown.length, tx, topY + 76f, subPaint)
-
-                val btnTop = topY + 104f
-                if (ev.actions.isNotEmpty()) {
-                    drawActionRow(canvas, r, btnTop, ev.actions, alpha)
-                } else {
-                    drawSingleOpenButton(canvas, r, btnTop, "Настройки точки доступа", alpha)
-                }
-            }
-
-            FluidType.PRIVACY -> {
-                val pulse = 0.5f + 0.5f * sin((animTime * 4.0f).toDouble()).toFloat()
-                val col = ev.accentColor
-                val badgeR = 36f
-                val badgeCx = r.left + pad + badgeR
-                val badgeCy = topY + 46f
-
-                fillPaint.color = col
-                fillPaint.alpha = ((38f + 32f * pulse) * alpha / 255f).toInt().coerceIn(0, 255)
-                canvas.drawCircle(badgeCx, badgeCy, badgeR + 6f * pulse, fillPaint)
-                fillPaint.alpha = ((95f * alpha) / 255f).toInt().coerceIn(0, 255)
-                canvas.drawCircle(badgeCx, badgeCy, badgeR * 0.72f, fillPaint)
-                fillPaint.alpha = alpha
-                canvas.drawCircle(badgeCx, badgeCy, badgeR * 0.36f, fillPaint)
-
-                val tx = r.left + pad + badgeR * 2f + 26f
-                val statusStr = ev.badge.ifBlank { "LIVE" }
-                chargePaint.color = col
-                chargePaint.alpha = alpha
-                chargePaint.textSize = 26f
-                chargePaint.textAlign = Paint.Align.RIGHT
-                val statusW = chargePaint.measureText(statusStr)
-                canvas.drawText(statusStr, r.right - pad, topY + 54f, chargePaint)
-                chargePaint.textAlign = Paint.Align.LEFT
-
-                val maxW = (r.right - pad - statusW - 22f - tx).coerceAtLeast(80f)
-                titlePaint.color = Color.WHITE
-                titlePaint.alpha = alpha
-                titlePaint.textSize = 36f
-                val tShown = TextUtils.ellipsize(ev.title, titlePaint, maxW, TextUtils.TruncateAt.END)
-                canvas.drawText(tShown, 0, tShown.length, tx, topY + 40f, titlePaint)
-
-                subPaint.color = Color.argb((alpha * 0.78f).toInt(), 255, 255, 255)
-                subPaint.textSize = 26f
-                val sShown = TextUtils.ellipsize(ev.subtitle, subPaint, maxW, TextUtils.TruncateAt.END)
-                canvas.drawText(sShown, 0, sShown.length, tx, topY + 78f, subPaint)
+                canvas.drawText(sShown, 0, sShown.length, tx, cy + dp(16f), subPaint)
             }
 
             FluidType.RINGER -> {}
@@ -2460,25 +2585,15 @@ class FluidCloudView(context: Context) : View(context) {
         // Индикатор приватности в верхнем левом углу раскрытой карточки, если камера/микрофон активны фоном
         if (ev.type != FluidType.PRIVACY && cfg.showPrivacyDots && (privacyCameraActive || privacyMicActive)) {
             val dotCol = if (privacyCameraActive) ColorOSAssets.COLOR_PRIVACY_CAMERA else ColorOSAssets.COLOR_PRIVACY_MIC
-            val dx = r.left + pad + 8f
-            val dy = r.top + 42f
-            val pulse = 0.5f + 0.5f * sin((animTime * 4.2f).toDouble()).toFloat()
             fillPaint.color = dotCol
-            fillPaint.alpha = ((50f + 35f * pulse) * alpha / 255f).toInt().coerceIn(0, 255)
-            canvas.drawCircle(dx, dy, 12f + 2f * pulse, fillPaint)
             fillPaint.alpha = alpha
-            canvas.drawCircle(dx, dy, 6.2f, fillPaint)
+            canvas.drawCircle(r.left + dp(20f), r.top + dp(15f), dp(3.2f), fillPaint)
         }
-
-        // Нижний индикатор свайпа вверх (ColorOS 17 grabber)
-        fillPaint.color = Color.argb((74 * alpha / 255f).toInt(), 255, 255, 255)
-        tmpRect.set(r.centerX() - 34f, r.bottom - 20f, r.centerX() + 34f, r.bottom - 13f)
-        canvas.drawRoundRect(tmpRect, 3.5f, 3.5f, fillPaint)
     }
 
     private fun drawMultilineSubtitle(canvas: Canvas, text: String, x: Float, y: Float, maxW: Int, alpha: Int) {
-        subPaint.color = Color.argb((alpha * 0.85f).toInt(), 255, 255, 255)
-        subPaint.textSize = 30f
+        subPaint.color = Color.argb((alpha * 0.86f).toInt(), 235, 235, 245)
+        subPaint.textSize = dp(13.5f)
         val layout = if (cachedSubLayout != null && cachedSubText == text && cachedSubMaxW == maxW) {
             cachedSubLayout!!
         } else {
@@ -2500,16 +2615,17 @@ class FluidCloudView(context: Context) : View(context) {
     }
 
     private fun drawSingleOpenButton(canvas: Canvas, r: RectF, btnTop: Float, label: String, alpha: Int) {
-        val pad = 42f
-        btnOpen.set(r.left + pad, btnTop, r.right - pad, btnTop + 82f)
-        fillPaint.color = Color.argb((38 * alpha / 255f).toInt(), 255, 255, 255)
-        canvas.drawRoundRect(btnOpen, 41f, 41f, fillPaint)
+        val pad = dp(20f)
+        val btnH = dp(38f)
+        btnOpen.set(r.left + pad, btnTop, r.right - pad, btnTop + btnH)
+        fillPaint.color = Color.argb((alpha * 0.92f).toInt(), 44, 44, 46)
+        canvas.drawRoundRect(btnOpen, btnH / 2f, btnH / 2f, fillPaint)
 
         titlePaint.color = Color.WHITE
         titlePaint.alpha = alpha
-        titlePaint.textSize = 30f
+        titlePaint.textSize = dp(14f)
         titlePaint.textAlign = Paint.Align.CENTER
-        canvas.drawText(label, btnOpen.centerX(), btnOpen.centerY() + 10f, titlePaint)
+        canvas.drawText(label, btnOpen.centerX(), btnOpen.centerY() + dp(5f), titlePaint)
         titlePaint.textAlign = Paint.Align.LEFT
     }
 
@@ -2518,11 +2634,11 @@ class FluidCloudView(context: Context) : View(context) {
         activeActionsCount = count
         if (count == 0) return
 
-        val pad = 42f
-        val gap = 18f
+        val pad = dp(20f)
+        val gap = dp(8f)
         val totalW = r.width() - pad * 2f
         val btnW = (totalW - gap * (count - 1)) / count
-        val btnH = 82f
+        val btnH = dp(38f)
 
         for (i in 0 until count) {
             val act = actions[i]
@@ -2533,20 +2649,20 @@ class FluidCloudView(context: Context) : View(context) {
 
             val pressedBoost = if (pressedActionIdx == i) 0.78f else 1f
             val bgColor = when (act.style) {
-                1 -> Color.argb((235 * alpha / 255f * pressedBoost).toInt().coerceIn(0, 255), 48, 209, 88)
-                2 -> Color.argb((235 * alpha / 255f * pressedBoost).toInt().coerceIn(0, 255), 255, 69, 58)
-                3 -> Color.argb((58 * alpha / 255f * pressedBoost).toInt().coerceIn(0, 255), 255, 159, 10)
-                else -> Color.argb(((if (pressedActionIdx == i) 68 else 38) * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+                1 -> Color.argb((240 * alpha / 255f * pressedBoost).toInt().coerceIn(0, 255), 48, 209, 88)
+                2 -> Color.argb((240 * alpha / 255f * pressedBoost).toInt().coerceIn(0, 255), 255, 59, 48)
+                3 -> Color.argb((62 * alpha / 255f * pressedBoost).toInt().coerceIn(0, 255), 255, 159, 10)
+                else -> Color.argb(((if (pressedActionIdx == i) 195 else 240) * alpha / 255f).toInt().coerceIn(0, 255), 44, 44, 46)
             }
             fillPaint.color = bgColor
             canvas.drawRoundRect(rect, btnH / 2f, btnH / 2f, fillPaint)
 
             titlePaint.color = if (act.style == 3) ColorOSAssets.COLOR_TIMER_ORANGE else Color.WHITE
             titlePaint.alpha = alpha
-            titlePaint.textSize = if (count >= 3) 26f else 29f
+            titlePaint.textSize = if (count >= 3) dp(12.5f) else dp(13.5f)
             titlePaint.textAlign = Paint.Align.CENTER
-            val shown = TextUtils.ellipsize(act.label, titlePaint, (btnW - 24f).coerceAtLeast(32f), TextUtils.TruncateAt.END)
-            canvas.drawText(shown, 0, shown.length, rect.centerX(), rect.centerY() + 9.5f, titlePaint)
+            val shown = TextUtils.ellipsize(act.label, titlePaint, (btnW - dp(12f)).coerceAtLeast(dp(20f)), TextUtils.TruncateAt.END)
+            canvas.drawText(shown, 0, shown.length, rect.centerX(), rect.centerY() + dp(4.8f), titlePaint)
             titlePaint.textAlign = Paint.Align.LEFT
         }
     }
@@ -2816,61 +2932,207 @@ class FluidCloudView(context: Context) : View(context) {
         playing: Boolean,
         useAudioSpectrum: Boolean = true
     ) {
-        // 5 полосок: для музыки — синхронизированы с реальными полосами FFT-спектра, для звонка — плавный пульс
-        val bars = 5
-        val bandOrder = intArrayOf(1, 0, 2, 3, 4)
-        val barW = w / (bars * 1.9f - 0.9f)
-        val step = barW * 1.9f
+        // Аутентичный 6-полосный эквалайзер iOS Dynamic Island (тонкие капсулы с мягким купольным профилем)
+        val bars = 6
+        val bandOrder = intArrayOf(1, 0, 2, 3, 4, 2)
+        val envelope = floatArrayOf(0.62f, 0.90f, 1.0f, 0.94f, 0.78f, 0.56f)
+        val barW = w / (bars * 1.95f - 0.95f)
+        val step = barW * 1.95f
+        val altTint = blendColor(color, Color.WHITE, 0.28f)
         for (i in 0 until bars) {
             val level = when {
                 !playing -> 0f
-                useAudioSpectrum -> smoothBands[bandOrder[i]].coerceIn(0f, 1f)
-                else -> (0.5f + 0.5f * sin((animTime * 4.5f * (1.15f + i * 0.25f) + i * 1.35f).toDouble()).toFloat()).coerceIn(0f, 1f)
+                useAudioSpectrum -> {
+                    val base = smoothBands[bandOrder[i]].coerceIn(0f, 1f)
+                    val shimmer = 0.08f * sin((animTime * 7.2f + i * 1.15f).toDouble()).toFloat()
+                    (base + shimmer).coerceIn(0f, 1f)
+                }
+                else -> (0.5f + 0.5f * sin((animTime * 4.8f * (1.10f + i * 0.18f) + i * 1.1f).toDouble()).toFloat()).coerceIn(0f, 1f)
             }
-            val f = if (playing) (0.20f + 0.80f * level) else 0.22f
+            val f = if (playing) (0.16f + 0.84f * level * envelope[i]) else (0.18f * envelope[i] + 0.08f)
             val h = max(barW, maxH * f)
             val bx = x + i * step
-            val hotTint = if (playing && useAudioSpectrum) ((level - 0.62f).coerceAtLeast(0f) * 1.3f).coerceIn(0f, 0.55f) else 0f
-            fillPaint.color = if (hotTint > 0.02f) blendColor(color, Color.WHITE, hotTint) else color
+            fillPaint.color = if (i % 2 == 1) altTint else color
             fillPaint.alpha = alpha
             tmpRect.set(bx, cy - h / 2f, bx + barW, cy + h / 2f)
             canvas.drawRoundRect(tmpRect, barW / 2f, barW / 2f, fillPaint)
         }
     }
 
-    private fun drawPlayPauseGlyph(canvas: Canvas, cx: Float, cy: Float, playing: Boolean, alpha: Int) {
-        fillPaint.color = Color.WHITE
-        fillPaint.alpha = alpha
+    private fun drawPlayPauseGlyph(canvas: Canvas, cx: Float, cy: Float, playing: Boolean, alpha: Int, pressed: Boolean = false) {
+        val sc = if (pressed) 0.86f else 1f
+        val save = if (pressed) canvas.save().also { canvas.scale(sc, sc, cx, cy) } else -1
         if (playing) {
-            val bw = 11f
-            val bh = 38f
-            tmpRect.set(cx - 15f, cy - bh / 2f, cx - 15f + bw, cy + bh / 2f)
-            canvas.drawRoundRect(tmpRect, 5f, 5f, fillPaint)
-            tmpRect.set(cx + 4f, cy - bh / 2f, cx + 4f + bw, cy + bh / 2f)
-            canvas.drawRoundRect(tmpRect, 5f, 5f, fillPaint)
+            // SF Symbol pause.fill (две гладкие скруглённые капсулы Apple)
+            fillPaint.color = Color.WHITE
+            fillPaint.alpha = alpha
+            val bw = dp(5.8f)
+            val bh = dp(22f)
+            val gap = dp(4.8f)
+            tmpRect.set(cx - gap / 2f - bw, cy - bh / 2f, cx - gap / 2f, cy + bh / 2f)
+            canvas.drawRoundRect(tmpRect, dp(2.2f), dp(2.2f), fillPaint)
+            tmpRect.set(cx + gap / 2f, cy - bh / 2f, cx + gap / 2f + bw, cy + bh / 2f)
+            canvas.drawRoundRect(tmpRect, dp(2.2f), dp(2.2f), fillPaint)
         } else {
+            // SF Symbol play.fill (мягкий скруглённый треугольник через CornerPathEffect)
+            sfPlayPaint.color = Color.WHITE
+            sfPlayPaint.alpha = alpha
+            val rx = dp(10.5f)
+            val ry = dp(12f)
             artPath.reset()
-            artPath.moveTo(cx - 12f, cy - 20f)
-            artPath.lineTo(cx + 20f, cy)
-            artPath.lineTo(cx - 12f, cy + 20f)
+            artPath.moveTo(cx - rx * 0.72f, cy - ry)
+            artPath.lineTo(cx + rx * 1.15f, cy)
+            artPath.lineTo(cx - rx * 0.72f, cy + ry)
             artPath.close()
-            canvas.drawPath(artPath, fillPaint)
+            canvas.drawPath(artPath, sfPlayPaint)
+        }
+        if (save != -1) canvas.restoreToCount(save)
+    }
+
+    private fun drawSkipGlyph(canvas: Canvas, cx: Float, cy: Float, next: Boolean, alpha: Int, pressed: Boolean = false) {
+        // SF Symbol forward.fill / backward.fill (ДВА перекрывающихся скруглённых треугольника Apple!)
+        val sc = if (pressed) 0.86f else 1f
+        val save = if (pressed) canvas.save().also { canvas.scale(sc, sc, cx, cy) } else -1
+        sfGlyphPaint.color = Color.WHITE
+        sfGlyphPaint.alpha = alpha
+        val dir = if (next) 1f else -1f
+        val triW = dp(11.5f)
+        val triH = dp(8.5f)
+        val shift = dp(5.0f)
+
+        // Задний треугольник
+        val x1 = cx - shift * dir
+        artPath.reset()
+        artPath.moveTo(x1 - triW * 0.55f * dir, cy - triH)
+        artPath.lineTo(x1 + triW * 0.65f * dir, cy)
+        artPath.lineTo(x1 - triW * 0.55f * dir, cy + triH)
+        artPath.close()
+        canvas.drawPath(artPath, sfGlyphPaint)
+
+        // Передний треугольник
+        val x2 = cx + shift * dir
+        artPath.reset()
+        artPath.moveTo(x2 - triW * 0.55f * dir, cy - triH)
+        artPath.lineTo(x2 + triW * 0.65f * dir, cy)
+        artPath.lineTo(x2 - triW * 0.55f * dir, cy + triH)
+        artPath.close()
+        canvas.drawPath(artPath, sfGlyphPaint)
+
+        if (save != -1) canvas.restoreToCount(save)
+    }
+
+    private fun drawAirPlayGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, alpha: Int) {
+        // SF Symbol airplayaudio (3 концентрические дуги + нижний скруглённый треугольник)
+        strokePaint.color = Color.argb((195 * alpha / 255f).toInt(), 235, 235, 245)
+        strokePaint.strokeWidth = dp(1.7f)
+        val radii = floatArrayOf(r * 0.98f, r * 0.68f, r * 0.38f)
+        for (rad in radii) {
+            tmpRect.set(cx - rad, cy - rad - dp(1f), cx + rad, cy + rad - dp(1f))
+            canvas.drawArc(tmpRect, 140f, 260f, false, strokePaint)
+        }
+        sfGlyphPaint.color = Color.argb((210 * alpha / 255f).toInt(), 235, 235, 245)
+        artPath.reset()
+        artPath.moveTo(cx, cy + r * 0.25f)
+        artPath.lineTo(cx + r * 0.56f, cy + r * 0.96f)
+        artPath.lineTo(cx - r * 0.56f, cy + r * 0.96f)
+        artPath.close()
+        canvas.drawPath(artPath, sfGlyphPaint)
+    }
+
+    private fun drawBatteryGlyph(canvas: Canvas, x: Float, y: Float, w: Float, h: Float, pct: Int, charging: Boolean, alpha: Int) {
+        // Оригинальная iOS-батарея: скруглённый контур + клемма справа + зелёное заполнение + молния
+        val nubW = dp(2.2f)
+        val bodyW = w - nubW - dp(1.4f)
+        val rad = h * 0.28f
+
+        strokePaint.color = Color.argb((150 * alpha / 255f).toInt(), 255, 255, 255)
+        strokePaint.strokeWidth = dp(1.3f)
+        tmpRect.set(x, y, x + bodyW, y + h)
+        canvas.drawRoundRect(tmpRect, rad, rad, strokePaint)
+
+        // Правый контакт батареи
+        fillPaint.color = Color.argb((150 * alpha / 255f).toInt(), 255, 255, 255)
+        tmpRect.set(x + bodyW + dp(1.2f), y + h * 0.30f, x + w, y + h * 0.70f)
+        canvas.drawRoundRect(tmpRect, dp(1f), dp(1f), fillPaint)
+
+        // Заполнение пропорционально проценту заряда
+        val inset = dp(2.0f)
+        val innerW = (bodyW - inset * 2f).coerceAtLeast(1f)
+        val fillW = (innerW * (pct.coerceIn(5, 100) / 100f)).coerceAtLeast(dp(2.5f))
+        fillPaint.color = if (pct <= 20 && !charging) ColorOSAssets.COLOR_CALL_RED else ColorOSAssets.COLOR_SUPERVOOC
+        fillPaint.alpha = alpha
+        tmpRect.set(x + inset, y + inset, x + inset + fillW, y + h - inset)
+        canvas.drawRoundRect(tmpRect, (h - inset * 2f) * 0.26f, (h - inset * 2f) * 0.26f, fillPaint)
+
+        if (charging) {
+            drawBoltIcon(canvas, x + bodyW * 0.5f, y + h * 0.5f, h * 0.44f, Color.WHITE, alpha)
         }
     }
 
-    private fun drawSkipGlyph(canvas: Canvas, cx: Float, cy: Float, next: Boolean, alpha: Int) {
-        fillPaint.color = Color.WHITE
+    private fun drawPhoneHandsetGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, decline: Boolean, alpha: Int) {
+        val save = canvas.save()
+        if (decline) {
+            canvas.rotate(135f, cx, cy)
+        } else {
+            canvas.rotate(-42f, cx, cy)
+        }
+        strokePaint.color = color
+        strokePaint.alpha = alpha
+        strokePaint.strokeWidth = (r * 0.42f).coerceIn(dp(2.4f), dp(5.2f))
+        tmpRect.set(cx - r * 0.85f, cy - r * 0.85f, cx + r * 0.85f, cy + r * 0.85f)
+        canvas.drawArc(tmpRect, 200f, 140f, false, strokePaint)
+        fillPaint.color = color
         fillPaint.alpha = alpha
-        val dir = if (next) 1f else -1f
-        artPath.reset()
-        artPath.moveTo(cx - 14f * dir, cy - 14f)
-        artPath.lineTo(cx + 8f * dir, cy)
-        artPath.lineTo(cx - 14f * dir, cy + 14f)
-        artPath.close()
-        canvas.drawPath(artPath, fillPaint)
-        val barX = cx + 10f * dir
-        tmpRect.set(min(barX, barX + 6f * dir), cy - 14f, max(barX, barX + 6f * dir), cy + 14f)
-        canvas.drawRoundRect(tmpRect, 3f, 3f, fillPaint)
+        canvas.drawCircle(cx - r * 0.68f, cy - r * 0.22f, r * 0.26f, fillPaint)
+        canvas.drawCircle(cx + r * 0.68f, cy - r * 0.22f, r * 0.26f, fillPaint)
+        canvas.restoreToCount(save)
+    }
+
+    private fun drawMiniPausePlay(canvas: Canvas, cx: Float, cy: Float, r: Float, playing: Boolean, color: Int, alpha: Int) {
+        if (playing) {
+            fillPaint.color = color
+            fillPaint.alpha = alpha
+            val bw = r * 0.52f
+            val bh = r * 1.75f
+            val gap = r * 0.45f
+            tmpRect.set(cx - gap / 2f - bw, cy - bh / 2f, cx - gap / 2f, cy + bh / 2f)
+            canvas.drawRoundRect(tmpRect, bw * 0.4f, bw * 0.4f, fillPaint)
+            tmpRect.set(cx + gap / 2f, cy - bh / 2f, cx + gap / 2f + bw, cy + bh / 2f)
+            canvas.drawRoundRect(tmpRect, bw * 0.4f, bw * 0.4f, fillPaint)
+        } else {
+            sfGlyphPaint.color = color
+            sfGlyphPaint.alpha = alpha
+            artPath.reset()
+            artPath.moveTo(cx - r * 0.55f, cy - r * 0.90f)
+            artPath.lineTo(cx + r * 0.95f, cy)
+            artPath.lineTo(cx - r * 0.55f, cy + r * 0.90f)
+            artPath.close()
+            canvas.drawPath(artPath, sfGlyphPaint)
+        }
+    }
+
+    private fun drawCloseXGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, alpha: Int) {
+        strokePaint.color = color
+        strokePaint.alpha = alpha
+        strokePaint.strokeWidth = dp(2.4f)
+        canvas.drawLine(cx - r, cy - r, cx + r, cy + r, strokePaint)
+        canvas.drawLine(cx + r, cy - r, cx - r, cy + r, strokePaint)
+    }
+
+    private fun drawHeadphonesGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, alpha: Int) {
+        strokePaint.color = color
+        strokePaint.alpha = alpha
+        strokePaint.strokeWidth = (r * 0.24f).coerceIn(dp(1.8f), dp(3.0f))
+        tmpRect.set(cx - r * 0.78f, cy - r * 0.72f, cx + r * 0.78f, cy + r * 0.84f)
+        canvas.drawArc(tmpRect, 180f, 180f, false, strokePaint)
+        fillPaint.color = color
+        fillPaint.alpha = alpha
+        val cupW = r * 0.36f
+        val cupH = r * 0.68f
+        tmpRect.set(cx - r * 0.92f, cy + r * 0.02f, cx - r * 0.92f + cupW, cy + r * 0.02f + cupH)
+        canvas.drawRoundRect(tmpRect, cupW * 0.5f, cupW * 0.5f, fillPaint)
+        tmpRect.set(cx + r * 0.92f - cupW, cy + r * 0.02f, cx + r * 0.92f, cy + r * 0.02f + cupH)
+        canvas.drawRoundRect(tmpRect, cupW * 0.5f, cupW * 0.5f, fillPaint)
     }
 
     private fun drawBoltIcon(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, alpha: Int) {
@@ -2888,16 +3150,23 @@ class FluidCloudView(context: Context) : View(context) {
     }
 
     private fun drawRingerIcon(canvas: Canvas, cx: Float, cy: Float, r: Float, ringerMode: Int, color: Int, alpha: Int) {
-        strokePaint.color = color
-        strokePaint.alpha = alpha
-        strokePaint.strokeWidth = 4.5f
-        tmpRect.set(cx - r, cy - r, cx + r, cy + r)
-        canvas.drawArc(tmpRect, 180f, 180f, false, strokePaint)
-        canvas.drawLine(cx - r, cy, cx - r, cy + r * 0.55f, strokePaint)
-        canvas.drawLine(cx + r, cy, cx + r, cy + r * 0.55f, strokePaint)
-        canvas.drawLine(cx - r * 1.2f, cy + r * 0.55f, cx + r * 1.2f, cy + r * 0.55f, strokePaint)
+        // SF Symbol bell.fill / bell.slash.fill (сплошной iOS-колокольчик)
+        fillPaint.color = color
+        fillPaint.alpha = alpha
+        artPath.reset()
+        artPath.moveTo(cx, cy - r * 1.05f)
+        artPath.cubicTo(cx - r * 0.72f, cy - r * 1.02f, cx - r * 0.76f, cy - r * 0.15f, cx - r * 0.98f, cy + r * 0.52f)
+        artPath.lineTo(cx + r * 0.98f, cy + r * 0.52f)
+        artPath.cubicTo(cx + r * 0.76f, cy - r * 0.15f, cx + r * 0.72f, cy - r * 1.02f, cx, cy - r * 1.05f)
+        artPath.close()
+        canvas.drawPath(artPath, fillPaint)
+        canvas.drawCircle(cx, cy + r * 0.74f, r * 0.28f, fillPaint)
+
         if (ringerMode == 0) {
-            canvas.drawLine(cx - r * 1.1f, cy - r * 0.9f, cx + r * 1.1f, cy + r * 0.9f, strokePaint)
+            strokePaint.color = color
+            strokePaint.alpha = alpha
+            strokePaint.strokeWidth = dp(1.7f)
+            canvas.drawLine(cx - r * 1.05f, cy - r * 0.92f, cx + r * 1.05f, cy + r * 0.92f, strokePaint)
         }
     }
 
@@ -2907,6 +3176,15 @@ class FluidCloudView(context: Context) : View(context) {
         val mins = (totalSec % 3600L) / 60L
         val secs = totalSec % 60L
         return if (hours > 0L) "%d:%02d:%02d".format(hours, mins, secs) else "%02d:%02d".format(mins, secs)
+    }
+
+    /** Формат времени как в плеере iOS (0:30, 1:45 — без лишнего ведущего нуля у минут). */
+    private fun formatMediaTime(ms: Long): String {
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
+        val hours = totalSec / 3600L
+        val mins = (totalSec % 3600L) / 60L
+        val secs = totalSec % 60L
+        return if (hours > 0L) "%d:%02d:%02d".format(hours, mins, secs) else "%d:%02d".format(mins, secs)
     }
 
     private fun blendColor(a: Int, b: Int, t: Float): Int {
@@ -2958,11 +3236,14 @@ class FluidCloudView(context: Context) : View(context) {
                 downX = x; downY = y
                 dragging = true; moved = false
                 downOnSlider = (mode == FluidMode.EXPANDED && active?.type == FluidType.MEDIA && !sliderHit.isEmpty && sliderHit.contains(x, y))
-                if (cfg.liquidGlass && !touchOnDroplet) {
-                    spPressScale.target = 0.964f
-                    touchDownActive = true
-                    touchGlowX = x
-                    touchGlowY = y
+                if (!touchOnDroplet && !downOnSlider) {
+                    // Упругий тактильный микро-отклик iPhone Dynamic Island при касании
+                    spPressScale.target = if (mode == FluidMode.COMPACT) 0.968f else 0.986f
+                    if (cfg.liquidGlass) {
+                        touchDownActive = true
+                        touchGlowX = x
+                        touchGlowY = y
+                    }
                     driver.minFrameIntervalNs = 0L
                     driver.wake()
                 }
@@ -2974,7 +3255,7 @@ class FluidCloudView(context: Context) : View(context) {
                     else -> 0
                 }
                 pressedActionIdx = if (mode == FluidMode.EXPANDED) findHitActionIndex(x, y) else -1
-                if (pressedCtrl != 0 || pressedActionIdx >= 0) invalidate()
+                if (pressedCtrl != 0 || pressedActionIdx >= 0 || downOnSlider) invalidate()
                 return true
             }
             MotionEvent.ACTION_MOVE -> {

@@ -17,11 +17,11 @@ import android.widget.Toast
 
 class MainActivity : Activity() {
 
-    private val bgCol = Color.parseColor("#08090C")
-    private val cardCol = Color.parseColor("#14171D")
-    private val chipCol = Color.parseColor("#1E232C")
+    private val bgCol = Color.parseColor("#000000")
+    private val cardCol = Color.parseColor("#1C1C1E")
+    private val chipCol = Color.parseColor("#2C2C2E")
     private val textMain = Color.WHITE
-    private val textSub = Color.parseColor("#8C95A6")
+    private val textSub = Color.parseColor("#8E8E93")
 
     private lateinit var fontMed: Typeface
     private lateinit var fontBold: Typeface
@@ -54,13 +54,13 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "Fluid Cloud 17"
+            text = "Dynamic Island"
             textSize = 30f
             setTextColor(textMain)
             typeface = fontBold
         })
         root.addView(TextView(this).apply {
-            text = "ColorOS 17 v6.0 · Liquid Acrylic & Android 17 Live Updates (tapas)"
+            text = "iOS 18 · 1:1 порт iPhone 15 Pro / 16 Pro (SystemUI LSPosed)"
             textSize = 13.5f
             setTextColor(textSub)
             typeface = fontMed
@@ -68,38 +68,38 @@ class MainActivity : Activity() {
         })
 
         val swCard = makeCard()
-        addSwitch(swCard, "Включить Fluid Cloud 17", cfg.enabled) { putGlobal(FluidConfig.KEY_ENABLED, if (it) 1 else 0) }
-        addSwitch(swCard, "Liquid Acrylic (стекло, желе и блики)", cfg.liquidGlass) { putGlobal(FluidConfig.KEY_LIQUID_GLASS, if (it) 1 else 0) }
-        addSwitch(swCard, "Taptic Engine (тактика iOS)", cfg.tapticHaptics) { putGlobal(FluidConfig.KEY_TAPTIC, if (it) 1 else 0) }
+        addSwitch(swCard, "Включить Dynamic Island", cfg.enabled) { putGlobal(FluidConfig.KEY_ENABLED, if (it) 1 else 0) }
+        addSwitch(swCard, "Taptic Engine (отклик iPhone)", cfg.tapticHaptics) { putGlobal(FluidConfig.KEY_TAPTIC, if (it) 1 else 0) }
         addSwitch(swCard, "Индикаторы камеры и микрофона (iOS)", cfg.showPrivacyDots) { putGlobal(FluidConfig.KEY_PRIVACY_DOTS, if (it) 1 else 0) }
         addSwitch(swCard, "Работа на экране блокировки", cfg.showOnLockscreen) { putGlobal(FluidConfig.KEY_LOCKSCREEN, if (it) 1 else 0) }
-        addSwitch(swCard, "Android 17 Live Updates и точка доступа", cfg.showLiveUpdates) { putGlobal(FluidConfig.KEY_LIVE_UPDATES, if (it) 1 else 0) }
-        addSwitch(swCard, "Скрывать ВСЕ значки статус-бара", cfg.hideStatusBarIcons) { putGlobal(FluidConfig.KEY_HIDE_SB_ICONS, if (it) 1 else 0) }
-        addSwitch(swCard, "Длинные ч/б кометы X под музыку", cfg.showMusicFireworks) { putGlobal(FluidConfig.KEY_MUSIC_FIREWORKS, if (it) 1 else 0) }
+        addSwitch(swCard, "Live Activities и точка доступа", cfg.showLiveUpdates) { putGlobal(FluidConfig.KEY_LIVE_UPDATES, if (it) 1 else 0) }
+        addSwitch(swCard, "Скрывать значки статус-бара при активности", cfg.hideStatusBarIcons) { putGlobal(FluidConfig.KEY_HIDE_SB_ICONS, if (it) 1 else 0) }
         addSwitch(swCard, "Всегда при любом звуке (YouTube и др.)", cfg.alwaysShowOnAudio) { putGlobal(FluidConfig.KEY_ALWAYS_AUDIO, if (it) 1 else 0) }
         addSwitch(swCard, "Скрывать системные баннеры", cfg.hideHeadsUp) { putGlobal(FluidConfig.KEY_HIDE_HEADSUP, if (it) 1 else 0) }
         addSwitch(swCard, "Звонки (Сотовые и VoIP)", cfg.showCalls) { putGlobal(FluidConfig.KEY_CALLS, if (it) 1 else 0) }
         addSwitch(swCard, "Таймер и секундомер", cfg.showTimers) { putGlobal(FluidConfig.KEY_TIMERS, if (it) 1 else 0) }
         addSwitch(swCard, "Запись экрана и диктофон", cfg.showRecording) { putGlobal(FluidConfig.KEY_RECORDING, if (it) 1 else 0) }
         addSwitch(swCard, "Навигация и загрузки", cfg.showLiveExtras) { putGlobal(FluidConfig.KEY_LIVE_EXTRAS, if (it) 1 else 0) }
-        addSwitch(swCard, "Медиаплеер 2.0", cfg.showMedia) { putGlobal(FluidConfig.KEY_MEDIA, if (it) 1 else 0) }
+        addSwitch(swCard, "Медиаплеер iOS", cfg.showMedia) { putGlobal(FluidConfig.KEY_MEDIA, if (it) 1 else 0) }
         addSwitch(swCard, "Уведомления", cfg.showNotif) { putGlobal(FluidConfig.KEY_NOTIF, if (it) 1 else 0) }
-        addSwitch(swCard, "Зарядка SuperVOOC", cfg.showCharging) { putGlobal(FluidConfig.KEY_CHARGING, if (it) 1 else 0) }
-        addSwitch(swCard, "Режимы звука", cfg.showRinger) { putGlobal(FluidConfig.KEY_RINGER, if (it) 1 else 0) }
-        addSwitch(swCard, "Bluetooth наушники", cfg.showBluetooth) { putGlobal(FluidConfig.KEY_BLUETOOTH, if (it) 1 else 0) }
+        addSwitch(swCard, "Зарядка", cfg.showCharging) { putGlobal(FluidConfig.KEY_CHARGING, if (it) 1 else 0) }
+        addSwitch(swCard, "Переключатель без звука", cfg.showRinger) { putGlobal(FluidConfig.KEY_RINGER, if (it) 1 else 0) }
+        addSwitch(swCard, "AirPods / Bluetooth", cfg.showBluetooth) { putGlobal(FluidConfig.KEY_BLUETOOTH, if (it) 1 else 0) }
         addSwitch(swCard, "Фонарик (быстрое выкл.)", cfg.showTorch) { putGlobal(FluidConfig.KEY_TORCH, if (it) 1 else 0) }
+        addSwitch(swCard, "Цветная тонировка обложкой (опция, не iOS)", cfg.liquidGlass) { putGlobal(FluidConfig.KEY_LIQUID_GLASS, if (it) 1 else 0) }
+        addSwitch(swCard, "Кометы под музыку (опция, не iOS)", cfg.showMusicFireworks) { putGlobal(FluidConfig.KEY_MUSIC_FIREWORKS, if (it) 1 else 0) }
         root.addView(swCard)
 
-        root.addView(makeSection("БЫСТРАЯ ПРОВЕРКА COLOROS 17"))
+        root.addView(makeSection("ПРОВЕРКА DYNAMIC ISLAND"))
         val testCard = makeCard()
 
         testCard.addView(makeRow(
-            makeChip("🟢 Камера / Мик (iOS)") { sendTest("privacy") },
-            makeChip("🚀 Live Update (A17)") { sendTest("live_update") }
+            makeChip("🟢 Камера / Мик") { sendTest("privacy") },
+            makeChip("🚀 Live Activity") { sendTest("live_update") }
         ))
         testCard.addView(makeRow(
             makeChip("📡 Точка доступа") { sendTest("hotspot") },
-            makeChip("💧 Капля (2 прил.)") { sendTest("stack") },
+            makeChip("🫧 2 активности") { sendTest("stack") },
             topPad = true
         ))
         testCard.addView(makeRow(
@@ -113,17 +113,17 @@ class MainActivity : Activity() {
             topPad = true
         ))
         testCard.addView(makeRow(
-            makeChip("♪ Плеер 2.0") { sendTest("media") },
+            makeChip("♪ Плеер iOS") { sendTest("media") },
             makeChip("💬 Уведомление") { sendTest("notif") },
             topPad = true
         ))
         testCard.addView(makeRow(
             makeChip("⚡ Зарядка") { sendTest("charge") },
-            makeChip("🎧 Bluetooth") { sendTest("bt") },
+            makeChip("🎧 AirPods") { sendTest("bt") },
             topPad = true
         ))
         testCard.addView(makeRow(
-            makeChip("🔔 Звук") { sendTest("ringer") },
+            makeChip("🔔 Без звука") { sendTest("ringer") },
             makeChip("Скрыть Остров") { sendTest("clear") },
             topPad = true
         ))
@@ -145,8 +145,8 @@ class MainActivity : Activity() {
         }
         calCard.addView(yLabel)
         calCard.addView(SeekBar(this).apply {
-            max = 72
-            progress = (cfg.centerYPx - 28).coerceIn(0, 72)
+            max = 92
+            progress = (cfg.centerYPx - 28).coerceIn(0, 92)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     val v = p + 28
@@ -167,11 +167,11 @@ class MainActivity : Activity() {
         }
         calCard.addView(hLabel)
         calCard.addView(SeekBar(this).apply {
-            max = 36
-            progress = (cfg.pillHeightPx - 60).coerceIn(0, 36)
+            max = 52
+            progress = (cfg.pillHeightPx - 72).coerceIn(0, 52)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    val v = p + 60
+                    val v = p + 72
                     hLabel.text = "Высота капсулы: ${v}px"
                     if (fromUser) putGlobal(FluidConfig.KEY_PILL_H, v)
                 }
