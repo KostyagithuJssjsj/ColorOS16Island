@@ -1119,11 +1119,11 @@ object AppleCamlEngine {
                 return
             }
 
-            // Match Apple <LKStateTransition> rules (exact match first, then wildcard "*")
-            val matchedTransition = findBestTransition(prevState, stateName)
+            // Match Apple <LKStateTransition> rules: merge (fromState -> *), (* -> toState), and exact (fromState -> toState)
+            val matchedTransitions = findMatchingTransitions(prevState, stateName)
             val animByTargetKey = HashMap<Pair<String, String>, AnimationDef>()
-            if (matchedTransition != null) {
-                for (el in matchedTransition.elements) {
+            for (tr in matchedTransitions) {
+                for (el in tr.elements) {
                     animByTargetKey[el.targetId to el.key] = el.anim
                 }
             }
@@ -1152,8 +1152,8 @@ object AppleCamlEngine {
             }
 
             // Also run any transition elements whose key wasn't in resolvedTargets (e.g. keyframe bounce!)
-            if (matchedTransition != null) {
-                for (el in matchedTransition.elements) {
+            for (tr in matchedTransitions) {
+                for (el in tr.elements) {
                     val pair = el.targetId to el.key
                     if (!allModifiedKeys.contains(pair)) {
                         val rt = byId[el.targetId] ?: continue
@@ -1223,20 +1223,19 @@ object AppleCamlEngine {
             }
         }
 
-        private fun findBestTransition(fromState: String, toState: String): TransitionDef? {
-            var exact: TransitionDef? = null
-            var wildFrom: TransitionDef? = null
-            var wildTo: TransitionDef? = null
+        private fun findMatchingTransitions(fromState: String, toState: String): List<TransitionDef> {
+            val out = ArrayList<TransitionDef>(3)
+            // CoreAnimation precedence: (fromState -> *) < (* -> toState) < (fromState -> toState)
             for (tr in pkg.transitions) {
-                if (tr.fromState == fromState && tr.toState == toState) {
-                    exact = tr
-                } else if (tr.fromState == "*" && tr.toState == toState) {
-                    wildFrom = tr
-                } else if (tr.fromState == fromState && tr.toState == "*") {
-                    wildTo = tr
-                }
+                if (fromState.isNotEmpty() && tr.fromState == fromState && tr.toState == "*") out.add(tr)
             }
-            return exact ?: wildFrom ?: wildTo
+            for (tr in pkg.transitions) {
+                if (tr.fromState == "*" && tr.toState == toState) out.add(tr)
+            }
+            for (tr in pkg.transitions) {
+                if (tr.fromState == fromState && tr.toState == toState) out.add(tr)
+            }
+            return out
         }
 
         private fun startDirectAnim(targetId: String, anim: AnimationDef) {
@@ -1581,8 +1580,10 @@ object AppleCamlEngine {
 
             val compFilter = rt.def.compositingFilter
             val hasMask = rt.mask != null
-            val hasDestOutChild = rt.sublayers.any { !it.hidden && it.def.compositingFilter == "destOut" }
-            val needsSaveLayer = hasMask || hasDestOutChild || !compFilter.isNullOrEmpty() || (rt.opacity < 0.995f && rt.sublayers.isNotEmpty())
+            val hasBlendChild = rt.sublayers.any {
+                !it.hidden && (it.def.compositingFilter == "destOut" || it.def.compositingFilter == "xor")
+            }
+            val needsSaveLayer = hasMask || hasBlendChild || !compFilter.isNullOrEmpty() || (rt.opacity < 0.995f && rt.sublayers.isNotEmpty())
 
             canvas.save()
             if (!isRoot) {
@@ -1701,7 +1702,9 @@ object AppleCamlEngine {
             if (Build.VERSION.SDK_INT >= 29) {
                 paint.blendMode = when (filter) {
                     "destOut" -> BlendMode.DST_OUT
-                    "plusL", "plusD" -> BlendMode.PLUS
+                    "xor" -> BlendMode.XOR
+                    "plusL" -> BlendMode.PLUS
+                    "plusD" -> BlendMode.DARKEN
                     "screenBlendMode" -> BlendMode.SCREEN
                     "overlayBlendMode" -> BlendMode.OVERLAY
                     "multiplyBlendMode" -> BlendMode.MULTIPLY
@@ -1710,9 +1713,12 @@ object AppleCamlEngine {
             } else {
                 paint.xfermode = when (filter) {
                     "destOut" -> PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+                    "xor" -> PorterDuffXfermode(PorterDuff.Mode.XOR)
                     "plusL" -> PorterDuffXfermode(PorterDuff.Mode.ADD)
+                    "plusD" -> PorterDuffXfermode(PorterDuff.Mode.DARKEN)
                     "screenBlendMode" -> PorterDuffXfermode(PorterDuff.Mode.SCREEN)
                     "overlayBlendMode" -> PorterDuffXfermode(PorterDuff.Mode.OVERLAY)
+                    "multiplyBlendMode" -> PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
                     else -> null
                 }
             }
@@ -1743,12 +1749,49 @@ object AppleCamlEngine {
                 )
             } else null
 
-            // CAPortalLayer: mirror target sourceLayer in-place
+            // CAPortalLayer: mirror target sourceLayer including transform & sublayers (e.g. StyleMode.ca #7 -> #1)
             if (rt.def.kind == LayerKind.PORTAL) {
                 val srcId = rt.def.portalSourceId
                 val src = if (!srcId.isNullOrEmpty()) byId[srcId] else null
-                if (src != null) {
-                    drawLayerSelf(canvas, src, alpha, yUp)
+                if (src != null && src !== rt) {
+                    canvas.save()
+                    // Center source layer inside portal bounds and apply source transform
+                    canvas.translate(bx + bw * 0.5f, by + bh * 0.5f)
+                    if (abs(src.rotZRad) > 0.0005f) {
+                        canvas.rotate(Math.toDegrees(src.rotZRad.toDouble()).toFloat())
+                    }
+                    if (src.scaleX != 1f || src.scaleY != 1f) {
+                        canvas.scale(src.scaleX, src.scaleY)
+                    }
+                    canvas.translate(
+                        -(src.def.boundsX + src.boundsW * src.def.anchorX),
+                        -(src.def.boundsY + src.boundsH * src.def.anchorY)
+                    )
+                    val srcHasBlend = src.sublayers.any {
+                        !it.hidden && (it.def.compositingFilter == "destOut" || it.def.compositingFilter == "xor")
+                    }
+                    var pSave = -1
+                    val pAlpha: Float
+                    if (srcHasBlend) {
+                        layerPaint.reset()
+                        layerPaint.isAntiAlias = true
+                        layerPaint.alpha = (alpha * 255f).toInt().coerceIn(0, 255)
+                        val pad = max(src.boundsW, src.boundsH).coerceAtLeast(80f) * 1.6f
+                        tmpRect.set(
+                            src.def.boundsX - pad, src.def.boundsY - pad,
+                            src.def.boundsX + src.boundsW + pad, src.def.boundsY + src.boundsH + pad
+                        )
+                        pSave = canvas.saveLayer(tmpRect, layerPaint)
+                        pAlpha = 1f
+                    } else {
+                        pAlpha = alpha
+                    }
+                    drawLayerSelf(canvas, src, pAlpha, yUp)
+                    for (child in src.sublayers) {
+                        drawLayerTree(canvas, child, pAlpha, isRoot = false, yUp = yUp)
+                    }
+                    if (pSave >= 0) canvas.restoreToCount(pSave)
+                    canvas.restore()
                 }
                 return
             }
@@ -1776,9 +1819,10 @@ object AppleCamlEngine {
                 }
             }
 
-            // Border stroke
-            rt.def.borderColor?.let { bc ->
-                if (rt.borderWidth > 0.05f && Color.alpha(bc) > 0 && bw > 0f && bh > 0f) {
+            // Border stroke (CoreAnimation CALayer default borderColor is opaque black when borderWidth > 0)
+            if (rt.borderWidth > 0.05f && bw > 0f && bh > 0f) {
+                val bc = rt.def.borderColor ?: Color.BLACK
+                if (Color.alpha(bc) > 0) {
                     strokePaint.reset()
                     strokePaint.isAntiAlias = true
                     strokePaint.style = Paint.Style.STROKE

@@ -55,6 +55,14 @@ object ColorOSAssets {
     const val CA_LPM = "lpm-asset-v1.ca"
     const val CA_LOCK = "lock-3x-d73.ca"
 
+    // Реестр портированных Apple Control Center (.ca/main.caml) пакетов из дампа iOS 24C69 (iPhone15,2)
+    const val CA_CC_DIR = "ios_cc"
+    const val CA_CC_STYLE_MODE = "StyleMode.ca"
+    const val CA_CC_SPATIAL_AUDIO = "SpatialAudio.ca"
+    const val CA_CC_BRIGHTNESS_GLYPH = "BrightnessGlyph.ca"
+    const val CA_CC_VOLUME_GLYPH = "VolumeGlyph.ca"
+    const val CA_CC_PRESS_TO_EXPAND = "ControlCenter-PressToExpand.ca"
+
     private val camlCache = java.util.concurrent.ConcurrentHashMap<String, AppleCamlEngine.CamlPackageDef>()
     @Volatile private var moduleAssetManager: android.content.res.AssetManager? = null
 
@@ -72,7 +80,7 @@ object ColorOSAssets {
             sansMedium = Typeface.create(Typeface.SANS_SERIF, 500, false)
             sansBold = Typeface.create(Typeface.SANS_SERIF, 600, false)
             chargeFont = Typeface.create(Typeface.SANS_SERIF, 600, false)
-            // Предзагрузка всех 16 оригинальных .ca пакетов Apple в память для 120 Гц tapas
+            // Предзагрузка оригинальных .ca пакетов Apple (Dynamic Island + Control Center)
             preloadCamlPackages(assets)
         }
     }
@@ -89,11 +97,35 @@ object ColorOSAssets {
                 AppleCamlEngine.loadPackage(assets, CA_DIR, name)?.let { camlCache[name] = it }
             }
         }
+        val ccPkgs = arrayOf(
+            CA_CC_STYLE_MODE, CA_CC_SPATIAL_AUDIO,
+            CA_CC_BRIGHTNESS_GLYPH, CA_CC_VOLUME_GLYPH
+        )
+        for (name in ccPkgs) {
+            val cacheKey = "$CA_CC_DIR/$name"
+            if (!camlCache.containsKey(cacheKey)) {
+                AppleCamlEngine.loadPackage(assets, CA_CC_DIR, name)?.let { camlCache[cacheKey] = it }
+            }
+        }
     }
 
     /** Возвращает новый живой экземпляр Apple CoreAnimation пакета или null если недоступен. */
     fun createCamlInstance(packageName: String, fallbackContext: Context? = null): AppleCamlEngine.CamlInstance? {
-        var def = camlCache[packageName]
+        return createCamlInstanceFromDir(CA_DIR, packageName, packageName, fallbackContext)
+    }
+
+    /** Возвращает живой экземпляр Apple Control Center CoreAnimation пакета из ios_cc/. */
+    fun createControlCenterCamlInstance(packageName: String, fallbackContext: Context? = null): AppleCamlEngine.CamlInstance? {
+        return createCamlInstanceFromDir(CA_CC_DIR, packageName, "$CA_CC_DIR/$packageName", fallbackContext)
+    }
+
+    private fun createCamlInstanceFromDir(
+        baseDir: String,
+        packageName: String,
+        cacheKey: String,
+        fallbackContext: Context?
+    ): AppleCamlEngine.CamlInstance? {
+        var def = camlCache[cacheKey]
         if (def == null) {
             val am = moduleAssetManager ?: runCatching {
                 fallbackContext?.let {
@@ -102,7 +134,7 @@ object ColorOSAssets {
                 }
             }.getOrNull()?.also { moduleAssetManager = it }
             if (am != null) {
-                def = AppleCamlEngine.loadPackage(am, CA_DIR, packageName)?.also { camlCache[packageName] = it }
+                def = AppleCamlEngine.loadPackage(am, baseDir, packageName)?.also { camlCache[cacheKey] = it }
             }
         }
         return def?.let { AppleCamlEngine.CamlInstance(it) }

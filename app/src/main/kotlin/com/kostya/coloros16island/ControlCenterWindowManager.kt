@@ -3,10 +3,12 @@ package com.kostya.coloros16island
 import android.annotation.SuppressLint
 import android.app.ActivityOptions
 import android.app.NotificationManager
+import android.app.UiModeManager
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
@@ -17,6 +19,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.provider.Settings
@@ -85,14 +89,20 @@ class ControlCenterWindowManager(private val context: Context) {
         view.onToggleMobileData = { toggleMobileData() }
         view.onToggleWifi = { toggleWifi() }
         view.onToggleBluetooth = { toggleBluetooth() }
+        view.onOpenHotspotSettings = { launchHotspotSettings() }
         view.onToggleRotationLock = { toggleRotationLock() }
+        view.onToggleDarkMode = { toggleDarkMode() }
         view.onToggleDnd = { toggleDnd() }
         view.onToggleRinger = { cycleRingerMode() }
         view.onToggleTorch = { toggleTorch() }
+        view.onToggleLowPower = { toggleLowPowerMode() }
+        view.onOpenSoundSettings = { launchSoundSettings() }
+        view.onOpenCastSettings = { launchCastSettings() }
         view.onOpenTimer = { launchTimer() }
         view.onOpenCalculator = { launchCalculator() }
         view.onOpenCamera = { launchCamera() }
         view.onOpenSettings = { launchSettings() }
+        view.onOpenPowerMenu = { triggerScreenSleepOrSettings() }
         view.onOpenMediaApp = { onOpenMediaApp?.invoke() }
         view.onMediaPrev = {
             onMediaPrev?.invoke()
@@ -423,6 +433,23 @@ class ControlCenterWindowManager(private val context: Context) {
         val batPct = if (level >= 0 && scale > 0) (level * 100 / scale).coerceIn(1, 100) else 85
         val charging = (sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
 
+        val hotspotOn = runCatching {
+            val wmSvc = context.getSystemService(WifiManager::class.java)
+            if (wmSvc != null) {
+                val m = WifiManager::class.java.getMethod("isWifiApEnabled")
+                (m.invoke(wmSvc) as? Boolean) == true
+            } else false
+        }.getOrDefault(false)
+
+        val darkModeOn = runCatching {
+            val uiMode = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+            uiMode == Configuration.UI_MODE_NIGHT_YES
+        }.getOrDefault(true)
+
+        val lowPowerOn = runCatching {
+            context.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
+        }.getOrDefault(false)
+
         val media = onRequestMediaSnapshot?.invoke()
 
         view.updateState(
@@ -431,9 +458,12 @@ class ControlCenterWindowManager(private val context: Context) {
                 bluetoothOn = btOn,
                 mobileDataOn = mobileOn,
                 airplaneOn = airplaneOn,
+                hotspotOn = hotspotOn,
                 rotationLocked = rotLocked,
+                darkModeOn = darkModeOn,
                 dndOn = dndOn,
                 torchOn = torchEnabledNow,
+                lowPowerOn = lowPowerOn,
                 ringerMode = ringerMode,
                 brightness = bright,
                 volume = vol,
@@ -623,6 +653,88 @@ class ControlCenterWindowManager(private val context: Context) {
 
     private fun launchCamera() {
         launchActivitySafe(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA))
+    }
+
+    private fun toggleDarkMode() {
+        val uiMgr = context.getSystemService(UiModeManager::class.java)
+        val curDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val nextDark = !curDark
+        val ok = runCatching {
+            if (uiMgr != null) {
+                val activated = runCatching {
+                    val m = UiModeManager::class.java.getMethod("setNightModeActivated", Boolean::class.javaPrimitiveType)
+                    (m.invoke(uiMgr, nextDark) as? Boolean) == true
+                }.getOrDefault(false)
+                if (activated) return@runCatching true
+                uiMgr.nightMode = if (nextDark) UiModeManager.MODE_NIGHT_YES else UiModeManager.MODE_NIGHT_NO
+                true
+            } else false
+        }.getOrDefault(false)
+        if (!ok) {
+            launchActivitySafe(Intent(Settings.ACTION_DISPLAY_SETTINGS))
+            closePanel()
+            return
+        }
+        main.postDelayed({ refreshSystemState() }, 250L)
+    }
+
+    private fun toggleLowPowerMode() {
+        val pm = context.getSystemService(PowerManager::class.java)
+        val cur = runCatching { pm?.isPowerSaveMode == true }.getOrDefault(false)
+        val ok = runCatching {
+            if (pm != null) {
+                val m = PowerManager::class.java.getMethod("setPowerSaveModeEnabled", Boolean::class.javaPrimitiveType)
+                (m.invoke(pm, !cur) as? Boolean) == true
+            } else false
+        }.getOrDefault(false)
+        if (!ok) {
+            val ok2 = runCatching {
+                Settings.Global.putInt(context.contentResolver, "low_power", if (cur) 0 else 1)
+                true
+            }.getOrDefault(false)
+            if (!ok2) {
+                launchActivitySafe(Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS))
+                closePanel()
+                return
+            }
+        }
+        main.postDelayed({ refreshSystemState() }, 220L)
+    }
+
+    private fun launchHotspotSettings() {
+        val i = Intent().setClassName("com.android.settings", "com.android.settings.TetherSettings")
+        if (i.resolveActivity(context.packageManager) != null) {
+            launchActivitySafe(i)
+        } else {
+            launchActivitySafe(Intent(Settings.ACTION_WIRELESS_SETTINGS))
+        }
+    }
+
+    private fun launchSoundSettings() {
+        launchActivitySafe(Intent(Settings.ACTION_SOUND_SETTINGS))
+    }
+
+    private fun launchCastSettings() {
+        val i = Intent(Settings.ACTION_CAST_SETTINGS)
+        if (i.resolveActivity(context.packageManager) != null) {
+            launchActivitySafe(i)
+        } else {
+            launchActivitySafe(Intent(Settings.ACTION_DISPLAY_SETTINGS))
+        }
+    }
+
+    private fun triggerScreenSleepOrSettings() {
+        val pm = context.getSystemService(PowerManager::class.java)
+        val slept = runCatching {
+            if (pm != null) {
+                val m = PowerManager::class.java.getMethod("goToSleep", Long::class.javaPrimitiveType)
+                m.invoke(pm, SystemClock.uptimeMillis())
+                true
+            } else false
+        }.getOrDefault(false)
+        if (!slept) {
+            launchSettings()
+        }
     }
 
     private fun launchSettings() {

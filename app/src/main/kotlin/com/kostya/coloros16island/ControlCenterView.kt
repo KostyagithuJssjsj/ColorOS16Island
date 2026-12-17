@@ -31,9 +31,12 @@ data class ControlCenterState(
     val bluetoothOn: Boolean = false,
     val mobileDataOn: Boolean = false,
     val airplaneOn: Boolean = false,
+    val hotspotOn: Boolean = false,
     val rotationLocked: Boolean = false,
+    val darkModeOn: Boolean = true,
     val dndOn: Boolean = false,
     val torchOn: Boolean = false,
+    val lowPowerOn: Boolean = false,
     val ringerMode: Int = 2, // 0=Silent, 1=Vibrate, 2=Normal
     val brightness: Float = 0.5f, // 0..1
     val volume: Float = 0.5f,     // 0..1
@@ -46,32 +49,63 @@ data class ControlCenterState(
 )
 
 /**
- * Нативный iOS 18 Пункт управления (Control Center) на 120 Гц с пружинной физикой SpringFloat,
- * Taptic Engine и поддержкой живого системного размытия Android 12+ (blurBehindRadius).
+ * 1:1 порт оригинального iOS 18 Control Center (дамп 24C69 / iPhone15,2):
+ *  - Пропорции сетки 14:4:32 и радиусы (cornerRadius = tileSz/2 — круглые 1x1, капсульные 2x1/1x2,
+ *    концентрические squircle 2x2) напрямую из ControlCenter-PressToExpand~iphone.ca/main.caml.
+ *  - Материалы platter plusD (0 0 0, opacity 0.4) + slider fill plusL (1 1 1, opacity 0.68)
+ *    поверх живого системного размытия Android 12+ (blurBehindRadius).
+ *  - Группа Connectivity 2x2 с 3 крупными кругами + 2x2 мини-кластером и пружинным раскрытием
+ *    детальной панели связей (как в iOS 18).
+ *  - Живые нативные Apple CoreAnimation (.ca/main.caml) модули:
+ *    StyleMode.ca (Dark Mode), BrightnessGlyph.ca (Sun), VolumeGlyph.ca (Speaker),
+ *    SpatialAudio.ca, Flashlight-Leading-D83.ca, Ringer-Leading-D83.ca, lpm-asset-v1.ca, AirPlay-D73.ca.
  */
 class ControlCenterView(context: Context) : View(context) {
 
     companion object {
         private const val TAG = "FluidCloud16"
 
+        // Точные цвета Apple iOS 18 из ControlCenter-PressToExpand~iphone.ca/main.caml
+        private const val APPLE_BLUE = 0xFF0A84FF.toInt()   // 0.03922 0.5176 1
+        private const val APPLE_GREEN = 0xFF30D158.toInt()  // 0.1882 0.8196 0.3451
+        private const val APPLE_ORANGE = 0xFFFF9F0A.toInt() // Airplane / Timer
+        private const val APPLE_INDIGO = 0xFF5E5CE6.toInt() // Focus / DND
+        private const val APPLE_RED = 0xFFFF3B30.toInt()    // Rotation Lock / Silent
+        private const val APPLE_YELLOW = 0xFFFFCC00.toInt() // 1 0.8 0 (Brightness / LPM)
+        private const val APPLE_CYAN = 0xFF55BEF0.toInt()   // 0.3333 0.7451 0.9412 (Volume)
+
         private const val TILE_AIRPLANE = 1
         private const val TILE_MOBILE = 2
         private const val TILE_WIFI = 3
-        private const val TILE_BT = 4
+        private const val TILE_CONN_CLUSTER = 4
         private const val TILE_MEDIA_CARD = 5
         private const val TILE_MEDIA_PREV = 6
         private const val TILE_MEDIA_PLAY = 7
         private const val TILE_MEDIA_NEXT = 8
-        private const val TILE_ROTATION = 9
-        private const val TILE_DND = 10
-        private const val TILE_RINGER = 11
-        private const val TILE_TORCH = 12
-        private const val TILE_TIMER = 13
-        private const val TILE_CALC = 14
-        private const val TILE_CAMERA = 15
-        private const val TILE_BRIGHTNESS = 16
-        private const val TILE_VOLUME = 17
-        private const val TILE_SETTINGS = 18
+        private const val TILE_MEDIA_AIRPLAY = 9
+        private const val TILE_ROTATION = 10
+        private const val TILE_DARK_MODE = 11
+        private const val TILE_DND = 12
+        private const val TILE_BRIGHTNESS = 13
+        private const val TILE_VOLUME = 14
+        private const val TILE_TORCH = 15
+        private const val TILE_RINGER = 16
+        private const val TILE_LPM = 17
+        private const val TILE_SPATIAL = 18
+        private const val TILE_TIMER = 19
+        private const val TILE_CALC = 20
+        private const val TILE_CAMERA = 21
+        private const val TILE_CAST = 22
+        private const val TILE_ADD_SETTINGS = 23
+        private const val TILE_POWER = 24
+
+        // Кнопки внутри раскрытой панели Connectivity (iOS 18)
+        private const val EXP_AIRPLANE = 101
+        private const val EXP_MOBILE = 102
+        private const val EXP_WIFI = 103
+        private const val EXP_BT = 104
+        private const val EXP_HOTSPOT = 105
+        private const val EXP_NET_SETTINGS = 106
     }
 
     var onBlurProgressChanged: ((Float) -> Unit)? = null
@@ -80,14 +114,20 @@ class ControlCenterView(context: Context) : View(context) {
     var onToggleMobileData: (() -> Unit)? = null
     var onToggleWifi: (() -> Unit)? = null
     var onToggleBluetooth: (() -> Unit)? = null
+    var onOpenHotspotSettings: (() -> Unit)? = null
     var onToggleRotationLock: (() -> Unit)? = null
+    var onToggleDarkMode: (() -> Unit)? = null
     var onToggleDnd: (() -> Unit)? = null
     var onToggleRinger: (() -> Unit)? = null
     var onToggleTorch: (() -> Unit)? = null
+    var onToggleLowPower: (() -> Unit)? = null
+    var onOpenSoundSettings: (() -> Unit)? = null
+    var onOpenCastSettings: (() -> Unit)? = null
     var onOpenTimer: (() -> Unit)? = null
     var onOpenCalculator: (() -> Unit)? = null
     var onOpenCamera: (() -> Unit)? = null
     var onOpenSettings: (() -> Unit)? = null
+    var onOpenPowerMenu: (() -> Unit)? = null
     var onOpenMediaApp: (() -> Unit)? = null
     var onMediaPrev: (() -> Unit)? = null
     var onMediaPlayPause: (() -> Unit)? = null
@@ -103,50 +143,91 @@ class ControlCenterView(context: Context) : View(context) {
     private var state = ControlCenterState()
     private var openTarget = false
     private var interactiveDragging = false
+    private var connExpanded = false
     private var lastBlurSent = -1f
 
-    // Пружина открытия (0 = закрыт, 1 = полностью открыт) + пружина свайпа вверх для закрытия
+    // Пружины Apple Control Center (открытие, свайп вверх, раскрытие Connectivity 2x2)
     private val spOpen = SpringFloat(0f, 340f, 0.80f, epsilon = 0.003f)
     private val spDismissY = SpringFloat(0f, 420f, 0.84f, epsilon = 0.5f)
+    private val spConnExpand = SpringFloat(0f, 380f, 0.82f, epsilon = 0.004f)
+    private val spBrightOver = SpringFloat(0f, 480f, 0.78f, epsilon = 0.002f)
+    private val spVolOver = SpringFloat(0f, 480f, 0.78f, epsilon = 0.002f)
     private val driver = SpringDriver(::onDriverTick)
 
-    // Геометрия плиток и хитбоксы (0 аллокаций в onDraw)
+    // Живые Apple CoreAnimation (.ca/main.caml) модули Control Center
+    private var camlInitialized = false
+    private var styleModeCaml: AppleCamlEngine.CamlInstance? = null
+    private var brightnessCaml: AppleCamlEngine.CamlInstance? = null
+    private var volumeCaml: AppleCamlEngine.CamlInstance? = null
+    private var spatialAudioCaml: AppleCamlEngine.CamlInstance? = null
+    private var flashlightCaml: AppleCamlEngine.CamlInstance? = null
+    private var ringerCaml: AppleCamlEngine.CamlInstance? = null
+    private var lpmCaml: AppleCamlEngine.CamlInstance? = null
+    private var airplayCaml: AppleCamlEngine.CamlInstance? = null
+
+    // Геометрия сетки Control Center (0 аллокаций в onDraw)
+    private val btnTopAdd = RectF()
+    private val btnTopPower = RectF()
     private val cardConn = RectF()
     private val cardMedia = RectF()
     private val btnAirplane = RectF()
     private val btnMobile = RectF()
     private val btnWifi = RectF()
-    private val btnBt = RectF()
+    private val btnConnCluster = RectF()
+    private val miniHotspot = RectF()
+    private val miniBt = RectF()
+    private val miniAirDrop = RectF()
+    private val miniVpn = RectF()
+
+    private val btnMediaAirplay = RectF()
     private val btnMediaPrev = RectF()
     private val btnMediaPlay = RectF()
     private val btnMediaNext = RectF()
+
     private val btnRotation = RectF()
+    private val btnDarkMode = RectF()
     private val btnDnd = RectF()
-    private val btnRinger = RectF()
     private val sliderBright = RectF()
     private val sliderVol = RectF()
+
     private val btnTorch = RectF()
+    private val btnRinger = RectF()
+    private val btnLpm = RectF()
+    private val btnSpatial = RectF()
+
     private val btnTimer = RectF()
     private val btnCalc = RectF()
     private val btnCamera = RectF()
-    private val btnSettings = RectF()
+    private val btnCast = RectF()
+
+    // Геометрия раскрытой панели Connectivity (iOS 18)
+    private val cardConnExpanded = RectF()
+    private val expBtnAirplane = RectF()
+    private val expBtnMobile = RectF()
+    private val expBtnWifi = RectF()
+    private val expBtnBt = RectF()
+    private val expBtnHotspot = RectF()
+    private val expBtnNetSettings = RectF()
+
     private val contentBounds = RectF()
     private val tmpRect = RectF()
+    private val camlRect = RectF()
     private val clipPath = Path()
+    private val squirclePath = Path()
     private val glyphPath = Path()
 
-    // Кэш обложки медиа-плитки
+    // Кэш обложки Now Playing
     private var artBmpCached: Bitmap? = null
     private var artShaderCached: BitmapShader? = null
     private val artMatrix = Matrix()
     private val artPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
-    // Кисти iOS 18 Glass
+    // Кисти iOS 18 Platter (plusD 0.4 + specular hairline)
     private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1.25f
+        strokeWidth = 1.15f
     }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -155,23 +236,89 @@ class ControlCenterView(context: Context) : View(context) {
     }
     private val sfGlyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        pathEffect = CornerPathEffect(dp(2.4f))
+        pathEffect = CornerPathEffect(dp(2.2f))
     }
     private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
     private val subPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = ColorOSAssets.COLOR_TEXT_SECONDARY }
 
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
 
-    // Состояние жестов внутри панели
+    // Состояние касаний
     private var downX = 0f
     private var downY = 0f
     private var pressedTile = 0
-    private var activeSlider = 0 // TILE_BRIGHTNESS или TILE_VOLUME
+    private var activeSlider = 0
     private var sliderEdgeHapticFired = false
     private var dismissingSwipe = false
 
+    private fun ensureCamlInstances() {
+        if (camlInitialized) return
+        camlInitialized = true
+        styleModeCaml = ColorOSAssets.createControlCenterCamlInstance(ColorOSAssets.CA_CC_STYLE_MODE, context)
+        brightnessCaml = ColorOSAssets.createControlCenterCamlInstance(ColorOSAssets.CA_CC_BRIGHTNESS_GLYPH, context)
+        volumeCaml = ColorOSAssets.createControlCenterCamlInstance(ColorOSAssets.CA_CC_VOLUME_GLYPH, context)
+        spatialAudioCaml = ColorOSAssets.createControlCenterCamlInstance(ColorOSAssets.CA_CC_SPATIAL_AUDIO, context)
+        flashlightCaml = ColorOSAssets.createCamlInstance(ColorOSAssets.CA_FLASHLIGHT_LEADING, context)
+        ringerCaml = ColorOSAssets.createCamlInstance(ColorOSAssets.CA_RINGER_LEADING_D83, context)
+        lpmCaml = ColorOSAssets.createCamlInstance(ColorOSAssets.CA_LPM, context)
+        airplayCaml = ColorOSAssets.createCamlInstance(ColorOSAssets.CA_AIRPLAY, context)
+        syncAllCamlStates(animated = false)
+    }
+
+    private fun syncAllCamlStates(animated: Boolean) {
+        if (!camlInitialized) return
+        val wantDarkState = if (state.darkModeOn) "dark" else "light"
+        if (styleModeCaml?.currentState != wantDarkState) {
+            styleModeCaml?.setState(wantDarkState, animated)
+        }
+
+        val wantFlashState = if (state.torchOn) "ON" else "OFF"
+        if (flashlightCaml?.currentState != wantFlashState) {
+            flashlightCaml?.setState(wantFlashState, animated)
+        }
+
+        val wantRingerState = if (state.ringerMode == 0) "silent" else "ringer"
+        if (ringerCaml?.currentState != wantRingerState) {
+            ringerCaml?.setState(wantRingerState, animated)
+        }
+
+        val wantLpmState = if (state.lowPowerOn) "lpm" else "lowbattery"
+        if (lpmCaml?.currentState != wantLpmState) {
+            lpmCaml?.setState(wantLpmState, animated)
+        }
+
+        val wantSpatialState = if (state.mediaPlaying) "animating" else "on"
+        if (spatialAudioCaml?.currentState != wantSpatialState) {
+            spatialAudioCaml?.setState(wantSpatialState, animated)
+        }
+
+        if (airplayCaml?.currentState != "breathe") {
+            airplayCaml?.setState("breathe", animated = false)
+        }
+
+        val bState = if (state.brightness > 0.16f) "dark" else "light"
+        if (brightnessCaml?.currentState != bState) {
+            brightnessCaml?.setState(bState, animated = false)
+        }
+        val vState = if (state.volume > 0.16f) "dark" else "light"
+        if (volumeCaml?.currentState != vState) {
+            volumeCaml?.setState(vState, animated = false)
+        }
+    }
+
     fun updateState(next: ControlCenterState) {
+        val prev = state
         state = next
+        if (camlInitialized) {
+            val anim = visibility == View.VISIBLE && spOpen.value > 0.25f &&
+                (prev.darkModeOn != next.darkModeOn ||
+                    prev.torchOn != next.torchOn ||
+                    prev.ringerMode != next.ringerMode ||
+                    prev.lowPowerOn != next.lowPowerOn ||
+                    prev.mediaPlaying != next.mediaPlaying)
+            syncAllCamlStates(animated = anim)
+            if (anim) driver.wake()
+        }
         if (visibility == View.VISIBLE) {
             invalidate()
         }
@@ -181,8 +328,11 @@ class ControlCenterView(context: Context) : View(context) {
 
     fun startInteractivePull(progress: Float) {
         refreshFonts()
+        ensureCamlInstances()
         interactiveDragging = true
         openTarget = true
+        connExpanded = false
+        spConnExpand.snapTo(0f)
         val p = progress.coerceIn(0f, 1.08f)
         spDismissY.snapTo(0f)
         spOpen.configure(460f, 0.88f)
@@ -203,10 +353,12 @@ class ControlCenterView(context: Context) : View(context) {
 
     fun open() {
         refreshFonts()
+        ensureCamlInstances()
+        syncAllCamlStates(animated = false)
         interactiveDragging = false
         openTarget = true
         spDismissY.target = 0f
-        spOpen.configure(330f, 0.77f)
+        spOpen.configure(330f, 0.78f)
         spOpen.target = 1f
         if (visibility != View.VISIBLE) visibility = View.VISIBLE
         taptic.expand()
@@ -216,6 +368,8 @@ class ControlCenterView(context: Context) : View(context) {
 
     fun close() {
         interactiveDragging = false
+        connExpanded = false
+        spConnExpand.target = 0f
         if (!openTarget && spOpen.value <= 0.01f) {
             notifyBlur(0f)
             visibility = View.GONE
@@ -227,6 +381,15 @@ class ControlCenterView(context: Context) : View(context) {
         spOpen.configure(420f, 0.90f)
         spOpen.target = 0f
         taptic.collapse()
+        driver.wake()
+        invalidate()
+    }
+
+    private fun setConnectivityExpanded(expand: Boolean) {
+        if (connExpanded == expand) return
+        connExpanded = expand
+        spConnExpand.target = if (expand) 1f else 0f
+        if (expand) taptic.expand() else taptic.collapse()
         driver.wake()
         invalidate()
     }
@@ -249,6 +412,22 @@ class ControlCenterView(context: Context) : View(context) {
             var busy = false
             busy = spOpen.step(dt) or busy
             busy = spDismissY.step(dt) or busy
+            busy = spConnExpand.step(dt) or busy
+            busy = spBrightOver.step(dt) or busy
+            busy = spVolOver.step(dt) or busy
+
+            // Шаг всех живых Apple CAML пакетов на 120 Гц
+            if (camlInitialized && visibility == View.VISIBLE) {
+                busy = (styleModeCaml?.step(dt) == true) or busy
+                busy = (flashlightCaml?.step(dt) == true) or busy
+                busy = (ringerCaml?.step(dt) == true) or busy
+                busy = (lpmCaml?.step(dt) == true) or busy
+                if (state.mediaPlaying) {
+                    busy = (spatialAudioCaml?.step(dt) == true) or busy
+                    busy = (airplayCaml?.step(dt) == true) or busy
+                }
+            }
+
             notifyBlur(spOpen.value)
             invalidate()
 
@@ -271,62 +450,123 @@ class ControlCenterView(context: Context) : View(context) {
         driver.stop()
     }
 
+    /**
+     * Точная геометрия из Apple ControlCenter-PressToExpand~iphone.ca/main.caml:
+     * 1x1 круг = 14 ед., промежуток = 4 ед., 2x2 группа = 32 ед., 4 колонки = 68 ед.
+     * Все радиусы (cornerRadius) = 7 ед. = tileSz * 0.5f.
+     */
     private fun layoutGrid(w: Float, h: Float) {
-        val maxGridW = min(w - dp(36f), dp(374f))
+        val sidePad = dp(24f)
+        val maxGridW = min(w - sidePad * 2f, dp(352f))
         val left = (w - maxGridW) * 0.5f
-        val gap = dp(14f)
-        val halfW = (maxGridW - gap) * 0.5f
-        val tileSz = (halfW - gap) * 0.5f
 
-        val topStart = max(dp(58f), h * 0.085f)
+        // Точное соотношение 14 : 4 из Apple CAML (4*14 + 3*4 = 68)
+        val unit = maxGridW / 68f
+        val tileSz = unit * 14f
+        val gap = unit * 4f
+        val card2x2 = tileSz * 2f + gap // 32 * unit
 
-        // Заголовок сверху (кнопка настроек справа сверху)
-        btnSettings.set(left + maxGridW - dp(36f), topStart - dp(38f), left + maxGridW, topStart - dp(2f))
+        val topStart = max(dp(92f), h * 0.112f)
 
-        // Ряд 1: 2x2 Connectivity (слева) + 2x2 Media (справа)
-        val row1H = halfW
-        cardConn.set(left, topStart, left + halfW, topStart + row1H)
-        cardMedia.set(left + halfW + gap, topStart, left + maxGridW, topStart + row1H)
+        // Верхняя панель iOS 18: "+" слева, статус по центру/справа, кнопка питания справа
+        val topBtnSz = dp(34f)
+        val topBtnY = topStart - dp(46f)
+        btnTopAdd.set(left, topBtnY, left + topBtnSz, topBtnY + topBtnSz)
+        btnTopPower.set(left + maxGridW - topBtnSz, topBtnY, left + maxGridW, topBtnY + topBtnSz)
 
-        // 4 круглые кнопки внутри Connectivity
-        val cPad = dp(14f)
-        val cGap = dp(12f)
-        val cDia = ((halfW - cPad * 2f - cGap) * 0.5f).coerceAtLeast(dp(36f))
-        val cTopY = cardConn.top + (row1H - (cDia * 2f + cGap)) * 0.5f
-        btnAirplane.set(cardConn.left + cPad, cTopY, cardConn.left + cPad + cDia, cTopY + cDia)
-        btnMobile.set(cardConn.left + cPad + cDia + cGap, cTopY, cardConn.left + cPad + cDia * 2f + cGap, cTopY + cDia)
-        btnWifi.set(cardConn.left + cPad, cTopY + cDia + cGap, cardConn.left + cPad + cDia, cTopY + cDia * 2f + cGap)
-        btnBt.set(cardConn.left + cPad + cDia + cGap, cTopY + cDia + cGap, cardConn.left + cPad + cDia * 2f + cGap, cTopY + cDia * 2f + cGap)
+        // Ряд 1: Connectivity 2x2 (слева) + Now Playing 2x2 (справа)
+        cardConn.set(left, topStart, left + card2x2, topStart + card2x2)
+        cardMedia.set(left + card2x2 + gap, topStart, left + maxGridW, topStart + card2x2)
 
-        // Кнопки управления плеером внутри Media
-        val mCtrlY = cardMedia.bottom - dp(30f)
+        // Внутри Connectivity 2x2 — точные координаты из ControlCenter-PressToExpand~iphone.ca (32x32):
+        // oval1 (9,9) dia=10 -> Airplane, oval2 (23,9) dia=10 -> Cellular, oval3 (9,23) dia=10 -> Wi-Fi
+        // Bottom-right 2x2 mini-cluster (4x4 круги в (20,20), (26,20), (20,26), (26,26))
+        val cu = card2x2 / 32f
+        fun setCircle(dst: RectF, cxU: Float, cyU: Float, diaU: Float) {
+            val cx = cardConn.left + cxU * cu
+            val cy = cardConn.top + cyU * cu
+            val r = diaU * 0.5f * cu
+            dst.set(cx - r, cy - r, cx + r, cy + r)
+        }
+        setCircle(btnAirplane, 9f, 9f, 10.6f)
+        setCircle(btnMobile, 23f, 9f, 10.6f)
+        setCircle(btnWifi, 9f, 23f, 10.6f)
+        setCircle(btnConnCluster, 23f, 23f, 11.8f)
+
+        // 4 мини-круга внутри нижнего-правого кластера (точные позиции 20/26, 20/26)
+        setCircle(miniHotspot, 20.1f, 20.1f, 4.3f)
+        setCircle(miniBt, 25.9f, 20.1f, 4.3f)
+        setCircle(miniAirDrop, 20.1f, 25.9f, 4.3f)
+        setCircle(miniVpn, 25.9f, 25.9f, 4.3f)
+
+        // Внутри Now Playing 2x2: AirPlay справа сверху + транспорт снизу
+        val airSz = dp(28f)
+        btnMediaAirplay.set(
+            cardMedia.right - dp(12f) - airSz,
+            cardMedia.top + dp(12f),
+            cardMedia.right - dp(12f),
+            cardMedia.top + dp(12f) + airSz
+        )
+        val mCtrlY = cardMedia.bottom - dp(28f)
         val mCx = cardMedia.centerX()
-        val mStep = dp(44f)
+        val mStep = card2x2 * 0.28f
         val mHit = dp(22f)
         btnMediaPrev.set(mCx - mStep - mHit, mCtrlY - mHit, mCx - mStep + mHit, mCtrlY + mHit)
         btnMediaPlay.set(mCx - mHit, mCtrlY - mHit, mCx + mHit, mCtrlY + mHit)
         btnMediaNext.set(mCx + mStep - mHit, mCtrlY - mHit, mCx + mStep + mHit, mCtrlY + mHit)
 
-        // Ряд 2: Слева (Rotation + DND сверху, Ringer pill снизу), Справа (2 вертикальных iOS-слайдера)
-        val row2Top = topStart + row1H + gap
-        val row2H = tileSz * 2f + gap
-
+        // Ряд 2 (точные позиции из Apple CAML):
+        // Слева сверху: Rotation Lock (14x14 круг) + Dark Mode StyleMode.ca (14x14 круг)
+        // Слева снизу: Focus / Не беспокоить (32x14 капсула)
+        // Справа: Яркость (14x32 капсула) + Громкость (14x32 капсула)
+        val row2Top = topStart + card2x2 + gap
+        val row2H = card2x2
         btnRotation.set(left, row2Top, left + tileSz, row2Top + tileSz)
-        btnDnd.set(left + tileSz + gap, row2Top, left + halfW, row2Top + tileSz)
-        btnRinger.set(left, row2Top + tileSz + gap, left + halfW, row2Top + row2H)
+        btnDarkMode.set(left + tileSz + gap, row2Top, left + card2x2, row2Top + tileSz)
+        btnDnd.set(left, row2Top + tileSz + gap, left + card2x2, row2Top + row2H)
 
-        val slLeft = left + halfW + gap
-        sliderBright.set(slLeft, row2Top, slLeft + tileSz, row2Top + row2H)
-        sliderVol.set(slLeft + tileSz + gap, row2Top, left + maxGridW, row2Top + row2H)
+        val col3Left = left + card2x2 + gap
+        val col4Left = col3Left + tileSz + gap
+        sliderBright.set(col3Left, row2Top, col3Left + tileSz, row2Top + row2H)
+        sliderVol.set(col4Left, row2Top, left + maxGridW, row2Top + row2H)
 
-        // Ряд 3: 4 нижних iOS-кнопки (Фонарик, Таймер, Калькулятор, Камера)
+        // Ряд 3: 4 круглые кнопки 1x1 на живых Apple CAML (Фонарик, Без звука, Энергосбережение, Spatial Audio)
         val row3Top = row2Top + row2H + gap
         btnTorch.set(left, row3Top, left + tileSz, row3Top + tileSz)
-        btnTimer.set(left + tileSz + gap, row3Top, left + tileSz * 2f + gap, row3Top + tileSz)
-        btnCalc.set(slLeft, row3Top, slLeft + tileSz, row3Top + tileSz)
-        btnCamera.set(slLeft + tileSz + gap, row3Top, left + maxGridW, row3Top + tileSz)
+        btnRinger.set(left + tileSz + gap, row3Top, left + card2x2, row3Top + tileSz)
+        btnLpm.set(col3Left, row3Top, col3Left + tileSz, row3Top + tileSz)
+        btnSpatial.set(col4Left, row3Top, left + maxGridW, row3Top + tileSz)
 
-        contentBounds.set(left - dp(10f), topStart - dp(44f), left + maxGridW + dp(10f), row3Top + tileSz + dp(16f))
+        // Ряд 4: 4 круглые кнопки 1x1 из дампа ControlCenter/Bundles (Будильник/Таймер, Калькулятор, Камера, Повтор экрана)
+        val row4Top = row3Top + tileSz + gap
+        btnTimer.set(left, row4Top, left + tileSz, row4Top + tileSz)
+        btnCalc.set(left + tileSz + gap, row4Top, left + card2x2, row4Top + tileSz)
+        btnCamera.set(col3Left, row4Top, col3Left + tileSz, row4Top + tileSz)
+        btnCast.set(col4Left, row4Top, left + maxGridW, row4Top + tileSz)
+
+        // Раскрытая панель Connectivity (iOS 18) — 2 колонки × 3 ряда крупных кругов с подписями
+        val expW = min(maxGridW, dp(328f))
+        val expH = dp(356f)
+        val expL = (w - expW) * 0.5f
+        val expT = max(topStart + dp(20f), (h - expH) * 0.42f)
+        cardConnExpanded.set(expL, expT, expL + expW, expT + expH)
+        val eBtnDia = dp(60f)
+        val eCol1X = expL + expW * 0.28f
+        val eCol2X = expL + expW * 0.72f
+        val eRow1Y = expT + dp(68f)
+        val eRowStep = dp(104f)
+        fun setExpCircle(dst: RectF, cx: Float, cy: Float) {
+            val r = eBtnDia * 0.5f
+            dst.set(cx - r, cy - r, cx + r, cy + r)
+        }
+        setExpCircle(expBtnAirplane, eCol1X, eRow1Y)
+        setExpCircle(expBtnMobile, eCol2X, eRow1Y)
+        setExpCircle(expBtnWifi, eCol1X, eRow1Y + eRowStep)
+        setExpCircle(expBtnBt, eCol2X, eRow1Y + eRowStep)
+        setExpCircle(expBtnHotspot, eCol1X, eRow1Y + eRowStep * 2f)
+        setExpCircle(expBtnNetSettings, eCol2X, eRow1Y + eRowStep * 2f)
+
+        contentBounds.set(left - dp(10f), topBtnY - dp(8f), left + maxGridW + dp(10f), row4Top + tileSz + dp(16f))
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -346,155 +586,207 @@ class ControlCenterView(context: Context) : View(context) {
         val alphaF = p.coerceIn(0f, 1f)
         if (alphaF <= 0.005f) return
 
+        ensureCamlInstances()
         layoutGrid(w, h)
 
-        // 1. Полупрозрачный тёмный iOS-фон (работает поверх нативного Android 12+ BlurBehind)
-        scrimPaint.color = Color.argb((148f * alphaF).toInt().coerceIn(0, 175), 10, 10, 14)
+        val tileSz = btnRotation.width()
+        val platterRad = tileSz * 0.5f // Точно cornerRadius=7 из 14 в Apple CAML
+
+        // 1. Полупрозрачный тёмный фон iOS 18 поверх нативного Android 12+ blurBehindRadius
+        val expP = spConnExpand.value.coerceIn(0f, 1f)
+        val scrimBase = 114f + expP * 48f
+        scrimPaint.color = Color.argb((scrimBase * alphaF).toInt().coerceIn(0, 195), 10, 10, 16)
         canvas.drawRect(0f, 0f, w, h, scrimPaint)
 
-        // 2. Пружинная трансформация всей сетки Control Center (масштаб + мягкий выезд сверху)
+        // 2. Пружинная анимация сетки Control Center
         val slideY = -(1f - alphaF) * dp(54f) + spDismissY.value
-        val scale = 0.90f + 0.10f * alphaF
-        val save = canvas.save()
-        canvas.translate(0f, slideY)
-        canvas.scale(scale, scale, w * 0.5f, contentBounds.top + dp(40f))
+        val gridFade = (1f - expP * 0.85f).coerceIn(0f, 1f)
+        val scale = (0.91f + 0.09f * alphaF) * (1f - expP * 0.06f)
 
-        val a = (alphaF * 255f).toInt().coerceIn(0, 255)
-        val cardRad = dp(26f)
+        if (gridFade > 0.02f) {
+            val save = canvas.save()
+            canvas.translate(0f, slideY)
+            canvas.scale(scale, scale, w * 0.5f, contentBounds.top + dp(40f))
 
-        // Верхняя минималистичная строка статуса iOS (время + заряд + кнопка настроек)
-        drawHeaderBar(canvas, a)
+            val a = (alphaF * gridFade * 255f).toInt().coerceIn(0, 255)
 
-        // Левый блок 2x2: Connectivity (Авиа, Мобильные данные, Wi-Fi, Bluetooth)
-        drawGlassCard(canvas, cardConn, cardRad, a, pressed = false)
-        drawCircleToggle(canvas, btnAirplane, state.airplaneOn, ColorOSAssets.COLOR_TIMER_ORANGE, a, pressedTile == TILE_AIRPLANE) { cx, cy, r, col ->
-            drawAirplaneGlyph(canvas, cx, cy, r, col, a)
+            // Верхняя строка iOS 18 ("+", статус-индикаторы, кнопка питания)
+            drawHeaderBar(canvas, a)
+
+            // ── Ряд 1: Connectivity 2x2 + Now Playing 2x2 ──
+            drawConnectivityCard(canvas, cardConn, platterRad, a)
+            drawMediaCard(canvas, cardMedia, platterRad, a)
+
+            // ── Ряд 2: Rotation Lock + StyleMode.ca (Dark Mode) + Focus Pill + Sliders ──
+            drawCircleTile(
+                canvas, btnRotation,
+                active = state.rotationLocked,
+                activeBg = Color.WHITE,
+                activeIconCol = APPLE_RED,
+                alpha = a,
+                pressed = pressedTile == TILE_ROTATION
+            ) { cx, cy, r, col -> drawRotationLockGlyph(canvas, cx, cy, r, col, a) }
+
+            drawStyleModeTile(canvas, btnDarkMode, a)
+
+            drawFocusPill(canvas, btnDnd, platterRad, a)
+
+            drawAppleSlider(canvas, sliderBright, platterRad, state.brightness, isBrightness = true, over = spBrightOver.value, alpha = a)
+            drawAppleSlider(canvas, sliderVol, platterRad, state.volume, isBrightness = false, over = spVolOver.value, alpha = a)
+
+            // ── Ряд 3: 4 круглые кнопки на реальных Apple .ca пакетах ──
+            drawFlashlightTile(canvas, btnTorch, a)
+            drawRingerTile(canvas, btnRinger, a)
+            drawLpmTile(canvas, btnLpm, a)
+            drawSpatialAudioTile(canvas, btnSpatial, a)
+
+            // ── Ряд 4: 4 круглые кнопки из Apple ControlCenter/Bundles ──
+            drawCircleTile(
+                canvas, btnTimer,
+                active = false, activeBg = Color.WHITE, activeIconCol = Color.WHITE,
+                alpha = a, pressed = pressedTile == TILE_TIMER
+            ) { cx, cy, r, col -> drawTimerGlyph(canvas, cx, cy, r, col, a) }
+
+            drawCircleTile(
+                canvas, btnCalc,
+                active = false, activeBg = Color.WHITE, activeIconCol = Color.WHITE,
+                alpha = a, pressed = pressedTile == TILE_CALC
+            ) { cx, cy, r, col -> drawCalculatorGlyph(canvas, cx, cy, r, col, a) }
+
+            drawCircleTile(
+                canvas, btnCamera,
+                active = false, activeBg = Color.WHITE, activeIconCol = Color.WHITE,
+                alpha = a, pressed = pressedTile == TILE_CAMERA
+            ) { cx, cy, r, col -> drawCameraGlyph(canvas, cx, cy, r, col, a) }
+
+            drawCircleTile(
+                canvas, btnCast,
+                active = false, activeBg = Color.WHITE, activeIconCol = Color.WHITE,
+                alpha = a, pressed = pressedTile == TILE_CAST
+            ) { cx, cy, r, col -> drawScreenMirrorGlyph(canvas, cx, cy, r, col, a) }
+
+            // Правый вертикальный индикатор страниц iOS 18 Control Center
+            drawRightPageRail(canvas, w, cardConn.top + dp(34f), a)
+
+            canvas.restoreToCount(save)
         }
-        drawCircleToggle(canvas, btnMobile, state.mobileDataOn, ColorOSAssets.COLOR_SUPERVOOC, a, pressedTile == TILE_MOBILE) { cx, cy, r, col ->
-            drawAntennaGlyph(canvas, cx, cy, r, col, a)
-        }
-        drawCircleToggle(canvas, btnWifi, state.wifiOn, ColorOSAssets.COLOR_BT_BLUE, a, pressedTile == TILE_WIFI) { cx, cy, r, col ->
-            drawWifiGlyph(canvas, cx, cy, r, col, a)
-        }
-        drawCircleToggle(canvas, btnBt, state.bluetoothOn, ColorOSAssets.COLOR_BT_BLUE, a, pressedTile == TILE_BT) { cx, cy, r, col ->
-            drawBtGlyph(canvas, cx, cy, r, col, a)
+
+        // 3. Раскрытая панель Connectivity 2x2 (iOS 18 spring overlay)
+        if (expP > 0.02f) {
+            drawExpandedConnectivityOverlay(canvas, expP * alphaF)
         }
 
-        // Правый блок 2x2: Now Playing Media Card
-        drawMediaCard(canvas, cardMedia, cardRad, a)
-
-        // Средний левый блок: Блокировка поворота + Фокус (Не беспокоить) + Звук/Без звука
-        drawSquircleToggle(
-            canvas, btnRotation, dp(24f),
-            active = state.rotationLocked,
-            activeBg = Color.WHITE,
-            activeIconCol = ColorOSAssets.COLOR_CALL_RED,
-            alpha = a,
-            pressed = pressedTile == TILE_ROTATION
-        ) { cx, cy, r, col -> drawRotationLockGlyph(canvas, cx, cy, r, col, a) }
-
-        drawSquircleToggle(
-            canvas, btnDnd, dp(24f),
-            active = state.dndOn,
-            activeBg = Color.WHITE,
-            activeIconCol = 0xFF5E5CE6.toInt(),
-            alpha = a,
-            pressed = pressedTile == TILE_DND
-        ) { cx, cy, r, col -> drawMoonGlyph(canvas, cx, cy, r, col, a) }
-
-        drawRingerWidePill(canvas, btnRinger, dp(24f), a)
-
-        // Средний правый блок: 2 культовых вертикальных iOS-слайдера (Яркость и Громкость)
-        drawVerticalPillSlider(canvas, sliderBright, dp(26f), state.brightness, isBrightness = true, alpha = a)
-        drawVerticalPillSlider(canvas, sliderVol, dp(26f), state.volume, isBrightness = false, alpha = a)
-
-        // Нижний ряд: 4 быстрых действия (Фонарик, Таймер, Калькулятор, Камера)
-        drawSquircleToggle(
-            canvas, btnTorch, dp(24f),
-            active = state.torchOn,
-            activeBg = Color.WHITE,
-            activeIconCol = ColorOSAssets.COLOR_BT_BLUE,
-            alpha = a,
-            pressed = pressedTile == TILE_TORCH
-        ) { cx, cy, r, col -> drawFlashlightGlyph(canvas, cx, cy, r, col, a) }
-
-        drawSquircleToggle(
-            canvas, btnTimer, dp(24f),
-            active = false,
-            activeBg = Color.WHITE,
-            activeIconCol = Color.WHITE,
-            alpha = a,
-            pressed = pressedTile == TILE_TIMER
-        ) { cx, cy, r, col -> drawClockGlyph(canvas, cx, cy, r, col, a) }
-
-        drawSquircleToggle(
-            canvas, btnCalc, dp(24f),
-            active = false,
-            activeBg = Color.WHITE,
-            activeIconCol = Color.WHITE,
-            alpha = a,
-            pressed = pressedTile == TILE_CALC
-        ) { cx, cy, r, col -> drawCalculatorGlyph(canvas, cx, cy, r, col, a) }
-
-        drawSquircleToggle(
-            canvas, btnCamera, dp(24f),
-            active = false,
-            activeBg = Color.WHITE,
-            activeIconCol = Color.WHITE,
-            alpha = a,
-            pressed = pressedTile == TILE_CAMERA
-        ) { cx, cy, r, col -> drawCameraGlyph(canvas, cx, cy, r, col, a) }
-
-        canvas.restoreToCount(save)
-
-        // Нижняя полоска-индикатор свайпа вверх (iOS Home Indicator)
+        // 4. Нижняя полоска-индикатор свайпа вверх (iOS Home Bar из ControlCenter-PressToExpand~iphone.ca)
         val indW = dp(134f)
         val indH = dp(5f)
         val indY = h - dp(16f)
-        fillPaint.color = Color.argb((125f * alphaF).toInt().coerceIn(0, 255), 255, 255, 255)
+        fillPaint.color = Color.argb((150f * alphaF).toInt().coerceIn(0, 255), 255, 255, 255)
         tmpRect.set((w - indW) * 0.5f, indY, (w + indW) * 0.5f, indY + indH)
         canvas.drawRoundRect(tmpRect, indH * 0.5f, indH * 0.5f, fillPaint)
     }
 
-    private fun drawHeaderBar(canvas: Canvas, alpha: Int) {
-        val left = cardConn.left + dp(6f)
-        val cy = btnSettings.centerY()
+    // ── Верхняя панель iOS 18 Control Center ─────────────────────────────────
 
+    private fun drawHeaderBar(canvas: Canvas, alpha: Int) {
+        val cy = btnTopAdd.centerY()
+
+        // Кнопка "+" слева (открывает настройки)
+        val addSc = if (pressedTile == TILE_ADD_SETTINGS) 0.90f else 1f
+        val s1 = if (addSc != 1f) canvas.save().also { canvas.scale(addSc, addSc, btnTopAdd.centerX(), cy) } else -1
+        drawPlatterCircle(canvas, btnTopAdd.centerX(), cy, dp(16f), alpha, pressedTile == TILE_ADD_SETTINGS)
+        strokePaint.color = Color.WHITE
+        strokePaint.alpha = alpha
+        strokePaint.strokeWidth = dp(2.0f)
+        val pr = dp(6.2f)
+        canvas.drawLine(btnTopAdd.centerX() - pr, cy, btnTopAdd.centerX() + pr, cy, strokePaint)
+        canvas.drawLine(btnTopAdd.centerX(), cy - pr, btnTopAdd.centerX(), cy + pr, strokePaint)
+        if (s1 != -1) canvas.restoreToCount(s1)
+
+        // Время рядом с "+"
         titlePaint.color = Color.WHITE
         titlePaint.alpha = alpha
         titlePaint.textSize = dp(15f)
         titlePaint.textAlign = Paint.Align.LEFT
-        canvas.drawText(timeFmt.format(Date()), left, cy + dp(5.5f), titlePaint)
+        canvas.drawText(timeFmt.format(Date()), btnTopAdd.right + dp(12f), cy + dp(5.5f), titlePaint)
 
-        // Заряд батареи рядом с кнопкой настроек
+        // Заряд батареи слева от кнопки питания
         val batW = dp(24f)
         val batH = dp(11.5f)
-        val batX = btnSettings.left - dp(12f) - batW
+        val batX = btnTopPower.left - dp(12f) - batW
         drawMiniBattery(canvas, batX, cy - batH * 0.5f, batW, batH, state.batteryPct, state.charging, alpha)
 
-        subPaint.color = Color.argb((alpha * 0.85f).toInt(), 255, 255, 255)
+        subPaint.color = Color.argb((alpha * 0.88f).toInt(), 255, 255, 255)
         subPaint.textSize = dp(12.5f)
         subPaint.textAlign = Paint.Align.RIGHT
         canvas.drawText("${state.batteryPct}%", batX - dp(6f), cy + dp(4.5f), subPaint)
         subPaint.textAlign = Paint.Align.LEFT
 
-        // Круглая кнопка настроек справа сверху
-        fillPaint.color = Color.argb(((if (pressedTile == TILE_SETTINGS) 95 else 54) * alpha / 255f).toInt(), 255, 255, 255)
-        canvas.drawCircle(btnSettings.centerX(), btnSettings.centerY(), dp(15f), fillPaint)
-        drawGearGlyph(canvas, btnSettings.centerX(), btnSettings.centerY(), dp(7.5f), Color.WHITE, alpha)
+        // Кнопка питания справа (как в iOS 18 Control Center)
+        val pwrSc = if (pressedTile == TILE_POWER) 0.90f else 1f
+        val s2 = if (pwrSc != 1f) canvas.save().also { canvas.scale(pwrSc, pwrSc, btnTopPower.centerX(), cy) } else -1
+        drawPlatterCircle(canvas, btnTopPower.centerX(), cy, dp(16f), alpha, pressedTile == TILE_POWER)
+        drawPowerGlyph(canvas, btnTopPower.centerX(), cy, dp(6.8f), Color.WHITE, alpha)
+        if (s2 != -1) canvas.restoreToCount(s2)
     }
 
-    private fun drawGlassCard(canvas: Canvas, r: RectF, rad: Float, alpha: Int, pressed: Boolean) {
-        val sc = if (pressed) 0.96f else 1f
+    // ── Apple iOS 18 Platter primitives (plusD 0.4 black + subtle rim) ───────
+
+    private fun drawAppleSquirclePlatter(canvas: Canvas, r: RectF, rad: Float, alpha: Int, pressed: Boolean) {
+        val sc = if (pressed) 0.965f else 1f
         val save = if (pressed) canvas.save().also { canvas.scale(sc, sc, r.centerX(), r.centerY()) } else -1
-        fillPaint.color = Color.argb(((if (pressed) 212 else 188) * alpha / 255f).toInt().coerceIn(0, 255), 32, 32, 36)
-        canvas.drawRoundRect(r, rad, rad, fillPaint)
-        rimPaint.color = Color.argb((38 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
-        canvas.drawRoundRect(r, rad, rad, rimPaint)
+        TapasDeviceProfile.buildIosSquirclePath(squirclePath, r.left, r.top, r.right, r.bottom, rad)
+        fillPaint.color = Color.argb(((if (pressed) 182 else 150) * alpha / 255f).toInt().coerceIn(0, 255), 18, 18, 24)
+        canvas.drawPath(squirclePath, fillPaint)
+        rimPaint.color = Color.argb((34 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+        canvas.drawPath(squirclePath, rimPaint)
         if (save != -1) canvas.restoreToCount(save)
     }
 
-    private fun drawCircleToggle(
+    private fun drawPlatterCircle(canvas: Canvas, cx: Float, cy: Float, rad: Float, alpha: Int, pressed: Boolean) {
+        fillPaint.color = Color.argb(((if (pressed) 185 else 150) * alpha / 255f).toInt().coerceIn(0, 255), 18, 18, 24)
+        canvas.drawCircle(cx, cy, rad, fillPaint)
+        rimPaint.color = Color.argb((34 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+        canvas.drawCircle(cx, cy, rad, rimPaint)
+    }
+
+    // ── Connectivity 2x2 (1:1 из ControlCenter-PressToExpand~iphone.ca) ──────
+
+    private fun drawConnectivityCard(canvas: Canvas, r: RectF, rad: Float, alpha: Int) {
+        drawAppleSquirclePlatter(canvas, r, rad, alpha, pressed = false)
+
+        // Top-Left (oval1): Airplane
+        drawConnectivityCircle(canvas, btnAirplane, state.airplaneOn, APPLE_ORANGE, alpha, pressedTile == TILE_AIRPLANE) { cx, cy, gr, col ->
+            drawAirplaneGlyph(canvas, cx, cy, gr, col, alpha)
+        }
+        // Top-Right (oval2): Cellular / Mobile Data (Apple green 0.1882 0.8196 0.3451)
+        drawConnectivityCircle(canvas, btnMobile, state.mobileDataOn, APPLE_GREEN, alpha, pressedTile == TILE_MOBILE) { cx, cy, gr, col ->
+            drawAntennaGlyph(canvas, cx, cy, gr, col, alpha)
+        }
+        // Bottom-Left (oval3): Wi-Fi (Apple blue 0.03922 0.5176 1)
+        drawConnectivityCircle(canvas, btnWifi, state.wifiOn, APPLE_BLUE, alpha, pressedTile == TILE_WIFI) { cx, cy, gr, col ->
+            drawWifiGlyph(canvas, cx, cy, gr, col, alpha)
+        }
+
+        // Bottom-Right: iOS 18 2x2 мини-кластер (oval4=green, oval5=blue, oval7/oval6=white 0.2)
+        val cSc = if (pressedTile == TILE_CONN_CLUSTER) 0.90f else 1f
+        val save = if (cSc != 1f) canvas.save().also { canvas.scale(cSc, cSc, btnConnCluster.centerX(), btnConnCluster.centerY()) } else -1
+
+        drawMiniClusterDot(canvas, miniHotspot, state.hotspotOn, APPLE_GREEN, alpha) { cx, cy, gr ->
+            drawHotspotMiniGlyph(canvas, cx, cy, gr, Color.WHITE, alpha)
+        }
+        drawMiniClusterDot(canvas, miniBt, state.bluetoothOn, APPLE_BLUE, alpha) { cx, cy, gr ->
+            drawBtGlyph(canvas, cx, cy, gr * 0.92f, Color.WHITE, alpha)
+        }
+        drawMiniClusterDot(canvas, miniAirDrop, false, APPLE_BLUE, alpha) { cx, cy, gr ->
+            drawAirDropMiniGlyph(canvas, cx, cy, gr, Color.WHITE, alpha)
+        }
+        drawMiniClusterDot(canvas, miniVpn, false, APPLE_BLUE, alpha) { cx, cy, gr ->
+            drawDotsMiniGlyph(canvas, cx, cy, gr, Color.WHITE, alpha)
+        }
+        if (save != -1) canvas.restoreToCount(save)
+    }
+
+    private fun drawConnectivityCircle(
         canvas: Canvas,
         r: RectF,
         active: Boolean,
@@ -505,102 +797,101 @@ class ControlCenterView(context: Context) : View(context) {
     ) {
         val cx = r.centerX()
         val cy = r.centerY()
-        val rad = min(r.width(), r.height()) * 0.5f * (if (pressed) 0.92f else 1f)
+        val rad = min(r.width(), r.height()) * 0.5f * (if (pressed) 0.91f else 1f)
         if (active) {
             fillPaint.color = activeColor
             fillPaint.alpha = alpha
         } else {
-            fillPaint.color = Color.argb((52 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+            // Точно white opacity 0.2 из ControlCenter-PressToExpand~iphone.ca
+            fillPaint.color = Color.argb((54 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
         }
         canvas.drawCircle(cx, cy, rad, fillPaint)
         drawGlyph(cx, cy, rad * 0.48f, Color.WHITE)
     }
 
-    private fun drawSquircleToggle(
+    private fun drawMiniClusterDot(
         canvas: Canvas,
         r: RectF,
-        rad: Float,
         active: Boolean,
-        activeBg: Int,
-        activeIconCol: Int,
+        activeColor: Int,
+        alpha: Int,
+        drawMiniGlyph: (Float, Float, Float) -> Unit
+    ) {
+        val cx = r.centerX()
+        val cy = r.centerY()
+        val rad = min(r.width(), r.height()) * 0.5f
+        if (active) {
+            fillPaint.color = activeColor
+            fillPaint.alpha = alpha
+        } else {
+            fillPaint.color = Color.argb((54 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+        }
+        canvas.drawCircle(cx, cy, rad, fillPaint)
+        drawMiniGlyph(cx, cy, rad * 0.56f)
+    }
+
+    private fun drawExpandedConnectivityOverlay(canvas: Canvas, progress: Float) {
+        val a = (progress * 255f).toInt().coerceIn(0, 255)
+        val sc = 0.86f + 0.14f * progress
+        val save = canvas.save()
+        canvas.scale(sc, sc, cardConnExpanded.centerX(), cardConnExpanded.centerY())
+
+        drawAppleSquirclePlatter(canvas, cardConnExpanded, dp(36f), a, pressed = false)
+
+        drawExpandedConnItem(canvas, expBtnAirplane, "Авиарежим", if (state.airplaneOn) "Вкл." else "Выкл.", state.airplaneOn, APPLE_ORANGE, a, pressedTile == EXP_AIRPLANE) { cx, cy, r, col ->
+            drawAirplaneGlyph(canvas, cx, cy, r, col, a)
+        }
+        drawExpandedConnItem(canvas, expBtnMobile, "Сотовая связь", if (state.mobileDataOn) "Вкл." else "Выкл.", state.mobileDataOn, APPLE_GREEN, a, pressedTile == EXP_MOBILE) { cx, cy, r, col ->
+            drawAntennaGlyph(canvas, cx, cy, r, col, a)
+        }
+        drawExpandedConnItem(canvas, expBtnWifi, "Wi-Fi", if (state.wifiOn) "Вкл." else "Выкл.", state.wifiOn, APPLE_BLUE, a, pressedTile == EXP_WIFI) { cx, cy, r, col ->
+            drawWifiGlyph(canvas, cx, cy, r, col, a)
+        }
+        drawExpandedConnItem(canvas, expBtnBt, "Bluetooth", if (state.bluetoothOn) "Вкл." else "Выкл.", state.bluetoothOn, APPLE_BLUE, a, pressedTile == EXP_BT) { cx, cy, r, col ->
+            drawBtGlyph(canvas, cx, cy, r, col, a)
+        }
+        drawExpandedConnItem(canvas, expBtnHotspot, "Режим модема", if (state.hotspotOn) "Вкл." else "Выкл.", state.hotspotOn, APPLE_GREEN, a, pressedTile == EXP_HOTSPOT) { cx, cy, r, col ->
+            drawHotspotMiniGlyph(canvas, cx, cy, r, col, a)
+        }
+        drawExpandedConnItem(canvas, expBtnNetSettings, "Настройки", "Сеть", false, APPLE_BLUE, a, pressedTile == EXP_NET_SETTINGS) { cx, cy, r, col ->
+            drawGearGlyph(canvas, cx, cy, r, col, a)
+        }
+
+        canvas.restoreToCount(save)
+    }
+
+    private fun drawExpandedConnItem(
+        canvas: Canvas,
+        r: RectF,
+        label: String,
+        sub: String,
+        active: Boolean,
+        activeColor: Int,
         alpha: Int,
         pressed: Boolean,
         drawGlyph: (Float, Float, Float, Int) -> Unit
     ) {
-        val sc = if (pressed) 0.93f else 1f
-        val save = if (pressed) canvas.save().also { canvas.scale(sc, sc, r.centerX(), r.centerY()) } else -1
-        if (active) {
-            fillPaint.color = activeBg
-            fillPaint.alpha = (alpha * 0.96f).toInt().coerceIn(0, 255)
-            canvas.drawRoundRect(r, rad, rad, fillPaint)
-        } else {
-            fillPaint.color = Color.argb((188 * alpha / 255f).toInt().coerceIn(0, 255), 32, 32, 36)
-            canvas.drawRoundRect(r, rad, rad, fillPaint)
-            rimPaint.color = Color.argb((38 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
-            canvas.drawRoundRect(r, rad, rad, rimPaint)
-        }
-        val iconCol = if (active) activeIconCol else Color.WHITE
-        drawGlyph(r.centerX(), r.centerY(), min(r.width(), r.height()) * 0.23f, iconCol)
-        if (save != -1) canvas.restoreToCount(save)
-    }
-
-    private fun drawRingerWidePill(canvas: Canvas, r: RectF, rad: Float, alpha: Int) {
-        val isSilent = (state.ringerMode == 0)
-        val isVibrate = (state.ringerMode == 1)
-        val pressed = (pressedTile == TILE_RINGER)
-        val sc = if (pressed) 0.96f else 1f
-        val save = if (pressed) canvas.save().also { canvas.scale(sc, sc, r.centerX(), r.centerY()) } else -1
-
-        if (isSilent) {
-            fillPaint.color = Color.argb((235 * alpha / 255f).toInt(), 255, 255, 255)
-            canvas.drawRoundRect(r, rad, rad, fillPaint)
-        } else {
-            fillPaint.color = Color.argb((188 * alpha / 255f).toInt(), 32, 32, 36)
-            canvas.drawRoundRect(r, rad, rad, fillPaint)
-            rimPaint.color = Color.argb((38 * alpha / 255f).toInt(), 255, 255, 255)
-            canvas.drawRoundRect(r, rad, rad, rimPaint)
-        }
-
-        val iconR = dp(18f)
-        val iconCx = r.left + dp(14f) + iconR
-        val cy = r.centerY()
-        fillPaint.color = when {
-            isSilent -> ColorOSAssets.COLOR_CALL_RED
-            isVibrate -> ColorOSAssets.COLOR_TIMER_ORANGE
-            else -> Color.argb((50 * alpha / 255f).toInt(), 255, 255, 255)
-        }
-        if (isSilent || isVibrate) fillPaint.alpha = alpha
-        canvas.drawCircle(iconCx, cy, iconR, fillPaint)
-        drawBellGlyph(canvas, iconCx, cy, dp(8.5f), isSilent, Color.WHITE, alpha)
-
-        val tx = iconCx + iconR + dp(10f)
-        val maxW = (r.right - dp(12f) - tx).coerceAtLeast(dp(24f))
-        titlePaint.color = if (isSilent) Color.parseColor("#1C1C1E") else Color.WHITE
+        drawConnectivityCircle(canvas, r, active, activeColor, alpha, pressed, drawGlyph)
+        titlePaint.color = Color.WHITE
         titlePaint.alpha = alpha
-        titlePaint.textSize = dp(13.5f)
-        val titleStr = when {
-            isSilent -> "Без звука"
-            isVibrate -> "Вибрация"
-            else -> "Звук"
-        }
-        val tShown = TextUtils.ellipsize(titleStr, titlePaint, maxW, TextUtils.TruncateAt.END)
-        canvas.drawText(tShown, 0, tShown.length, tx, cy - dp(1.5f), titlePaint)
-
-        subPaint.color = if (isSilent) ColorOSAssets.COLOR_CALL_RED else ColorOSAssets.COLOR_TEXT_SECONDARY
-        subPaint.alpha = alpha
-        subPaint.textSize = dp(11.5f)
-        val subStr = if (isSilent) "Вкл." else if (isVibrate) "Вибро" else "Обычный"
-        val sShown = TextUtils.ellipsize(subStr, subPaint, maxW, TextUtils.TruncateAt.END)
-        canvas.drawText(sShown, 0, sShown.length, tx, cy + dp(13.5f), subPaint)
-
-        if (save != -1) canvas.restoreToCount(save)
+        titlePaint.textSize = dp(12.5f)
+        titlePaint.textAlign = Paint.Align.CENTER
+        canvas.drawText(label, r.centerX(), r.bottom + dp(16f), titlePaint)
+        subPaint.color = Color.argb((alpha * 0.72f).toInt(), 255, 255, 255)
+        subPaint.textSize = dp(11f)
+        subPaint.textAlign = Paint.Align.CENTER
+        canvas.drawText(sub, r.centerX(), r.bottom + dp(30f), subPaint)
+        titlePaint.textAlign = Paint.Align.LEFT
+        subPaint.textAlign = Paint.Align.LEFT
     }
+
+    // ── Now Playing 2x2 с нативным Apple AirPlay-D73.ca ──────────────────────
 
     private fun drawMediaCard(canvas: Canvas, r: RectF, rad: Float, alpha: Int) {
-        drawGlassCard(canvas, r, rad, alpha, pressed = (pressedTile == TILE_MEDIA_CARD))
+        drawAppleSquirclePlatter(canvas, r, rad, alpha, pressed = (pressedTile == TILE_MEDIA_CARD))
 
         val pad = dp(14f)
-        val artSz = dp(42f)
+        val artSz = dp(44f)
         val artL = r.left + pad
         val artT = r.top + pad
         tmpRect.set(artL, artT, artL + artSz, artT + artSz)
@@ -624,12 +915,25 @@ class ControlCenterView(context: Context) : View(context) {
             canvas.drawRoundRect(tmpRect, dp(10f), dp(10f), artPaint)
             artPaint.shader = null
         } else {
-            fillPaint.color = Color.argb((42 * alpha / 255f).toInt(), 255, 255, 255)
+            fillPaint.color = Color.argb((44 * alpha / 255f).toInt(), 255, 255, 255)
             canvas.drawRoundRect(tmpRect, dp(10f), dp(10f), fillPaint)
-            drawNoteGlyph(canvas, artL + artSz * 0.5f, artT + artSz * 0.5f, dp(9f), Color.WHITE, (alpha * 0.7f).toInt())
+            drawNoteGlyph(canvas, artL + artSz * 0.5f, artT + artSz * 0.5f, dp(9.5f), Color.WHITE, (alpha * 0.72f).toInt())
         }
 
-        // Текст трека и исполнителя
+        // Кнопка AirPlay справа сверху (оригинальный Apple AirPlay-D73.ca)
+        val apCx = btnMediaAirplay.centerX()
+        val apCy = btnMediaAirplay.centerY()
+        fillPaint.color = Color.argb(((if (pressedTile == TILE_MEDIA_AIRPLAY) 95 else 46) * alpha / 255f).toInt(), 255, 255, 255)
+        canvas.drawCircle(apCx, apCy, dp(14f), fillPaint)
+        val apCaml = airplayCaml
+        if (apCaml != null) {
+            camlRect.set(apCx - dp(8.5f), apCy - dp(8.5f), apCx + dp(8.5f), apCy + dp(8.5f))
+            apCaml.draw(canvas, camlRect, alpha / 255f)
+        } else {
+            drawAirDropMiniGlyph(canvas, apCx, apCy, dp(7f), Color.WHITE, alpha)
+        }
+
+        // Трек и исполнитель
         val textY = artT + artSz + dp(20f)
         val maxW = (r.width() - pad * 2f).coerceAtLeast(dp(40f))
         val titleStr = state.mediaTitle.ifBlank { "Медиа" }
@@ -642,66 +946,331 @@ class ControlCenterView(context: Context) : View(context) {
         val tShown = TextUtils.ellipsize(titleStr, titlePaint, maxW, TextUtils.TruncateAt.END)
         canvas.drawText(tShown, 0, tShown.length, r.left + pad, textY, titlePaint)
 
-        subPaint.color = ColorOSAssets.COLOR_TEXT_SECONDARY
-        subPaint.alpha = alpha
+        subPaint.color = Color.argb((alpha * 0.68f).toInt(), 255, 255, 255)
         subPaint.textSize = dp(12.5f)
         val sShown = TextUtils.ellipsize(artistStr, subPaint, maxW, TextUtils.TruncateAt.END)
         canvas.drawText(sShown, 0, sShown.length, r.left + pad, textY + dp(17f), subPaint)
 
-        // SF Symbols кнопки управления: backward / play-pause / forward
+        // SF Symbols транспорт
         drawSkipGlyph(canvas, btnMediaPrev.centerX(), btnMediaPrev.centerY(), next = false, alpha = alpha, pressed = (pressedTile == TILE_MEDIA_PREV))
         drawPlayPauseGlyph(canvas, btnMediaPlay.centerX(), btnMediaPlay.centerY(), playing = state.mediaPlaying, alpha = alpha, pressed = (pressedTile == TILE_MEDIA_PLAY))
         drawSkipGlyph(canvas, btnMediaNext.centerX(), btnMediaNext.centerY(), next = true, alpha = alpha, pressed = (pressedTile == TILE_MEDIA_NEXT))
     }
 
-    private fun drawVerticalPillSlider(
+    // ── Круглые 1x1 iOS 18 кнопки (cornerRadius = tileSz/2 из Apple CAML) ────
+
+    private fun drawCircleTile(
+        canvas: Canvas,
+        r: RectF,
+        active: Boolean,
+        activeBg: Int,
+        activeIconCol: Int,
+        alpha: Int,
+        pressed: Boolean,
+        drawGlyph: (Float, Float, Float, Int) -> Unit
+    ) {
+        val cx = r.centerX()
+        val cy = r.centerY()
+        val rad = min(r.width(), r.height()) * 0.5f
+        val sc = if (pressed) 0.92f else 1f
+        val save = if (pressed) canvas.save().also { canvas.scale(sc, sc, cx, cy) } else -1
+
+        if (active) {
+            fillPaint.color = activeBg
+            fillPaint.alpha = (alpha * 0.92f).toInt().coerceIn(0, 255)
+            canvas.drawCircle(cx, cy, rad, fillPaint)
+        } else {
+            drawPlatterCircle(canvas, cx, cy, rad, alpha, pressed)
+        }
+        val iconCol = if (active) activeIconCol else Color.WHITE
+        drawGlyph(cx, cy, rad * 0.46f, iconCol)
+        if (save != -1) canvas.restoreToCount(save)
+    }
+
+    /** Dark Mode — 100% нативный Apple AppearanceModule.bundle/StyleMode.ca! */
+    private fun drawStyleModeTile(canvas: Canvas, r: RectF, alpha: Int) {
+        val cx = r.centerX()
+        val cy = r.centerY()
+        val rad = min(r.width(), r.height()) * 0.5f
+        val pressed = (pressedTile == TILE_DARK_MODE)
+        val sc = if (pressed) 0.92f else 1f
+        val save = if (pressed) canvas.save().also { canvas.scale(sc, sc, cx, cy) } else -1
+
+        // В StyleMode.ca состояние "light" рисует чёрный глиф (для светлой кнопки), "dark" — белый глиф (для тёмной кнопки)
+        if (!state.darkModeOn) {
+            fillPaint.color = Color.WHITE
+            fillPaint.alpha = (alpha * 0.92f).toInt().coerceIn(0, 255)
+            canvas.drawCircle(cx, cy, rad, fillPaint)
+        } else {
+            drawPlatterCircle(canvas, cx, cy, rad, alpha, pressed)
+        }
+
+        val sm = styleModeCaml
+        if (sm != null) {
+            val sz = rad * 1.18f
+            camlRect.set(cx - sz, cy - sz, cx + sz, cy + sz)
+            sm.draw(canvas, camlRect, alpha / 255f)
+        } else {
+            drawMoonGlyph(canvas, cx, cy, rad * 0.44f, if (state.darkModeOn) Color.WHITE else Color.BLACK, alpha)
+        }
+        if (save != -1) canvas.restoreToCount(save)
+    }
+
+    /** Flashlight — 100% нативный Apple Flashlight-Leading-D83.ca! */
+    private fun drawFlashlightTile(canvas: Canvas, r: RectF, alpha: Int) {
+        val cx = r.centerX()
+        val cy = r.centerY()
+        val rad = min(r.width(), r.height()) * 0.5f
+        val pressed = (pressedTile == TILE_TORCH)
+        val sc = if (pressed) 0.92f else 1f
+        val save = if (pressed) canvas.save().also { canvas.scale(sc, sc, cx, cy) } else -1
+
+        if (state.torchOn) {
+            fillPaint.color = Color.argb((235 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+            canvas.drawCircle(cx, cy, rad, fillPaint)
+        } else {
+            drawPlatterCircle(canvas, cx, cy, rad, alpha, pressed)
+        }
+
+        val fl = flashlightCaml
+        if (fl != null) {
+            val sz = rad * 0.88f
+            camlRect.set(cx - sz, cy - sz, cx + sz, cy + sz)
+            fl.draw(canvas, camlRect, alpha / 255f)
+        } else {
+            drawFlashlightGlyph(canvas, cx, cy, rad * 0.46f, if (state.torchOn) APPLE_BLUE else Color.WHITE, alpha)
+        }
+        if (save != -1) canvas.restoreToCount(save)
+    }
+
+    /** Silent / Ringer — 100% нативный Apple Ringer-Leading-D83.ca! */
+    private fun drawRingerTile(canvas: Canvas, r: RectF, alpha: Int) {
+        val cx = r.centerX()
+        val cy = r.centerY()
+        val rad = min(r.width(), r.height()) * 0.5f
+        val isSilent = state.ringerMode == 0
+        val pressed = (pressedTile == TILE_RINGER)
+        val sc = if (pressed) 0.92f else 1f
+        val save = if (pressed) canvas.save().also { canvas.scale(sc, sc, cx, cy) } else -1
+
+        if (isSilent) {
+            fillPaint.color = Color.argb((235 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+            canvas.drawCircle(cx, cy, rad, fillPaint)
+        } else {
+            drawPlatterCircle(canvas, cx, cy, rad, alpha, pressed)
+        }
+
+        val rg = ringerCaml
+        if (rg != null) {
+            val sz = rad * 0.88f
+            camlRect.set(cx - sz, cy - sz, cx + sz, cy + sz)
+            rg.draw(canvas, camlRect, alpha / 255f)
+        } else {
+            drawBellGlyph(canvas, cx, cy, rad * 0.42f, isSilent, if (isSilent) APPLE_RED else Color.WHITE, alpha)
+        }
+        if (save != -1) canvas.restoreToCount(save)
+    }
+
+    /** Low Power Mode — 100% нативный Apple lpm-asset-v1.ca! */
+    private fun drawLpmTile(canvas: Canvas, r: RectF, alpha: Int) {
+        val cx = r.centerX()
+        val cy = r.centerY()
+        val rad = min(r.width(), r.height()) * 0.5f
+        val pressed = (pressedTile == TILE_LPM)
+        val sc = if (pressed) 0.92f else 1f
+        val save = if (pressed) canvas.save().also { canvas.scale(sc, sc, cx, cy) } else -1
+
+        if (state.lowPowerOn) {
+            fillPaint.color = Color.argb((235 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+            canvas.drawCircle(cx, cy, rad, fillPaint)
+        } else {
+            drawPlatterCircle(canvas, cx, cy, rad, alpha, pressed)
+        }
+
+        val lpm = lpmCaml
+        if (lpm != null) {
+            val szW = rad * 0.72f
+            val szH = szW * (57f / 87f)
+            camlRect.set(cx - szW, cy - szH, cx + szW, cy + szH)
+            lpm.draw(canvas, camlRect, alpha / 255f)
+        } else {
+            drawMiniBattery(canvas, cx - rad * 0.46f, cy - rad * 0.24f, rad * 0.92f, rad * 0.48f, state.batteryPct, false, alpha)
+        }
+        if (save != -1) canvas.restoreToCount(save)
+    }
+
+    /** Spatial Audio — 100% нативный Apple AudioConferenceControlCenterModule.bundle/SpatialAudio.ca! */
+    private fun drawSpatialAudioTile(canvas: Canvas, r: RectF, alpha: Int) {
+        val cx = r.centerX()
+        val cy = r.centerY()
+        val rad = min(r.width(), r.height()) * 0.5f
+        val pressed = (pressedTile == TILE_SPATIAL)
+        val sc = if (pressed) 0.92f else 1f
+        val save = if (pressed) canvas.save().also { canvas.scale(sc, sc, cx, cy) } else -1
+
+        if (state.mediaPlaying) {
+            fillPaint.color = Color.argb((215 * alpha / 255f).toInt().coerceIn(0, 255), 10, 132, 255)
+            canvas.drawCircle(cx, cy, rad, fillPaint)
+        } else {
+            drawPlatterCircle(canvas, cx, cy, rad, alpha, pressed)
+        }
+
+        val sa = spatialAudioCaml
+        if (sa != null) {
+            val sz = rad * 0.68f
+            camlRect.set(cx - sz, cy - sz, cx + sz, cy + sz)
+            sa.draw(canvas, camlRect, alpha / 255f)
+        } else {
+            drawNoteGlyph(canvas, cx, cy, rad * 0.44f, Color.WHITE, alpha)
+        }
+        if (save != -1) canvas.restoreToCount(save)
+    }
+
+    // ── Focus / Не беспокоить 2x1 капсула (32x14, cornerRadius=7 из Apple CAML) ─
+
+    private fun drawFocusPill(canvas: Canvas, r: RectF, rad: Float, alpha: Int) {
+        val active = state.dndOn
+        val pressed = (pressedTile == TILE_DND)
+        val sc = if (pressed) 0.95f else 1f
+        val save = if (pressed) canvas.save().also { canvas.scale(sc, sc, r.centerX(), r.centerY()) } else -1
+
+        if (active) {
+            fillPaint.color = Color.argb((235 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+            canvas.drawRoundRect(r, rad, rad, fillPaint)
+        } else {
+            fillPaint.color = Color.argb((150 * alpha / 255f).toInt().coerceIn(0, 255), 18, 18, 24)
+            canvas.drawRoundRect(r, rad, rad, fillPaint)
+            rimPaint.color = Color.argb((34 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+            canvas.drawRoundRect(r, rad, rad, rimPaint)
+        }
+
+        val iconR = (r.height() * 0.34f).coerceAtLeast(dp(16f))
+        val iconCx = r.left + r.height() * 0.5f
+        val cy = r.centerY()
+        fillPaint.color = if (active) {
+            Color.argb(alpha, Color.red(APPLE_INDIGO), Color.green(APPLE_INDIGO), Color.blue(APPLE_INDIGO))
+        } else {
+            Color.argb((54 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+        }
+        canvas.drawCircle(iconCx, cy, iconR, fillPaint)
+        drawMoonGlyph(canvas, iconCx, cy, iconR * 0.50f, Color.WHITE, alpha)
+
+        val tx = iconCx + iconR + dp(10f)
+        val maxW = (r.right - dp(14f) - tx).coerceAtLeast(dp(24f))
+        titlePaint.color = if (active) Color.parseColor("#1C1C1E") else Color.WHITE
+        titlePaint.alpha = alpha
+        titlePaint.textSize = dp(13.5f)
+        titlePaint.textAlign = Paint.Align.LEFT
+        val titleStr = if (active) "Не беспокоить" else "Фокусир."
+        val tShown = TextUtils.ellipsize(titleStr, titlePaint, maxW, TextUtils.TruncateAt.END)
+        canvas.drawText(tShown, 0, tShown.length, tx, if (active) cy - dp(1.5f) else cy + dp(4.8f), titlePaint)
+
+        if (active) {
+            subPaint.color = APPLE_INDIGO
+            subPaint.alpha = alpha
+            subPaint.textSize = dp(11.5f)
+            val sShown = TextUtils.ellipsize("Вкл.", subPaint, maxW, TextUtils.TruncateAt.END)
+            canvas.drawText(sShown, 0, sShown.length, tx, cy + dp(13.5f), subPaint)
+        }
+
+        if (save != -1) canvas.restoreToCount(save)
+    }
+
+    // ── Вертикальные капсульные слайдеры (14x32, cornerRadius=7 + точные Apple CAML пути!) ──
+
+    private fun drawAppleSlider(
         canvas: Canvas,
         r: RectF,
         rad: Float,
         value: Float,
         isBrightness: Boolean,
+        over: Float,
         alpha: Int
     ) {
         val v = value.coerceIn(0f, 1f)
         val isActive = (activeSlider == (if (isBrightness) TILE_BRIGHTNESS else TILE_VOLUME))
-        val scX = if (isActive) 1.035f else 1f
-        val save = canvas.save()
-        if (isActive) canvas.scale(scX, 1.015f, r.centerX(), r.centerY())
+        val stretchY = 1f + abs(over) * 0.055f + (if (isActive) 0.015f else 0f)
+        val stretchX = (if (isActive) 1.032f else 1f) - abs(over) * 0.028f
+        val pivotY = if (over > 0f) r.bottom else if (over < 0f) r.top else r.centerY()
 
-        // Скруглённая клип-маска капсулы слайдера
+        val save = canvas.save()
+        if (isActive || abs(over) > 0.002f) {
+            canvas.scale(stretchX, stretchY, r.centerX(), pivotY)
+        }
+
+        // Капсульная клип-маска (cornerRadius = tileSz/2, точно как в Apple CAML)
         clipPath.reset()
         clipPath.addRoundRect(r, rad, rad, Path.Direction.CW)
         canvas.clipPath(clipPath)
 
-        // Тёмная стеклянная подложка
-        fillPaint.color = Color.argb((192 * alpha / 255f).toInt(), 30, 30, 34)
+        // Platter (plusD 0.4)
+        fillPaint.color = Color.argb((154 * alpha / 255f).toInt().coerceIn(0, 255), 18, 18, 24)
         canvas.drawRect(r, fillPaint)
 
-        // Чисто белая заливка уровня снизу вверх (как в iOS 18)
+        // Fill (plusL 0.68 -> светлая полупрозрачная белая заливка снизу вверх)
         val fillTop = r.bottom - r.height() * v
-        if (v > 0.005f) {
-            fillPaint.color = Color.argb((248 * alpha / 255f).toInt(), 255, 255, 255)
+        if (v > 0.004f) {
+            fillPaint.color = Color.argb((232 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
             canvas.drawRect(r.left, fillTop, r.right, r.bottom, fillPaint)
         }
 
-        // Иконка внизу слайдера: автоматически темнеет (#1C1C1E), когда белая полоса её накрывает!
-        val iconCy = r.bottom - dp(24f)
-        val iconCovered = (fillTop < iconCy + dp(6f))
-        val iconCol = if (iconCovered) Color.parseColor("#1C1C1E") else Color.WHITE
+        // Оригинальный векторный CAShapeLayer из ControlCenter-PressToExpand~iphone.ca!
+        val iconCy = r.bottom - r.width() * 0.50f
+        val iconCovered = (fillTop < iconCy + dp(5f))
+        val targetState = if (iconCovered) "dark" else "light"
+        val glyphHalf = r.width() * 0.25f
+
         if (isBrightness) {
-            drawSunGlyph(canvas, r.centerX(), iconCy, dp(9.5f), iconCol, alpha)
+            val bCaml = brightnessCaml
+            if (bCaml != null) {
+                if (bCaml.currentState != targetState) bCaml.setState(targetState, animated = false)
+                camlRect.set(r.centerX() - glyphHalf, iconCy - glyphHalf, r.centerX() + glyphHalf, iconCy + glyphHalf)
+                bCaml.draw(canvas, camlRect, alpha / 255f)
+            } else {
+                drawSunGlyph(canvas, r.centerX(), iconCy, dp(10f), if (iconCovered) Color.parseColor("#1C1C1E") else APPLE_YELLOW, alpha)
+            }
         } else {
-            drawVolumeGlyph(canvas, r.centerX(), iconCy, dp(9.5f), v, iconCol, alpha)
+            val vCaml = volumeCaml
+            if (vCaml != null) {
+                if (vCaml.currentState != targetState) vCaml.setState(targetState, animated = false)
+                val vw = glyphHalf * 1.08f
+                val vh = vw * (5.9033f / 8.6463f)
+                camlRect.set(r.centerX() - vw, iconCy - vh, r.centerX() + vw, iconCy + vh)
+                vCaml.draw(canvas, camlRect, alpha / 255f)
+            } else {
+                drawVolumeGlyph(canvas, r.centerX(), iconCy, dp(10f), v, if (iconCovered) Color.parseColor("#1C1C1E") else APPLE_CYAN, alpha)
+            }
         }
 
         canvas.restoreToCount(save)
 
-        // Тонкий стеклянный контур
-        rimPaint.color = Color.argb((40 * alpha / 255f).toInt(), 255, 255, 255)
+        // Стеклянный hairline контур
+        rimPaint.color = Color.argb((36 * alpha / 255f).toInt().coerceIn(0, 255), 255, 255, 255)
         canvas.drawRoundRect(r, rad, rad, rimPaint)
     }
 
-    // ── SF Symbols векторные глифы ───────────────────────────────────────────
+    /** Вертикальная полоска страниц справа (характерный элемент iOS 18 Control Center). */
+    private fun drawRightPageRail(canvas: Canvas, w: Float, topY: Float, alpha: Int) {
+        val railX = w - dp(10f)
+        val dotR = dp(2.4f)
+        val step = dp(12f)
+        for (i in 0..2) {
+            val aDot = if (i == 0) (210 * alpha / 255f).toInt() else (78 * alpha / 255f).toInt()
+            fillPaint.color = Color.argb(aDot.coerceIn(0, 255), 255, 255, 255)
+            canvas.drawCircle(railX, topY + i * step, if (i == 0) dotR * 1.15f else dotR, fillPaint)
+        }
+    }
+
+    // ── Векторные SF Symbols глифы ───────────────────────────────────────────
+
+    private fun drawPowerGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, alpha: Int) {
+        strokePaint.color = color
+        strokePaint.alpha = alpha
+        strokePaint.strokeWidth = dp(2.0f)
+        tmpRect.set(cx - r, cy - r, cx + r, cy + r)
+        canvas.drawArc(tmpRect, -55f, 290f, false, strokePaint)
+        canvas.drawLine(cx, cy - r * 1.15f, cx, cy - r * 0.15f, strokePaint)
+    }
 
     private fun drawAirplaneGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, alpha: Int) {
         fillPaint.color = color
@@ -737,8 +1306,7 @@ class ControlCenterView(context: Context) : View(context) {
         canvas.drawLine(cx, cy - r * 0.25f, cx, cy + r * 0.85f, strokePaint)
         fillPaint.color = color
         fillPaint.alpha = alpha
-        canvas.drawCircle(cx, cy - r * 0.25f, dp(2.3f), fillPaint)
-
+        canvas.drawCircle(cx, cy - r * 0.25f, dp(2.2f), fillPaint)
         for (k in floatArrayOf(0.55f, 0.92f)) {
             val rad = r * k
             tmpRect.set(cx - rad, cy - r * 0.25f - rad, cx + rad, cy - r * 0.25f + rad)
@@ -765,7 +1333,7 @@ class ControlCenterView(context: Context) : View(context) {
     private fun drawBtGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, alpha: Int) {
         strokePaint.color = color
         strokePaint.alpha = alpha
-        strokePaint.strokeWidth = dp(2.0f)
+        strokePaint.strokeWidth = max(dp(1.3f), r * 0.22f)
         val dx = r * 0.44f
         val dy = r * 0.78f
         canvas.drawLine(cx, cy - dy, cx, cy + dy, strokePaint)
@@ -775,19 +1343,58 @@ class ControlCenterView(context: Context) : View(context) {
         canvas.drawLine(cx + dx, cy + dy * 0.44f, cx - dx, cy - dy * 0.44f, strokePaint)
     }
 
+    private fun drawHotspotMiniGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, alpha: Int) {
+        strokePaint.color = color
+        strokePaint.alpha = alpha
+        strokePaint.strokeWidth = max(dp(1.25f), r * 0.22f)
+        val linkR = r * 0.48f
+        val shift = r * 0.34f
+        canvas.drawCircle(cx - shift, cy, linkR, strokePaint)
+        canvas.drawCircle(cx + shift, cy, linkR, strokePaint)
+    }
+
+    private fun drawAirDropMiniGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, alpha: Int) {
+        strokePaint.color = color
+        strokePaint.alpha = alpha
+        strokePaint.strokeWidth = max(dp(1.2f), r * 0.20f)
+        for (k in floatArrayOf(0.45f, 0.88f)) {
+            val rad = r * k
+            tmpRect.set(cx - rad, cy - rad, cx + rad, cy + rad)
+            canvas.drawArc(tmpRect, 130f, 280f, false, strokePaint)
+        }
+    }
+
+    private fun drawDotsMiniGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, alpha: Int) {
+        fillPaint.color = color
+        fillPaint.alpha = alpha
+        val d = max(dp(1.1f), r * 0.24f)
+        canvas.drawCircle(cx - r * 0.55f, cy, d, fillPaint)
+        canvas.drawCircle(cx, cy, d, fillPaint)
+        canvas.drawCircle(cx + r * 0.55f, cy, d, fillPaint)
+    }
+
     private fun drawRotationLockGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, alpha: Int) {
         strokePaint.color = color
         strokePaint.alpha = alpha
         strokePaint.strokeWidth = dp(2.1f)
         tmpRect.set(cx - r * 0.88f, cy - r * 0.88f, cx + r * 0.88f, cy + r * 0.88f)
         canvas.drawArc(tmpRect, -45f, 295f, false, strokePaint)
-        // Замок внутри
         fillPaint.color = color
         fillPaint.alpha = alpha
         tmpRect.set(cx - r * 0.34f, cy - r * 0.04f, cx + r * 0.34f, cy + r * 0.48f)
         canvas.drawRoundRect(tmpRect, dp(2f), dp(2f), fillPaint)
         tmpRect.set(cx - r * 0.22f, cy - r * 0.42f, cx + r * 0.22f, cy + r * 0.05f)
         canvas.drawArc(tmpRect, 180f, 180f, false, strokePaint)
+    }
+
+    private fun drawScreenMirrorGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, alpha: Int) {
+        strokePaint.color = color
+        strokePaint.alpha = alpha
+        strokePaint.strokeWidth = dp(1.9f)
+        tmpRect.set(cx - r * 0.82f, cy - r * 0.68f, cx + r * 0.32f, cy + r * 0.22f)
+        canvas.drawRoundRect(tmpRect, dp(3f), dp(3f), strokePaint)
+        tmpRect.set(cx - r * 0.32f, cy - r * 0.22f, cx + r * 0.82f, cy + r * 0.68f)
+        canvas.drawRoundRect(tmpRect, dp(3f), dp(3f), strokePaint)
     }
 
     private fun drawMoonGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, alpha: Int) {
@@ -884,7 +1491,7 @@ class ControlCenterView(context: Context) : View(context) {
         canvas.drawPath(glyphPath, fillPaint)
     }
 
-    private fun drawClockGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, alpha: Int) {
+    private fun drawTimerGlyph(canvas: Canvas, cx: Float, cy: Float, r: Float, color: Int, alpha: Int) {
         strokePaint.color = color
         strokePaint.alpha = alpha
         strokePaint.strokeWidth = dp(2.0f)
@@ -928,12 +1535,12 @@ class ControlCenterView(context: Context) : View(context) {
         strokePaint.color = color
         strokePaint.alpha = alpha
         strokePaint.strokeWidth = dp(1.9f)
-        canvas.drawCircle(cx, cy, r * 0.62f, strokePaint)
+        canvas.drawCircle(cx, cy, r * 0.58f, strokePaint)
         for (i in 0 until 6) {
             val ang = i * (Math.PI / 3.0)
             val c = cos(ang).toFloat()
             val s = sin(ang).toFloat()
-            canvas.drawLine(cx + c * r * 0.72f, cy + s * r * 0.72f, cx + c * r * 1.05f, cy + s * r * 1.05f, strokePaint)
+            canvas.drawLine(cx + c * r * 0.68f, cy + s * r * 0.68f, cx + c * r * 1.0f, cy + s * r * 1.0f, strokePaint)
         }
     }
 
@@ -953,17 +1560,17 @@ class ControlCenterView(context: Context) : View(context) {
     private fun drawMiniBattery(canvas: Canvas, x: Float, y: Float, w: Float, h: Float, pct: Int, charging: Boolean, alpha: Int) {
         val nubW = dp(2f)
         val bodyW = w - nubW - dp(1.2f)
-        strokePaint.color = Color.argb((170 * alpha / 255f).toInt(), 255, 255, 255)
+        strokePaint.color = Color.argb((175 * alpha / 255f).toInt(), 255, 255, 255)
         strokePaint.strokeWidth = dp(1.2f)
         tmpRect.set(x, y, x + bodyW, y + h)
         canvas.drawRoundRect(tmpRect, h * 0.28f, h * 0.28f, strokePaint)
-        fillPaint.color = Color.argb((170 * alpha / 255f).toInt(), 255, 255, 255)
+        fillPaint.color = Color.argb((175 * alpha / 255f).toInt(), 255, 255, 255)
         tmpRect.set(x + bodyW + dp(1f), y + h * 0.30f, x + w, y + h * 0.70f)
         canvas.drawRoundRect(tmpRect, dp(1f), dp(1f), fillPaint)
         val inset = dp(1.8f)
         val innerW = (bodyW - inset * 2f).coerceAtLeast(1f)
         val fillW = (innerW * (pct.coerceIn(5, 100) / 100f)).coerceAtLeast(dp(2f))
-        fillPaint.color = if (charging) ColorOSAssets.COLOR_SUPERVOOC else if (pct <= 20) ColorOSAssets.COLOR_CALL_RED else Color.WHITE
+        fillPaint.color = if (charging) APPLE_GREEN else if (state.lowPowerOn) APPLE_YELLOW else if (pct <= 20) APPLE_RED else Color.WHITE
         fillPaint.alpha = alpha
         tmpRect.set(x + inset, y + inset, x + inset + fillW, y + h - inset)
         canvas.drawRoundRect(tmpRect, dp(1.5f), dp(1.5f), fillPaint)
@@ -1025,31 +1632,58 @@ class ControlCenterView(context: Context) : View(context) {
         if (save != -1) canvas.restoreToCount(save)
     }
 
-    private fun hitTestTile(x: Float, y: Float): Int = when {
-        btnAirplane.contains(x, y) -> TILE_AIRPLANE
-        btnMobile.contains(x, y) -> TILE_MOBILE
-        btnWifi.contains(x, y) -> TILE_WIFI
-        btnBt.contains(x, y) -> TILE_BT
-        btnMediaPrev.contains(x, y) -> TILE_MEDIA_PREV
-        btnMediaPlay.contains(x, y) -> TILE_MEDIA_PLAY
-        btnMediaNext.contains(x, y) -> TILE_MEDIA_NEXT
-        cardMedia.contains(x, y) -> TILE_MEDIA_CARD
-        btnRotation.contains(x, y) -> TILE_ROTATION
-        btnDnd.contains(x, y) -> TILE_DND
-        btnRinger.contains(x, y) -> TILE_RINGER
-        sliderBright.contains(x, y) -> TILE_BRIGHTNESS
-        sliderVol.contains(x, y) -> TILE_VOLUME
-        btnTorch.contains(x, y) -> TILE_TORCH
-        btnTimer.contains(x, y) -> TILE_TIMER
-        btnCalc.contains(x, y) -> TILE_CALC
-        btnCamera.contains(x, y) -> TILE_CAMERA
-        btnSettings.contains(x, y) -> TILE_SETTINGS
-        else -> 0
+    // ── Обработка касаний и жестов ───────────────────────────────────────────
+
+    private fun hitTestTile(x: Float, y: Float): Int {
+        if (connExpanded) {
+            return when {
+                expBtnAirplane.contains(x, y) -> EXP_AIRPLANE
+                expBtnMobile.contains(x, y) -> EXP_MOBILE
+                expBtnWifi.contains(x, y) -> EXP_WIFI
+                expBtnBt.contains(x, y) -> EXP_BT
+                expBtnHotspot.contains(x, y) -> EXP_HOTSPOT
+                expBtnNetSettings.contains(x, y) -> EXP_NET_SETTINGS
+                else -> 0
+            }
+        }
+        return when {
+            btnTopAdd.contains(x, y) -> TILE_ADD_SETTINGS
+            btnTopPower.contains(x, y) -> TILE_POWER
+            btnAirplane.contains(x, y) -> TILE_AIRPLANE
+            btnMobile.contains(x, y) -> TILE_MOBILE
+            btnWifi.contains(x, y) -> TILE_WIFI
+            btnConnCluster.contains(x, y) -> TILE_CONN_CLUSTER
+            btnMediaAirplay.contains(x, y) -> TILE_MEDIA_AIRPLAY
+            btnMediaPrev.contains(x, y) -> TILE_MEDIA_PREV
+            btnMediaPlay.contains(x, y) -> TILE_MEDIA_PLAY
+            btnMediaNext.contains(x, y) -> TILE_MEDIA_NEXT
+            cardMedia.contains(x, y) -> TILE_MEDIA_CARD
+            btnRotation.contains(x, y) -> TILE_ROTATION
+            btnDarkMode.contains(x, y) -> TILE_DARK_MODE
+            btnDnd.contains(x, y) -> TILE_DND
+            sliderBright.contains(x, y) -> TILE_BRIGHTNESS
+            sliderVol.contains(x, y) -> TILE_VOLUME
+            btnTorch.contains(x, y) -> TILE_TORCH
+            btnRinger.contains(x, y) -> TILE_RINGER
+            btnLpm.contains(x, y) -> TILE_LPM
+            btnSpatial.contains(x, y) -> TILE_SPATIAL
+            btnTimer.contains(x, y) -> TILE_TIMER
+            btnCalc.contains(x, y) -> TILE_CALC
+            btnCamera.contains(x, y) -> TILE_CAMERA
+            btnCast.contains(x, y) -> TILE_CAST
+            else -> 0
+        }
     }
 
     private fun updateSliderFromY(tile: Int, y: Float) {
         val r = if (tile == TILE_BRIGHTNESS) sliderBright else sliderVol
-        val frac = ((r.bottom - y) / r.height().coerceAtLeast(1f)).coerceIn(0f, 1f)
+        val raw = (r.bottom - y) / r.height().coerceAtLeast(1f)
+        val frac = raw.coerceIn(0f, 1f)
+        val over = when {
+            raw > 1f -> (raw - 1f).coerceAtMost(0.45f)
+            raw < 0f -> raw.coerceAtLeast(-0.45f)
+            else -> 0f
+        }
         if ((frac <= 0.01f || frac >= 0.99f) && !sliderEdgeHapticFired) {
             sliderEdgeHapticFired = true
             taptic.tap()
@@ -1058,11 +1692,14 @@ class ControlCenterView(context: Context) : View(context) {
         }
         if (tile == TILE_BRIGHTNESS) {
             state = state.copy(brightness = frac)
+            spBrightOver.target = over
             onBrightnessChanged?.invoke(frac)
         } else {
             state = state.copy(volume = frac)
+            spVolOver.target = over
             onVolumeChanged?.invoke(frac)
         }
+        driver.wake()
         invalidate()
     }
 
@@ -1086,7 +1723,7 @@ class ControlCenterView(context: Context) : View(context) {
                 activeSlider = 0
                 sliderEdgeHapticFired = false
                 pressedTile = hitTestTile(x, y)
-                if (pressedTile == TILE_BRIGHTNESS || pressedTile == TILE_VOLUME) {
+                if (!connExpanded && (pressedTile == TILE_BRIGHTNESS || pressedTile == TILE_VOLUME)) {
                     activeSlider = pressedTile
                     taptic.tap()
                     updateSliderFromY(activeSlider, y)
@@ -1107,7 +1744,7 @@ class ControlCenterView(context: Context) : View(context) {
                         pressedTile = 0
                         invalidate()
                     }
-                    if (dy < -touchSlop && abs(dy) > abs(dx)) {
+                    if (!connExpanded && dy < -touchSlop && abs(dy) > abs(dx)) {
                         dismissingSwipe = true
                         spDismissY.target = (dy * 0.65f).coerceIn(-dp(180f), 0f)
                         val p = (1f + dy / dp(240f)).coerceIn(0.25f, 1f)
@@ -1122,6 +1759,8 @@ class ControlCenterView(context: Context) : View(context) {
                 activeSlider = 0
                 dismissingSwipe = false
                 spDismissY.target = 0f
+                spBrightOver.target = 0f
+                spVolOver.target = 0f
                 if (openTarget) spOpen.target = 1f
                 driver.wake()
                 invalidate()
@@ -1131,6 +1770,9 @@ class ControlCenterView(context: Context) : View(context) {
                 if (activeSlider != 0) {
                     activeSlider = 0
                     pressedTile = 0
+                    spBrightOver.target = 0f
+                    spVolOver.target = 0f
+                    driver.wake()
                     invalidate()
                     return true
                 }
@@ -1153,6 +1795,14 @@ class ControlCenterView(context: Context) : View(context) {
                 }
 
                 if (abs(dx) <= touchSlop && abs(dy) <= touchSlop) {
+                    if (connExpanded) {
+                        if (hit == 0 && !cardConnExpanded.contains(x, y)) {
+                            setConnectivityExpanded(false)
+                            return true
+                        }
+                        dispatchTileClick(hit)
+                        return true
+                    }
                     if (hit == 0 && !cardConn.contains(x, y)) {
                         close()
                         return true
@@ -1169,10 +1819,23 @@ class ControlCenterView(context: Context) : View(context) {
         if (tile == 0) return
         taptic.impact()
         when (tile) {
-            TILE_AIRPLANE -> onToggleAirplane?.invoke()
-            TILE_MOBILE -> onToggleMobileData?.invoke()
-            TILE_WIFI -> onToggleWifi?.invoke()
-            TILE_BT -> onToggleBluetooth?.invoke()
+            TILE_AIRPLANE, EXP_AIRPLANE -> onToggleAirplane?.invoke()
+            TILE_MOBILE, EXP_MOBILE -> onToggleMobileData?.invoke()
+            TILE_WIFI, EXP_WIFI -> onToggleWifi?.invoke()
+            EXP_BT -> onToggleBluetooth?.invoke()
+            EXP_HOTSPOT -> {
+                onOpenHotspotSettings?.invoke()
+                close()
+            }
+            EXP_NET_SETTINGS -> {
+                onOpenSettings?.invoke()
+                close()
+            }
+            TILE_CONN_CLUSTER -> setConnectivityExpanded(true)
+            TILE_MEDIA_AIRPLAY -> {
+                onOpenSoundSettings?.invoke()
+                close()
+            }
             TILE_MEDIA_PREV -> onMediaPrev?.invoke()
             TILE_MEDIA_PLAY -> onMediaPlayPause?.invoke()
             TILE_MEDIA_NEXT -> onMediaNext?.invoke()
@@ -1181,9 +1844,41 @@ class ControlCenterView(context: Context) : View(context) {
                 close()
             }
             TILE_ROTATION -> onToggleRotationLock?.invoke()
+            TILE_DARK_MODE -> {
+                // Оптимистично запускаем реальную анимацию StyleMode.ca
+                state = state.copy(darkModeOn = !state.darkModeOn)
+                syncAllCamlStates(animated = true)
+                driver.wake()
+                onToggleDarkMode?.invoke()
+            }
             TILE_DND -> onToggleDnd?.invoke()
-            TILE_RINGER -> onToggleRinger?.invoke()
-            TILE_TORCH -> onToggleTorch?.invoke()
+            TILE_TORCH -> {
+                state = state.copy(torchOn = !state.torchOn)
+                syncAllCamlStates(animated = true)
+                driver.wake()
+                onToggleTorch?.invoke()
+            }
+            TILE_RINGER -> {
+                val nextMode = when (state.ringerMode) {
+                    2 -> 0
+                    0 -> 1
+                    else -> 2
+                }
+                state = state.copy(ringerMode = nextMode)
+                syncAllCamlStates(animated = true)
+                driver.wake()
+                onToggleRinger?.invoke()
+            }
+            TILE_LPM -> {
+                state = state.copy(lowPowerOn = !state.lowPowerOn)
+                syncAllCamlStates(animated = true)
+                driver.wake()
+                onToggleLowPower?.invoke()
+            }
+            TILE_SPATIAL -> {
+                onOpenSoundSettings?.invoke()
+                close()
+            }
             TILE_TIMER -> {
                 onOpenTimer?.invoke()
                 close()
@@ -1196,8 +1891,16 @@ class ControlCenterView(context: Context) : View(context) {
                 onOpenCamera?.invoke()
                 close()
             }
-            TILE_SETTINGS -> {
+            TILE_CAST -> {
+                onOpenCastSettings?.invoke()
+                close()
+            }
+            TILE_ADD_SETTINGS -> {
                 onOpenSettings?.invoke()
+                close()
+            }
+            TILE_POWER -> {
+                onOpenPowerMenu?.invoke()
                 close()
             }
         }
