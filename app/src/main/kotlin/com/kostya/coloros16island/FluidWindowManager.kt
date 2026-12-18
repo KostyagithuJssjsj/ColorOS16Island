@@ -16,6 +16,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import com.kostya.coloros16island.island.IslandHostContainer
+import com.kostya.coloros16island.island.IslandSlotController
 import java.util.concurrent.ConcurrentHashMap
 
 class FluidWindowManager(private val context: Context) {
@@ -40,7 +41,8 @@ class FluidWindowManager(private val context: Context) {
 
     private val wm = context.getSystemService(WindowManager::class.java)
     private val main = Handler(Looper.getMainLooper())
-    val view = FluidCloudView(context)
+    val view = IslandSlotController(context)
+    private val fallbackHost = IslandHostContainer(context)
 
     var onStartPendingIntentViaSystemUI: ((PendingIntent) -> Boolean)? = null
     var onCustomAction: ((actionId: String, event: FluidEvent) -> Unit)? = null
@@ -72,28 +74,23 @@ class FluidWindowManager(private val context: Context) {
     private val initRenderTask = Runnable { renderTopEvent(allowExpandIncoming = false) }
 
     init {
-        view.visibility = View.INVISIBLE
-        view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+        fallbackHost.visibility = View.INVISIBLE
+        fallbackHost.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) {
                 attached = true
             }
             override fun onViewDetachedFromWindow(v: View) {
-                attached = false
+                if (!embeddedMode) attached = false
             }
         })
-        view.onRequestWindowBounds = { w, h, watchOutside, touchable ->
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                pendingBoundsTask?.let { main.removeCallbacks(it) }
-                pendingBoundsTask = null
-                updateWindowBounds(w, h, watchOutside, touchable)
-            } else {
-                val task = Runnable {
-                    pendingBoundsTask = null
-                    updateWindowBounds(w, h, watchOutside, touchable)
-                }
-                pendingBoundsTask?.let { main.removeCallbacks(it) }
-                pendingBoundsTask = task
-                main.post(task)
+        fallbackHost.onWindowTouchModeChanged = { touchable, watchOutside ->
+            if (!embeddedMode) {
+                updateWindowBounds(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    view.recommendedWindowHeight(),
+                    watchOutside,
+                    touchable
+                )
             }
         }
         view.onVisibilityActiveChanged = { active ->
@@ -539,16 +536,16 @@ class FluidWindowManager(private val context: Context) {
         main.post {
             fallbackAttachTask?.let { main.removeCallbacks(it) }
             fallbackAttachTask = null
-            if (hostContainer === host && embeddedMode && host.hasLegacyFluidView()) return@post
+            if (hostContainer === host && embeddedMode) return@post
             detachWindowInternal()
             hostContainer = host
             embeddedMode = true
             attached = true
             host.applyConfig(FluidConfig.current)
-            host.attachLegacyFluidView(view)
             host.setPanelHidden(controlCenterOpen)
             if (shadeExpanded) host.setShadeExpansion(1f)
-            Log.i(TAG, "FluidCloud attached natively inside IslandHostContainer (zero WindowManager)")
+            view.attachHost(host)
+            Log.i(TAG, "IslandSlotController attached natively inside SystemUI IslandHostContainer")
             renderTopEvent(allowExpandIncoming = false)
         }
     }
@@ -776,18 +773,19 @@ class FluidWindowManager(private val context: Context) {
             pendingBoundsTask?.let { main.removeCallbacks(it) }
             pendingBoundsTask = null
             clearAllInternal()
+            view.destroy()
             detachWindowInternal()
         }
     }
 
     private fun detachWindowInternal() {
         if (embeddedMode) {
-            view.visibility = View.INVISIBLE
+            hostContainer?.visibility = View.INVISIBLE
             return
         }
-        if (!attached && !view.isAttachedToWindow) return
-        runCatching { wm?.removeViewImmediate(view) }
-            .onFailure { runCatching { wm?.removeView(view) } }
+        if (!attached && !fallbackHost.isAttachedToWindow) return
+        runCatching { wm?.removeViewImmediate(fallbackHost) }
+            .onFailure { runCatching { wm?.removeView(fallbackHost) } }
         attached = false
         params = null
     }
@@ -813,17 +811,17 @@ class FluidWindowManager(private val context: Context) {
 
     private fun ensureAttached() {
         if (embeddedMode) {
-            hostContainer?.syncLegacyChildHeight()
             return
         }
-        if (attached && view.isAttachedToWindow) return
+        view.attachHost(fallbackHost)
+        if (attached && fallbackHost.isAttachedToWindow) return
         attached = false
         val wmSvc = wm ?: return
         activeViewRef?.get()?.let { oldView ->
-            if (oldView !== view && oldView.isAttachedToWindow) {
+            if (oldView !== fallbackHost && oldView.isAttachedToWindow) {
                 runCatching { wmSvc.removeViewImmediate(oldView) }
                     .onFailure { runCatching { wmSvc.removeView(oldView) } }
-                Log.w(TAG, "Removed stale duplicate FluidCloudView window before attaching new one")
+                Log.w(TAG, "Removed stale duplicate IslandHostContainer window before attaching new one")
             }
         }
         val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -862,15 +860,15 @@ class FluidWindowManager(private val context: Context) {
             TYPE_STATUS_BAR_ADDITIONAL,
             TYPE_NAVIGATION_BAR_PANEL
         )) {
-            if (view.parent != null) {
-                runCatching { wmSvc.removeViewImmediate(view) }
+            if (fallbackHost.parent != null) {
+                runCatching { wmSvc.removeViewImmediate(fallbackHost) }
             }
             lp.type = candidateType
             val ok = runCatching {
-                wmSvc.addView(view, lp)
+                wmSvc.addView(fallbackHost, lp)
                 params = lp
                 attached = true
-                activeViewRef = java.lang.ref.WeakReference(view)
+                activeViewRef = java.lang.ref.WeakReference(fallbackHost)
                 Log.i(TAG, "FluidCloud window attached (type=$candidateType, hwAccel=true)")
             }
             if (ok.isSuccess) return
@@ -879,12 +877,14 @@ class FluidWindowManager(private val context: Context) {
         Log.e(TAG, "Failed to attach FluidCloud window on all candidate types")
     }
 
-    private fun updateWindowBounds(w: Int, h: Int, watchOutside: Boolean, touchable: Boolean) {
-        if (embeddedMode) {
-            hostContainer?.syncLegacyChildHeight()
-            return
-        }
-        if (!attached || !view.isAttachedToWindow) {
+    private fun updateWindowBounds(
+        @Suppress("UNUSED_PARAMETER") w: Int,
+        h: Int,
+        watchOutside: Boolean,
+        touchable: Boolean
+    ) {
+        if (embeddedMode) return
+        if (!attached || !fallbackHost.isAttachedToWindow) {
             if (!touchable || !FluidConfig.current.enabled) return
             ensureAttached()
         }
@@ -898,18 +898,9 @@ class FluidWindowManager(private val context: Context) {
         if (!touchable) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         if (watchOutside) flags = flags or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
 
-        val targetW: Int
-        val targetH: Int
-        val targetGravity: Int
-        if (view.isTouchableRegionSupported()) {
-            targetW = WindowManager.LayoutParams.MATCH_PARENT
-            targetH = view.recommendedWindowHeight().coerceAtLeast(1)
-            targetGravity = Gravity.TOP or Gravity.START
-        } else {
-            targetW = w.coerceAtLeast(1)
-            targetH = h.coerceAtLeast(1)
-            targetGravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        }
+        val targetW = WindowManager.LayoutParams.MATCH_PARENT
+        val targetH = h.coerceAtLeast(1)
+        val targetGravity = Gravity.TOP or Gravity.START
 
         if (lp.width != targetW || lp.height != targetH || lp.flags != flags || lp.gravity != targetGravity) {
             val prevW = lp.width
@@ -921,13 +912,13 @@ class FluidWindowManager(private val context: Context) {
             lp.flags = flags
             lp.gravity = targetGravity
             lp.windowAnimations = 0
-            val res = runCatching { wm?.updateViewLayout(view, lp) }
+            val res = runCatching { wm?.updateViewLayout(fallbackHost, lp) }
             if (res.isFailure) {
                 lp.width = prevW
                 lp.height = prevH
                 lp.flags = prevFlags
                 lp.gravity = prevGravity
-                if (!view.isAttachedToWindow) {
+                if (!fallbackHost.isAttachedToWindow) {
                     attached = false
                     params = null
                 }

@@ -16,7 +16,6 @@ import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.WindowInsets
 import android.widget.FrameLayout
-import com.kostya.coloros16island.FluidCloudView
 import com.kostya.coloros16island.FluidConfig
 import com.kostya.coloros16island.FluidMode
 import com.kostya.coloros16island.SpringDriver
@@ -78,10 +77,7 @@ class IslandHostContainer(context: Context) : FrameLayout(context) {
     val bodyRect = RectF()
     val dropletRect = RectF()
 
-    private val tmpLegacyBody = RectF()
-    private val tmpLegacyDrop = RectF()
 
-    private var legacyChild: FluidCloudView? = null
     private var measuredCutoutY: Float = -1f
     private var cfg: FluidConfig = FluidConfig.current
 
@@ -115,6 +111,7 @@ class IslandHostContainer(context: Context) : FrameLayout(context) {
     var onDropletTap: (() -> Unit)? = null
     var onDropletLongPress: (() -> Unit)? = null
     var onGeometryChanged: ((body: RectF, drop: RectF, expandProgress: Float, dropProgress: Float) -> Unit)? = null
+    var onWindowTouchModeChanged: ((touchable: Boolean, watchOutside: Boolean) -> Unit)? = null
 
     private var currentRadiusPx: Float = 0f
     private var velocityTracker: VelocityTracker? = null
@@ -194,57 +191,9 @@ class IslandHostContainer(context: Context) : FrameLayout(context) {
         )
     }
 
-    /**
-     * Временный мост для Этапа 2: встраивает существующий [FluidCloudView] внутрь
-     * [IslandHostContainer] в дереве SystemUI, отключая его WindowManager-костыль
-     * OnComputeInternalInsetsListener. В Этапе 3 заменяется модульными карточками.
-     */
-    fun attachLegacyFluidView(fluidView: FluidCloudView) {
-        if (legacyChild === fluidView && fluidView.parent === this) return
-        detachLegacyFluidView()
-        (fluidView.parent as? ViewGroup)?.removeView(fluidView)
-        fluidView.embeddedInSystemUi = true
-        legacyChild = fluidView
-        metaballView.visibility = View.GONE
-        contentLayer.visibility = View.GONE
-        dropletLayer.visibility = View.GONE
-        val lp = LayoutParams(
-            LayoutParams.MATCH_PARENT,
-            fluidView.recommendedWindowHeight().coerceAtLeast(1),
-            Gravity.TOP or Gravity.START
-        )
-        addView(fluidView, lp)
-        applyEffectiveVisibility()
-    }
-
-    fun detachLegacyFluidView() {
-        val child = legacyChild ?: return
-        legacyChild = null
-        child.embeddedInSystemUi = false
-        if (child.parent === this) {
-            removeView(child)
-        }
-        metaballView.visibility = View.VISIBLE
-        contentLayer.visibility = View.VISIBLE
-        dropletLayer.visibility = View.VISIBLE
-    }
-
-    fun hasLegacyFluidView(): Boolean = legacyChild != null
-
-    fun syncLegacyChildHeight() {
-        val child = legacyChild ?: return
-        val desiredH = child.recommendedWindowHeight().coerceAtLeast(1)
-        val lp = child.layoutParams
-        if (lp != null && lp.height != desiredH) {
-            lp.height = desiredH
-            child.layoutParams = lp
-        }
-    }
-
     fun applyConfig(newCfg: FluidConfig) {
         cfg = newCfg
-        syncLegacyChildHeight()
-        if (legacyChild == null && mode != FluidMode.HIDDEN) {
+        if (mode != FluidMode.HIDDEN) {
             updateModularGeometry()
         }
     }
@@ -317,6 +266,7 @@ class IslandHostContainer(context: Context) : FrameLayout(context) {
         if (newMode != FluidMode.HIDDEN && !isHiddenBySystemOverlay() && visibility != View.VISIBLE) {
             visibility = View.VISIBLE
         }
+        onWindowTouchModeChanged?.invoke(newMode != FluidMode.HIDDEN && !isHiddenBySystemOverlay(), newMode == FluidMode.EXPANDED)
         wakeDriver()
     }
 
@@ -342,7 +292,6 @@ class IslandHostContainer(context: Context) : FrameLayout(context) {
 
     private fun needsSpringStep(): Boolean {
         if (!spShadeAlpha.isSettled) return true
-        if (legacyChild != null) return false
         return !spW.isSettled ||
             !spH.isSettled ||
             !spTop.isSettled ||
@@ -362,12 +311,8 @@ class IslandHostContainer(context: Context) : FrameLayout(context) {
         alpha = effAlpha
         if (effAlpha <= 0.01f && spShadeAlpha.target <= 0.01f) {
             if (visibility != View.INVISIBLE) visibility = View.INVISIBLE
-        } else if (visibility != View.VISIBLE && (legacyChild != null || mode != FluidMode.HIDDEN)) {
+        } else if (visibility != View.VISIBLE && mode != FluidMode.HIDDEN) {
             visibility = View.VISIBLE
-        }
-
-        if (legacyChild != null) {
-            return active
         }
 
         active = spW.step(dt) || active
@@ -460,24 +405,11 @@ class IslandHostContainer(context: Context) : FrameLayout(context) {
         if (visibility != View.VISIBLE || alpha <= 0.02f || isHiddenBySystemOverlay()) {
             return false
         }
-
-        val legacy = legacyChild
-        if (legacy != null) {
-            if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
-                val curMode = legacy.copyTouchBounds(tmpLegacyBody, tmpLegacyDrop)
-                if (curMode == FluidMode.HIDDEN && tmpLegacyBody.isEmpty) {
-                    return false
-                }
-                val pad = dp(10f)
-                val inBody = isPointInHitRect(ev.x, ev.y, tmpLegacyBody, pad)
-                val inDrop = isPointInHitRect(ev.x, ev.y, tmpLegacyDrop, pad)
-                if (!inBody && !inDrop && curMode != FluidMode.EXPANDED) {
-                    return false
-                }
-            }
-            return super.dispatchTouchEvent(ev)
+        if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE && mode == FluidMode.EXPANDED) {
+            taptic.collapse()
+            onCollapseRequest?.invoke()
+            return false
         }
-
         return handleModularTouch(ev)
     }
 
@@ -692,7 +624,7 @@ class IslandHostContainer(context: Context) : FrameLayout(context) {
         val screenW = (if (width > 0) width else resources.displayMetrics.widthPixels).coerceAtLeast(1)
         val m = TapasDeviceProfile.measureCutout(insets.displayCutout, screenW, cfg.centerYPx)
         measuredCutoutY = if (m.detected) m.centerYPx else -1f
-        if (legacyChild == null && mode != FluidMode.HIDDEN) {
+        if (mode != FluidMode.HIDDEN) {
             updateModularGeometry()
         }
         return res
@@ -700,10 +632,21 @@ class IslandHostContainer(context: Context) : FrameLayout(context) {
 
     override fun onConfigurationChanged(newConfig: Configuration?) {
         super.onConfigurationChanged(newConfig)
-        syncLegacyChildHeight()
-        if (legacyChild == null && mode != FluidMode.HIDDEN) {
+        if (mode != FluidMode.HIDDEN) {
             updateModularGeometry()
         }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val portraitRefW = min(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels).coerceAtLeast(1)
+        val minH = (TapasDeviceProfile.ptToPx(TapasDeviceProfile.IOS_TOP_INSET_PT, portraitRefW) + dp(260f)).roundToInt()
+        val hMode = MeasureSpec.getMode(heightMeasureSpec)
+        val effHeightSpec = if (hMode == MeasureSpec.AT_MOST || hMode == MeasureSpec.UNSPECIFIED) {
+            MeasureSpec.makeMeasureSpec(minH, MeasureSpec.EXACTLY)
+        } else {
+            heightMeasureSpec
+        }
+        super.onMeasure(widthMeasureSpec, effHeightSpec)
     }
 
     override fun onAttachedToWindow() {
