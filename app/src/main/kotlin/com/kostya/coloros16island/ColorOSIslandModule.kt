@@ -110,6 +110,7 @@ class ColorOSIslandModule : XposedModule() {
     private var screenOn = true
 
     private var lastRingerMode = -1
+    private var demoRingerSilent = false
     private var lastBatteryPlugged = -1
     private var lastLowBatteryAlertPct = 100
     private var lastBtToastMs = 0L
@@ -284,6 +285,7 @@ class ColorOSIslandModule : XposedModule() {
                 val updated = ev.copy(positionMs = posMs)
                 currentMediaEvent = updated
                 mgr.updateMedia(updated)
+                ccMgr?.notifyMediaUpdated()
             }
         }
 
@@ -292,6 +294,7 @@ class ColorOSIslandModule : XposedModule() {
             ccMgr.onMediaPrev = prevAction
             ccMgr.onMediaNext = nextAction
             ccMgr.onRequestMediaSnapshot = { currentMediaEvent }
+            ccMgr.onPanelVisibilityChanged = { open -> mgr.setControlCenterOpen(open) }
             ccMgr.onOpenMediaApp = {
                 currentMediaEvent?.let { ev ->
                     mgr.launchEventExternal(ev)
@@ -422,24 +425,31 @@ class ColorOSIslandModule : XposedModule() {
 
     // ── 1. Уведомления + Живые активности (Звонки, Таймеры, Секундомер, Запись, Навигация, Загрузки) ──
     private fun installNotificationHooks(loader: ClassLoader) {
-        val classes = listOf(
-            "com.android.systemui.statusbar.notification.collection.NotifCollection",
-            "com.android.systemui.statusbar.notification.collection.NotifCollection\$1",
-        ).mapNotNull { runCatching { loader.loadClass(it) }.getOrNull() }
+        val primaryCls = runCatching {
+            loader.loadClass("com.android.systemui.statusbar.notification.collection.NotifCollection")
+        }.getOrNull()
+        val fallbackCls = runCatching {
+            loader.loadClass("com.android.systemui.statusbar.notification.collection.NotifCollection\$1")
+        }.getOrNull()
 
         var postCount = 0
         var remCount = 0
-        for (c in classes) {
+
+        fun hookTarget(c: Class<*>) {
             for (m in c.declaredMethods) {
                 if (!m.parameterTypes.any { it == StatusBarNotification::class.java }) continue
                 when (m.name) {
-                    "onNotificationPosted", "postNotification" -> {
+                    "onNotificationPosted" -> {
                         runCatching {
                             m.isAccessible = true
                             hook(m).intercept { chain ->
                                 val sbn = chain.args.firstOrNull { it is StatusBarNotification } as? StatusBarNotification
-                                if (sbn != null && shouldMarkTakenSync(sbn)) {
-                                    markNotifTaken(sbn.key)
+                                if (sbn != null) {
+                                    runCatching {
+                                        if (shouldMarkTakenSync(sbn)) {
+                                            sbn.key?.let { markNotifTaken(it) }
+                                        }
+                                    }
                                 }
                                 val res = chain.proceed()
                                 if (sbn != null) main.post {
@@ -469,6 +479,9 @@ class ColorOSIslandModule : XposedModule() {
                 }
             }
         }
+
+        if (primaryCls != null) hookTarget(primaryCls)
+        if (postCount == 0 && fallbackCls != null) hookTarget(fallbackCls)
         Log.i(TAG, "Notif hooks attached: post=$postCount, remove=$remCount")
     }
 
@@ -479,7 +492,17 @@ class ColorOSIslandModule : XposedModule() {
         if (isCallNotification(sbn, n)) {
             return cfg.showCalls && extractActions(n).isNotEmpty()
         }
-        return isEligibleTransientNotif(sbn)
+        if (isFinishedRecordingNotification(sbn, n)) return false
+        if (isAndroid17LiveUpdate(n)) return cfg.showLiveUpdates
+        if (isTimerOrStopwatchNotification(sbn, n)) return cfg.showTimers
+        if (!isEligibleTransientNotif(sbn)) return false
+        val extras = runCatching { n.extras }.getOrNull()
+        val hasText = runCatching {
+            !extras?.getCharSequence(Notification.EXTRA_TITLE).isNullOrBlank() ||
+                !extras?.getCharSequence(Notification.EXTRA_TEXT).isNullOrBlank() ||
+                !extras?.getCharSequence(Notification.EXTRA_BIG_TEXT).isNullOrBlank()
+        }.getOrDefault(false)
+        return hasText
     }
 
     private fun isOngoingNotif(n: Notification): Boolean =
@@ -487,23 +510,26 @@ class ColorOSIslandModule : XposedModule() {
             (n.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0
 
     private fun isCallNotification(sbn: StatusBarNotification, n: Notification): Boolean {
-        val extras = n.extras
-        val template = extras?.getString(Notification.EXTRA_TEMPLATE) ?: ""
-        if (n.category == Notification.CATEGORY_CALL) return true
-        if (template.contains("CallStyle", ignoreCase = true)) return true
-        if (extras != null && extras.containsKey(EXTRA_CALL_PERSON_STR)) return true
+        val extras = runCatching { n.extras }.getOrNull()
+        val txt = runCatching {
+            "${extras?.getCharSequence(Notification.EXTRA_TITLE) ?: ""} ${extras?.getCharSequence(Notification.EXTRA_TEXT) ?: ""}"
+                .lowercase(Locale.ROOT)
+        }.getOrDefault("")
+        if (txt.contains("пропущен") || txt.contains("missed") || txt.contains("голосовая почта") || txt.contains("voicemail")) {
+            return false
+        }
+        val ongoingOrFullScreen = isOngoingNotif(n) || n.fullScreenIntent != null
+        val template = runCatching { extras?.getString(Notification.EXTRA_TEMPLATE) }.getOrNull() ?: ""
+        if (ongoingOrFullScreen) {
+            if (n.category == Notification.CATEGORY_CALL) return true
+            if (template.contains("CallStyle", ignoreCase = true)) return true
+            if (extras != null && runCatching { extras.containsKey(EXTRA_CALL_PERSON_STR) }.getOrDefault(false)) return true
+        }
 
-        val pkg = sbn.packageName.lowercase(Locale.ROOT)
+        val pkg = (sbn.packageName ?: "").lowercase(Locale.ROOT)
         val isDialerPkg = pkg.contains("dialer") || pkg.contains("incallui") ||
             pkg.contains("server.telecom") || pkg == "com.android.phone"
-        if (isDialerPkg && isOngoingNotif(n)) {
-            val txt = "${extras?.getCharSequence(Notification.EXTRA_TITLE) ?: ""} ${extras?.getCharSequence(Notification.EXTRA_TEXT) ?: ""}"
-                .lowercase(Locale.ROOT)
-            if (!txt.contains("голосовая почта") && !txt.contains("voicemail") && !txt.contains("пропущен")) {
-                return true
-            }
-        }
-        return false
+        return isDialerPkg && isOngoingNotif(n)
     }
 
     private fun isFinishedRecordingText(combinedLower: String): Boolean =
@@ -586,11 +612,11 @@ class ColorOSIslandModule : XposedModule() {
         if (isUpcomingAlarm) return false
 
         if (n.category == CATEGORY_STOPWATCH_STR) return true
-        if (countDown) return true
-        if (showChrono && isOngoingNotif(n)) return true
-        if (isClockPkg && (isOngoingNotif(n) || mentionsTimerOrSw || TIME_PATTERN.containsMatchIn("$title $body"))) {
+        if (countDown && (isClockPkg || mentionsTimerOrSw)) return true
+        if (isClockPkg && (showChrono || isOngoingNotif(n) || mentionsTimerOrSw || TIME_PATTERN.containsMatchIn("$title $body"))) {
             return true
         }
+        if (showChrono && isOngoingNotif(n) && mentionsTimerOrSw) return true
         return false
     }
 
@@ -619,10 +645,14 @@ class ColorOSIslandModule : XposedModule() {
         val cfg = FluidConfig.current
         if (!cfg.enabled || !cfg.showNotif) return false
         val n = sbn.notification ?: return false
-        if (n.extras?.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java) != null) return false
+        val hasMediaToken = runCatching {
+            n.extras?.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java) != null
+        }.getOrDefault(false)
+        if (hasMediaToken) return false
         if (isOngoingNotif(n)) return false
         if ((n.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return false
-        if (sbn.packageName == "android" || sbn.packageName == SYSTEMUI_PKG) return false
+        val pkg = sbn.packageName ?: return false
+        if (pkg == "android" || pkg == SYSTEMUI_PKG) return false
         val cat = n.category
         if (cat == Notification.CATEGORY_TRANSPORT || cat == Notification.CATEGORY_SERVICE ||
             cat == Notification.CATEGORY_PROGRESS || cat == Notification.CATEGORY_STATUS ||
@@ -683,7 +713,9 @@ class ColorOSIslandModule : XposedModule() {
         val ctx = sysCtx ?: return
 
         // 1. Медиа-сессия
-        val mediaToken = n.extras?.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java)
+        val mediaToken = runCatching {
+            n.extras?.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java)
+        }.getOrNull()
         if (mediaToken != null) {
             runCatching {
                 n.getLargeIcon()?.loadDrawable(ctx)?.let { d ->
@@ -692,11 +724,19 @@ class ColorOSIslandModule : XposedModule() {
             }
             if (cfg.showMedia) {
                 runCatching {
-                    val ctrl = MediaController(ctx, mediaToken)
-                    if (activeMediaController?.sessionToken != mediaToken) {
-                        attachMediaController(ctrl)
+                    val curCtrl = activeMediaController
+                    if (curCtrl?.sessionToken == mediaToken) {
+                        publishMediaFromController(curCtrl)
                     } else {
-                        publishMediaFromController(ctrl)
+                        val ctrl = MediaController(ctx, mediaToken)
+                        val curPlaying = curCtrl != null && isControllerPlaying(curCtrl)
+                        if (!curPlaying || isControllerPlaying(ctrl)) {
+                            attachMediaController(ctrl)
+                        } else if (!watchedControllers.containsKey(mediaToken)) {
+                            val cb = createControllerCallback(ctrl)
+                            runCatching { ctrl.registerCallback(cb, main) }
+                            watchedControllers[mediaToken] = Pair(ctrl, cb)
+                        }
                     }
                 }
             }
@@ -723,24 +763,24 @@ class ColorOSIslandModule : XposedModule() {
             return
         }
 
-        // 4. Таймер и Секундомер (Google Clock / AOSP / MIUI / сторонние)
-        if (isTimerOrStopwatchNotification(sbn, n)) {
-            if (!cfg.showTimers) return
-            publishTimerNotification(ctx, sbn, n)
-            return
-        }
-
-        // 4b. Android 16/17 Promoted Live Updates (ProgressStyle / MetricStyle / shortCriticalText)
+        // 4. Android 16/17 Promoted Live Updates (проверяем ДО таймеров, чтобы хронометр доставки не перехватывался)
         if (isAndroid17LiveUpdate(n)) {
             if (!cfg.showLiveUpdates) return
             publishAndroid17LiveUpdate(ctx, sbn, n)
             return
         }
 
-        // 5. Навигация (Google Maps, Яндекс Навигатор/Карты, 2GIS)
+        // 4b. Навигация (Google Maps, Яндекс Навигатор/Карты, 2GIS)
         if (isNavigationNotification(sbn, n)) {
             if (!cfg.showLiveExtras) return
             publishNavigationNotification(ctx, sbn, n)
+            return
+        }
+
+        // 5. Таймер и Секундомер (Google Clock / AOSP / MIUI / сторонние)
+        if (isTimerOrStopwatchNotification(sbn, n)) {
+            if (!cfg.showTimers) return
+            publishTimerNotification(ctx, sbn, n)
             return
         }
 
@@ -1145,7 +1185,10 @@ class ColorOSIslandModule : XposedModule() {
         if (pkg != null) activeRecordingKeysByPkg[pkg]?.remove(key)
         windowMgr?.removeByKey(key)
         val curMediaPkg = runCatching { activeMediaController?.packageName }.getOrNull()
-        if (pkg != null && curMediaPkg == pkg) {
+        val wasMediaNotif = runCatching {
+            sbn.notification?.extras?.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java) != null
+        }.getOrDefault(false)
+        if (wasMediaNotif && pkg != null && curMediaPkg == pkg) {
             val st = runCatching { activeMediaController?.playbackState?.state }.getOrNull()
             if (st != PlaybackState.STATE_PLAYING && st != PlaybackState.STATE_BUFFERING) {
                 clearMedia()
@@ -1177,29 +1220,36 @@ class ColorOSIslandModule : XposedModule() {
         }
     }
 
-    // ── 2. Подавление дублей Heads-Up (HeadsUpManagerImpl) ───────────────────
+    // ── 2. Подавление дублей Heads-Up (Android 13–16: HeadsUpManagerImpl / BaseHeadsUpManager / HeadsUpManager) ──
     private fun installHeadsUpSuppressor(loader: ClassLoader) {
-        val cls = runCatching {
-            loader.loadClass("com.android.systemui.statusbar.notification.headsup.HeadsUpManagerImpl")
-        }.getOrNull() ?: return
-
-        val m = cls.declaredMethods.firstOrNull {
-            it.name == "shouldHeadsUpBecomePinned" && it.parameterTypes.size == 1
-        } ?: return
-
-        runCatching {
-            m.isAccessible = true
-            hook(m).intercept { chain ->
-                try {
-                    if (FluidConfig.current.enabled && FluidConfig.current.hideHeadsUp) {
-                        val key = extractEntryKey(chain.args.getOrNull(0))
-                        if (isNotifTaken(key)) return@intercept false
+        val candidates = listOf(
+            "com.android.systemui.statusbar.notification.headsup.HeadsUpManagerImpl",
+            "com.android.systemui.statusbar.policy.BaseHeadsUpManager",
+            "com.android.systemui.statusbar.phone.HeadsUpManagerPhone",
+            "com.android.systemui.statusbar.policy.HeadsUpManager"
+        )
+        var hooked = 0
+        for (name in candidates) {
+            val cls = runCatching { loader.loadClass(name) }.getOrNull() ?: continue
+            for (m in cls.declaredMethods) {
+                if (m.name != "shouldHeadsUpBecomePinned" || m.parameterTypes.size != 1) continue
+                runCatching {
+                    m.isAccessible = true
+                    hook(m).intercept { chain ->
+                        try {
+                            if (FluidConfig.current.enabled && FluidConfig.current.hideHeadsUp) {
+                                val key = extractEntryKey(chain.args.getOrNull(0))
+                                if (isNotifTaken(key)) return@intercept false
+                            }
+                        } catch (_: Throwable) {}
+                        return@intercept chain.proceed()
                     }
-                } catch (_: Throwable) {}
-                return@intercept chain.proceed()
+                    hooked++
+                }
             }
-            Log.i(TAG, "HeadsUp suppressor attached")
+            if (hooked > 0) break
         }
+        Log.i(TAG, "HeadsUp suppressor attached: count=$hooked")
     }
 
     private fun extractEntryKey(entry: Any?): String? {
@@ -1230,7 +1280,10 @@ class ColorOSIslandModule : XposedModule() {
     private fun installNativeMediaSessionWatcher(ctx: Context) {
         val msm = ctx.getSystemService(MediaSessionManager::class.java) ?: return
         val listener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
-            main.post { syncWatchedMediaControllers(controllers) }
+            main.post {
+                runCatching { syncWatchedMediaControllers(controllers) }
+                    .onFailure { Log.w(TAG, "syncWatchedMediaControllers caught: ${it.message}") }
+            }
         }
         runCatching {
             msm.addOnActiveSessionsChangedListener(listener, null, main)
@@ -1283,59 +1336,64 @@ class ColorOSIslandModule : XposedModule() {
         object : MediaController.Callback() {
             override fun onPlaybackStateChanged(state: PlaybackState?) {
                 main.post {
-                    val st = state?.state ?: PlaybackState.STATE_NONE
-                    val isPlayingNow = (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING)
-                    if (isPlayingNow) {
-                        // Как только ЛЮБОЕ приложение (например YouTube на экране!) начало играть — сразу ставим его активным!
-                        activeMediaController = controller
-                        isAudioFallbackMedia = false
-                        cancelAudioFallbackClear()
-                        publishMediaFromController(controller)
-                    } else if (activeMediaController?.sessionToken == controller.sessionToken) {
-                        if (st == PlaybackState.STATE_STOPPED || st == PlaybackState.STATE_NONE) {
-                            val anotherPlaying = watchedControllers.values.firstOrNull {
-                                it.first.sessionToken != controller.sessionToken && isControllerPlaying(it.first)
-                            }?.first
-                            if (anotherPlaying != null) {
-                                activeMediaController = anotherPlaying
-                                publishMediaFromController(anotherPlaying)
-                            } else if (!isAudioFallbackMedia) {
-                                clearMedia()
-                            }
-                        } else {
+                    runCatching {
+                        val st = state?.state ?: PlaybackState.STATE_NONE
+                        val isPlayingNow = (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING)
+                        if (isPlayingNow) {
+                            activeMediaController = controller
+                            isAudioFallbackMedia = false
+                            cancelAudioFallbackClear()
                             publishMediaFromController(controller)
+                        } else if (activeMediaController?.sessionToken == controller.sessionToken) {
+                            if (st == PlaybackState.STATE_STOPPED || st == PlaybackState.STATE_NONE) {
+                                val anotherPlaying = watchedControllers.values.firstOrNull {
+                                    it.first.sessionToken != controller.sessionToken && isControllerPlaying(it.first)
+                                }?.first
+                                if (anotherPlaying != null) {
+                                    activeMediaController = anotherPlaying
+                                    publishMediaFromController(anotherPlaying)
+                                } else if (!isAudioFallbackMedia) {
+                                    clearMedia()
+                                }
+                            } else {
+                                publishMediaFromController(controller)
+                            }
                         }
-                    }
+                    }.onFailure { Log.w(TAG, "onPlaybackStateChanged caught: ${it.message}") }
                 }
             }
 
             override fun onMetadataChanged(metadata: MediaMetadata?) {
                 main.post {
-                    if (activeMediaController?.sessionToken == controller.sessionToken) {
-                        publishMediaFromController(controller)
-                    } else if (isControllerPlaying(controller)) {
-                        activeMediaController = controller
-                        isAudioFallbackMedia = false
-                        publishMediaFromController(controller)
-                    }
+                    runCatching {
+                        if (activeMediaController?.sessionToken == controller.sessionToken) {
+                            publishMediaFromController(controller)
+                        } else if (isControllerPlaying(controller)) {
+                            activeMediaController = controller
+                            isAudioFallbackMedia = false
+                            publishMediaFromController(controller)
+                        }
+                    }.onFailure { Log.w(TAG, "onMetadataChanged caught: ${it.message}") }
                 }
             }
 
             override fun onSessionDestroyed() {
                 main.post {
-                    watchedControllers.remove(controller.sessionToken)?.let { (c, cb) ->
-                        runCatching { c.unregisterCallback(cb) }
-                    }
-                    if (activeMediaController?.sessionToken == controller.sessionToken) {
-                        activeMediaController = null
-                        val next = watchedControllers.values.firstOrNull { isControllerPlaying(it.first) }?.first
-                        if (next != null) {
-                            activeMediaController = next
-                            publishMediaFromController(next)
-                        } else if (!isAudioFallbackMedia) {
-                            clearMedia()
+                    runCatching {
+                        watchedControllers.remove(controller.sessionToken)?.let { (c, cb) ->
+                            runCatching { c.unregisterCallback(cb) }
                         }
-                    }
+                        if (activeMediaController?.sessionToken == controller.sessionToken) {
+                            activeMediaController = null
+                            val next = watchedControllers.values.firstOrNull { isControllerPlaying(it.first) }?.first
+                            if (next != null) {
+                                activeMediaController = next
+                                publishMediaFromController(next)
+                            } else if (!isAudioFallbackMedia) {
+                                clearMedia()
+                            }
+                        }
+                    }.onFailure { Log.w(TAG, "onSessionDestroyed caught: ${it.message}") }
                 }
             }
         }
@@ -1383,7 +1441,7 @@ class ColorOSIslandModule : XposedModule() {
     }
 
     private fun isControllerPlaying(c: MediaController): Boolean {
-        val st = c.playbackState?.state
+        val st = runCatching { c.playbackState?.state }.getOrNull()
         return st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING
     }
 
@@ -1391,8 +1449,11 @@ class ColorOSIslandModule : XposedModule() {
     private fun installAudioPlaybackWatcher(ctx: Context) {
         val am = ctx.getSystemService(AudioManager::class.java) ?: return
         val cb = object : AudioManager.AudioPlaybackCallback() {
-            override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
-                main.post { handleAudioPlaybackConfigs(ctx, configs) }
+            override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+                main.post {
+                    runCatching { handleAudioPlaybackConfigs(ctx, configs) }
+                        .onFailure { Log.w(TAG, "handleAudioPlaybackConfigs caught: ${it.message}") }
+                }
             }
         }
         am.registerAudioPlaybackCallback(cb, main)
@@ -1472,6 +1533,7 @@ class ColorOSIslandModule : XposedModule() {
             isAudioFallbackMedia = true
             currentMediaEvent = ev
             windowMgr?.updateMedia(ev)
+            controlCenterMgr?.notifyMediaUpdated()
             syncAudioSpectrumState()
         } else if (isAudioFallbackMedia) {
             // Плавная задержка 1.2с, чтобы остров не мигал при перелистывании Shorts/Reels/TikTok
@@ -1520,8 +1582,13 @@ class ColorOSIslandModule : XposedModule() {
     }.getOrNull()
 
     private fun publishMediaFromController(controller: MediaController) {
+        runCatching { publishMediaFromControllerInternal(controller) }
+            .onFailure { Log.w(TAG, "publishMediaFromController caught: ${it.message}") }
+    }
+
+    private fun publishMediaFromControllerInternal(controller: MediaController) {
         if (!FluidConfig.current.enabled || !FluidConfig.current.showMedia) return
-        val pb = controller.playbackState
+        val pb = runCatching { controller.playbackState }.getOrNull()
         val state = pb?.state ?: PlaybackState.STATE_NONE
         if (state == PlaybackState.STATE_STOPPED || state == PlaybackState.STATE_NONE) {
             if (!isAudioFallbackMedia) clearMedia()
@@ -1529,10 +1596,11 @@ class ColorOSIslandModule : XposedModule() {
         }
 
         val ctx = sysCtx
-        val meta = controller.metadata
+        val ctrlPkg = runCatching { controller.packageName }.getOrNull()
+        val meta = runCatching { controller.metadata }.getOrNull()
         val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
             ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)?.takeIf { it.isNotBlank() }
-            ?: ctx?.let { appLabel(it, controller.packageName) }
+            ?: (if (ctx != null && !ctrlPkg.isNullOrBlank()) appLabel(ctx, ctrlPkg) else null)
             ?: return
 
         val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
@@ -1540,9 +1608,11 @@ class ColorOSIslandModule : XposedModule() {
             ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)?.takeIf { it.isNotBlank() }
             ?: ""
 
-        var artBmp = meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-            ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
-            ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+        var artBmp = runCatching {
+            meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+                ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+        }.getOrNull()
 
         if (artBmp == null && ctx != null && meta != null) {
             val uriStr = meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
@@ -1553,6 +1623,7 @@ class ColorOSIslandModule : XposedModule() {
                     artBmp = cachedUriArt
                 } else {
                     lastArtUri = uriStr
+                    cachedUriArt = null
                     bgExecutor.execute {
                         val loaded = decodeSampledArtwork(ctx, Uri.parse(uriStr), 256)
                         if (loaded != null) {
@@ -1577,9 +1648,9 @@ class ColorOSIslandModule : XposedModule() {
             }
         }
 
-        if (artBmp == null) {
-            artBmp = notifMediaArtByPkg[controller.packageName]
-                ?: ctx?.let { cachedAppIconBitmap(it, controller.packageName) }
+        if (artBmp == null && !ctrlPkg.isNullOrBlank()) {
+            artBmp = notifMediaArtByPkg[ctrlPkg]
+                ?: ctx?.let { cachedAppIconBitmap(it, ctrlPkg) }
         }
 
         val accent = ColorOSAssets.extractAccentColor(artBmp)
@@ -1592,19 +1663,19 @@ class ColorOSIslandModule : XposedModule() {
             type = FluidType.MEDIA,
             title = title,
             subtitle = artist,
-            packageName = controller.packageName,
+            packageName = ctrlPkg,
             accentColor = accent,
             artwork = artBmp,
             isPlaying = playing,
             positionMs = pos,
             durationMs = duration,
-            openIntent = controller.sessionActivity,
+            openIntent = runCatching { controller.sessionActivity }.getOrNull(),
             persistent = true
         )
         currentMediaEvent = ev
         windowMgr?.updateMedia(ev)
         controlCenterMgr?.notifyMediaUpdated()
-        if (playing) startMediaTicker() else stopMediaTicker()
+        if (playing && screenOn) startMediaTicker() else stopMediaTicker()
         syncAudioSpectrumState()
     }
 
@@ -1623,20 +1694,24 @@ class ColorOSIslandModule : XposedModule() {
 
     private fun startMediaTicker() {
         stopMediaTicker()
+        if (!screenOn) return
         val task = object : Runnable {
             override fun run() {
-                val ctrl = activeMediaController ?: return
-                val ev = currentMediaEvent ?: return
-                val st = ctrl.playbackState
-                val stCode = st?.state
-                val playing = stCode == PlaybackState.STATE_PLAYING || stCode == PlaybackState.STATE_BUFFERING
-                val pos = computeRealPosition(st, ev.durationMs)
-                val playingChanged = (ev.isPlaying != playing)
-                val updated = ev.copy(isPlaying = playing, positionMs = pos)
-                currentMediaEvent = updated
-                windowMgr?.updateMediaProgress(updated, playingChanged)
-                if (playingChanged) syncAudioSpectrumState()
-                if (playing) main.postDelayed(this, 1000L)
+                if (!screenOn) return
+                runCatching {
+                    val ctrl = activeMediaController ?: return@runCatching
+                    val ev = currentMediaEvent ?: return@runCatching
+                    val st = ctrl.playbackState
+                    val stCode = st?.state
+                    val playing = stCode == PlaybackState.STATE_PLAYING || stCode == PlaybackState.STATE_BUFFERING
+                    val pos = computeRealPosition(st, ev.durationMs)
+                    val playingChanged = (ev.isPlaying != playing)
+                    val updated = ev.copy(isPlaying = playing, positionMs = pos)
+                    currentMediaEvent = updated
+                    windowMgr?.updateMediaProgress(updated, playingChanged)
+                    if (playingChanged) syncAudioSpectrumState()
+                    if (playing && screenOn) main.postDelayed(this, 1000L)
+                }.onFailure { Log.w(TAG, "mediaTicker caught: ${it.message}") }
             }
         }
         mediaTicker = task
@@ -1715,8 +1790,7 @@ class ColorOSIslandModule : XposedModule() {
         var hooked = 0
         val primaryClasses = listOf(
             "com.android.systemui.statusbar.phone.PhoneStatusBarView",
-            "com.android.systemui.statusbar.phone.KeyguardStatusBarView",
-            "com.android.systemui.qs.QuickStatusBarHeader"
+            "com.android.systemui.statusbar.phone.KeyguardStatusBarView"
         )
         for (name in primaryClasses) {
             hooked += hookStatusBarViewClass(loader, name, isFallback = false)
@@ -1916,26 +1990,40 @@ class ColorOSIslandModule : XposedModule() {
         if (!isFallback) {
             applyCutoutSpacerPadding(view)
         }
+        // Не скрываем fallback-окно, если уже есть primary statusbar views (иначе StatusBarWindowView залипнет на alpha=0)
+        if (isFallback && primaryStatusBarViews.isNotEmpty()) return
         if (sbTargetHidden || sbAnimator?.isRunning == true) {
             ensurePreDrawGuard(view, map)
             runCatching { view.alpha = currentSbAlpha }
         }
     }
 
+    private val originalSpacerWidths = WeakHashMap<View, Int>()
+
     private fun desiredCutoutSpacerWidthPx(view: View): Int {
         val cfg = FluidConfig.current
         if (!cfg.enabled || !cfg.alwaysShowIdlePill) return 0
-        val screenW = runCatching { view.resources.displayMetrics.widthPixels }.getOrDefault(1080).coerceAtLeast(720)
-        return TapasDeviceProfile.ptToPx(64f, screenW).toInt()
+        val dm = runCatching { view.resources.displayMetrics }.getOrNull() ?: return 0
+        if (dm.widthPixels > dm.heightPixels) return 0
+        return TapasDeviceProfile.ptToPx(64f, dm.widthPixels).toInt()
     }
 
     private fun enforceCutoutSpacerWidth(spacer: View, targetW: Int) {
         runCatching {
             if (targetW <= 0) {
+                var changed = false
                 if (spacer.minimumWidth != 0) {
                     spacer.minimumWidth = 0
-                    spacer.requestLayout()
+                    changed = true
                 }
+                val origW = originalSpacerWidths.remove(spacer)
+                val lp = spacer.layoutParams
+                if (origW != null && lp != null && lp.width != origW) {
+                    lp.width = origW
+                    spacer.layoutParams = lp
+                    changed = true
+                }
+                if (changed) spacer.requestLayout()
                 return
             }
             var changed = false
@@ -1945,6 +2033,9 @@ class ColorOSIslandModule : XposedModule() {
             }
             val lp = spacer.layoutParams
             if (lp != null && lp.width >= 0 && lp.width < targetW) {
+                if (!originalSpacerWidths.containsKey(spacer)) {
+                    originalSpacerWidths[spacer] = lp.width
+                }
                 lp.width = targetW
                 spacer.layoutParams = lp
                 changed = true
@@ -1998,7 +2089,7 @@ class ColorOSIslandModule : XposedModule() {
         if (primaryStatusBarViews.isNotEmpty()) primaryStatusBarViews else fallbackStatusBarViews
 
     private fun ensurePreDrawGuard(view: View, map: WeakHashMap<View, ViewTreeObserver.OnPreDrawListener?>) {
-        if (map[view] != null) return
+        if (map[view] != null || !view.isAttachedToWindow) return
         val vto = view.viewTreeObserver
         if (!vto.isAlive) return
         val ref = WeakReference(view)
@@ -2014,6 +2105,16 @@ class ColorOSIslandModule : XposedModule() {
         runCatching {
             vto.addOnPreDrawListener(listener)
             map[view] = listener
+            view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) = Unit
+                override fun onViewDetachedFromWindow(v: View) {
+                    v.removeOnAttachStateChangeListener(this)
+                    runCatching {
+                        if (v.viewTreeObserver.isAlive) v.viewTreeObserver.removeOnPreDrawListener(listener)
+                    }
+                    if (map[v] === listener) map[v] = null
+                }
+            })
         }
     }
 
@@ -2078,6 +2179,9 @@ class ColorOSIslandModule : XposedModule() {
                         if (!sbTargetHidden && currentSbAlpha >= 0.99f) {
                             currentSbAlpha = 1f
                             applyStatusBarAlpha(1f)
+                            for (fb in fallbackStatusBarViews.keys.toList()) {
+                                runCatching { fb.alpha = 1f }
+                            }
                             detachPreDrawListeners(primaryStatusBarViews)
                             detachPreDrawListeners(fallbackStatusBarViews)
                         }
@@ -2129,6 +2233,17 @@ class ColorOSIslandModule : XposedModule() {
                     }
                 }.onFailure { Log.w(TAG, "onTorchModeChanged caught: ${it.message}") }
             }
+
+            override fun onTorchModeUnavailable(cameraId: String) {
+                runCatching {
+                    if (torchCameraId == cameraId || torchCameraId == null) {
+                        torchEnabledNow = false
+                        controlCenterMgr?.updateTorchState(cameraId, false)
+                        windowMgr?.removeByKey(KEY_TORCH)
+                        publishPrivacyState()
+                    }
+                }.onFailure { Log.w(TAG, "onTorchModeUnavailable caught: ${it.message}") }
+            }
         }, main)
         Log.i(TAG, "TorchCallback attached")
     }
@@ -2158,13 +2273,13 @@ class ColorOSIslandModule : XposedModule() {
         val am = ctx.getSystemService(AudioManager::class.java)
         if (am != null) {
             runCatching {
-                privacyMicActive = am.activeRecordingConfigurations.isNotEmpty()
+                privacyMicActive = am.activeRecordingConfigurations.any { !it.isClientSilenced }
                 publishPrivacyState()
             }
             am.registerAudioRecordingCallback(object : AudioManager.AudioRecordingCallback() {
                 override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
                     runCatching {
-                        val activeNow = !configs.isNullOrEmpty()
+                        val activeNow = configs?.any { !it.isClientSilenced } == true
                         if (privacyMicActive != activeNow) {
                             privacyMicActive = activeNow
                             publishPrivacyState()
@@ -2191,45 +2306,15 @@ class ColorOSIslandModule : XposedModule() {
         }.getOrNull()
         if (bioCls != null) {
             for (m in bioCls.declaredMethods) {
-                when (m.name) {
-                    "startWakeAndUnlock" -> runCatching {
-                        m.isAccessible = true
-                        hook(m).intercept { chain ->
-                            val arg0 = chain.args.getOrNull(0)
-                            val isUnlockMode = when (arg0) {
-                                is Int -> arg0 == 1 || arg0 == 2 || arg0 == 5 || arg0 == 6 || arg0 == 7 || arg0 == 8
-                                else -> true
-                            }
-                            if (isUnlockMode) {
-                                main.post { triggerUnlockSuccess() }
-                            }
-                            chain.proceed()
-                        }
-                        hooked++
-                    }
-                    "onBiometricAuthenticated" -> runCatching {
-                        m.isAccessible = true
-                        hook(m).intercept { chain ->
-                            main.post { triggerUnlockSuccess() }
-                            chain.proceed()
-                        }
-                        hooked++
-                    }
-                }
-            }
-        }
-
-        // 2) KeyguardUpdateMonitor: дополнительная страховка для биометрии AOSP/Pixel 14–16
-        val kumCls = runCatching {
-            loader.loadClass("com.android.keyguard.KeyguardUpdateMonitor")
-        }.getOrNull()
-        if (kumCls != null) {
-            for (m in kumCls.declaredMethods) {
-                if (m.name == "onBiometricAuthenticated") {
+                if (m.name == "startWakeAndUnlock" && m.parameterTypes.firstOrNull() == Int::class.javaPrimitiveType) {
                     runCatching {
                         m.isAccessible = true
                         hook(m).intercept { chain ->
-                            main.post { triggerUnlockSuccess() }
+                            val arg0 = chain.args.getOrNull(0) as? Int
+                            val isUnlockMode = arg0 == 1 || arg0 == 2 || arg0 == 5 || arg0 == 6 || arg0 == 7 || arg0 == 8
+                            if (isUnlockMode) {
+                                main.post { triggerUnlockSuccess() }
+                            }
                             chain.proceed()
                         }
                         hooked++
@@ -2343,6 +2428,7 @@ class ColorOSIslandModule : XposedModule() {
         val wasShowing = keyguardShowingNow
         keyguardShowingNow = showing
         windowMgr?.setKeyguardLocked(showing)
+        controlCenterMgr?.setKeyguardLocked(showing)
         if (showing && !occluded) {
             unlockCompletedThisWake = false
             if (screenOn) {
@@ -2374,6 +2460,7 @@ class ColorOSIslandModule : XposedModule() {
     }
 
     private fun triggerUnlockSuccess(ttlMs: Long = 680L) {
+        if (!keyguardShowingNow && windowMgr?.hasLiveKey(KEY_UNLOCK) != true) return
         val cfg = FluidConfig.current
         if (!cfg.enabled || !cfg.showUnlockAnim) {
             windowMgr?.removeByKey(KEY_UNLOCK)
@@ -2383,6 +2470,7 @@ class ColorOSIslandModule : XposedModule() {
         unlockCompletedThisWake = true
         keyguardShowingNow = false
         windowMgr?.setKeyguardLocked(false)
+        controlCenterMgr?.setKeyguardLocked(false)
         windowMgr?.transitionUnlockToUnlocked(
             FluidEvent(
                 key = KEY_UNLOCK,
@@ -2402,6 +2490,7 @@ class ColorOSIslandModule : XposedModule() {
         }.getOrDefault(false)
         keyguardShowingNow = locked
         windowMgr?.setKeyguardLocked(locked)
+        controlCenterMgr?.setKeyguardLocked(locked)
         if (locked && screenOn && !unlockCompletedThisWake) {
             showLockscreenLockedCapsule()
         } else if (!locked && windowMgr?.hasLiveKey(KEY_UNLOCK) == true) {
@@ -2501,26 +2590,32 @@ class ColorOSIslandModule : XposedModule() {
                         Intent.ACTION_SCREEN_OFF -> {
                             screenOn = false
                             unlockCompletedThisWake = false
+                            stopMediaTicker()
+                            windowMgr?.setScreenInteractive(false)
                             windowMgr?.removeByKey(KEY_UNLOCK)
-                            controlCenterMgr?.closePanel()
+                            controlCenterMgr?.closePanelImmediate()
                             syncKeyguardState(ctx)
                             syncAudioSpectrumState()
                         }
                         Intent.ACTION_SCREEN_ON -> {
                             screenOn = true
+                            windowMgr?.setScreenInteractive(true)
                             syncKeyguardState(ctx)
+                            if (currentMediaEvent?.isPlaying == true && activeMediaController != null) {
+                                startMediaTicker()
+                            }
                             syncAudioSpectrumState()
                         }
                         Intent.ACTION_USER_PRESENT -> {
                             screenOn = true
+                            windowMgr?.setScreenInteractive(true)
                             keyguardShowingNow = false
                             windowMgr?.setKeyguardLocked(false)
+                            controlCenterMgr?.setKeyguardLocked(false)
                             syncAudioSpectrumState()
                             if (!unlockCompletedThisWake && windowMgr?.hasLiveKey(KEY_UNLOCK) == true) {
-                                // Завершаем уже показанный на экране блокировки замок, если ранний хук не успел
                                 triggerUnlockSuccess(ttlMs = 520L)
                             } else {
-                                // Анимация уже отыграла ДО разблокировки — не запускаем её повторно после выхода на рабочий стол
                                 windowMgr?.removeByKey(KEY_UNLOCK)
                             }
                         }
@@ -2534,9 +2629,10 @@ class ColorOSIslandModule : XposedModule() {
                             refreshAllCutoutSpacers()
                             syncKeyguardState(ctx)
                             publishPrivacyState()
-                            if (!cfg.alwaysShowOnAudio && isAudioFallbackMedia) {
+                            if (!cfg.enabled || !cfg.showMedia || (!cfg.alwaysShowOnAudio && isAudioFallbackMedia)) {
                                 clearMedia()
                             } else {
+                                if (currentMediaEvent == null) refreshActiveMediaSessions()
                                 syncAudioSpectrumState()
                             }
                         }
@@ -2671,14 +2767,19 @@ class ColorOSIslandModule : XposedModule() {
         val pct = (if (pctFromSticky in 1..100) pctFromSticky else bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 50)
             .coerceIn(1, 100)
 
-        val rawCur = abs(bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: 0L).toDouble()
+        val rawLong = bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: 0L
+        val rawCur = if (rawLong == Long.MIN_VALUE) 0.0 else abs(rawLong.toDouble())
         val voltMv = (sticky?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 4000) ?: 4000).toDouble()
 
-        // Автоопределение мкА vs мА (разные ядра SM6225 / tapas отдают либо uA, либо mA)
-        val curA = if (rawCur > 25_000.0) rawCur / 1_000_000.0 else rawCur / 1_000.0
+        // Автоопределение мкА vs мА без 1000x завышения trickle-токов (SM6225/tapas отдаёт uA)
+        val curA = when {
+            rawCur >= 100_000.0 -> rawCur / 1_000_000.0
+            rawCur in 100.0..12_000.0 -> rawCur / 1_000.0
+            else -> 0.0
+        }
         val voltV = if (voltMv > 100.0) voltMv / 1000.0 else voltMv
         val watts = curA * voltV
-        val wattsLabel = if (watts in 1.0..250.0) String.format(Locale.US, "%.1fW", watts) else "VOOC"
+        val wattsLabel = if (watts in 1.0..160.0) String.format(Locale.US, "%.1fW", watts) else "VOOC"
 
         val isPowerSave = runCatching {
             ctx.getSystemService(android.os.PowerManager::class.java)?.isPowerSaveMode == true
@@ -2753,7 +2854,7 @@ class ColorOSIslandModule : XposedModule() {
     private fun refreshChargingWattsIfVisible(ctx: Context, batteryIntent: Intent?) {
         val cur = windowMgr?.view?.currentEvent() ?: return
         if (cur.key == "charging" && windowMgr?.view?.currentMode() != FluidMode.HIDDEN) {
-            windowMgr?.view?.updateInPlace(buildChargingEvent(ctx, batteryIntent))
+            windowMgr?.updateTransientInPlace(buildChargingEvent(ctx, batteryIntent))
         }
     }
 
@@ -2779,6 +2880,9 @@ class ColorOSIslandModule : XposedModule() {
         val now = System.currentTimeMillis()
         when (kind) {
             "media" -> {
+                stopMediaTicker()
+                activeMediaController = null
+                isAudioFallbackMedia = false
                 val ev = FluidEvent(
                     key = "media_active",
                     type = FluidType.MEDIA,
@@ -2793,6 +2897,7 @@ class ColorOSIslandModule : XposedModule() {
                 )
                 currentMediaEvent = ev
                 windowMgr?.updateMedia(ev)
+                controlCenterMgr?.notifyMediaUpdated()
                 syncAudioSpectrumState()
             }
             "call" -> {
@@ -2893,15 +2998,18 @@ class ColorOSIslandModule : XposedModule() {
             "low_battery" -> showLowBatteryCapsule(ctx, 18)
             "unlock" -> showUnlockDemoSequence()
             "ringer" -> {
-                val nextMode = if (lastRingerMode == AudioManager.RINGER_MODE_SILENT) {
+                val nextMode = if (demoRingerSilent) {
                     AudioManager.RINGER_MODE_NORMAL
                 } else {
                     AudioManager.RINGER_MODE_SILENT
                 }
-                lastRingerMode = nextMode
+                demoRingerSilent = !demoRingerSilent
                 showRingerCapsule(nextMode)
             }
             "stack" -> {
+                stopMediaTicker()
+                activeMediaController = null
+                isAudioFallbackMedia = false
                 val mediaEv = FluidEvent(
                     key = "media_active",
                     type = FluidType.MEDIA,
@@ -2916,6 +3024,7 @@ class ColorOSIslandModule : XposedModule() {
                 )
                 currentMediaEvent = mediaEv
                 windowMgr?.updateMedia(mediaEv)
+                controlCenterMgr?.notifyMediaUpdated()
                 syncAudioSpectrumState()
                 windowMgr?.upsertLive(
                     FluidEvent(

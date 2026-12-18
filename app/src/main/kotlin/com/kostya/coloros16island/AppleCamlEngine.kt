@@ -191,7 +191,9 @@ object AppleCamlEngine {
         val scaleY: Float = 1f,
         val rotXRad: Float = 0f,
         val rotYRad: Float = 0f,
-        val rotZRad: Float = 0f
+        val rotZRad: Float = 0f,
+        val tx: Float = 0f,
+        val ty: Float = 0f
     )
 
     data class LayerDef(
@@ -222,6 +224,7 @@ object AppleCamlEngine {
         val beginTime: Float,
         val gaussianBlurRadius: Float,
         val biasAmount: Float,
+        val hasBiasFilter: Boolean = false,
         // CAShapeLayer
         val path: ParsedPath?,
         val fillColor: Int?,
@@ -243,6 +246,7 @@ object AppleCamlEngine {
         val alignmentMode: String?,
         // CAPortalLayer
         val portalSourceId: String?,
+        val matchesPosition: Boolean = false,
         // CAReplicatorLayer
         val instanceCount: Int = 1,
         val instanceTransform: TransformSpec? = null,
@@ -511,28 +515,30 @@ object AppleCamlEngine {
         val ax = anchor.getOrElse(0) { 0.5f }
         val ay = anchor.getOrElse(1) { 0.5f }
 
-        val opacity = parser.getAttributeValue(null, "opacity")?.toFloatOrNull() ?: 1f
+        val opacity = parser.getAttributeValue(null, "opacity").toFiniteFloatOrNull() ?: 1f
         val hidden = isBoolTrue(parser.getAttributeValue(null, "hidden"))
         val masksToBounds = isBoolTrue(parser.getAttributeValue(null, "masksToBounds"))
         val geometryFlipped = isBoolTrue(parser.getAttributeValue(null, "geometryFlipped"))
-        val cornerRadius = parser.getAttributeValue(null, "cornerRadius")?.toFloatOrNull() ?: 0f
+        val cornerRadius = parser.getAttributeValue(null, "cornerRadius").toFiniteFloatOrNull() ?: 0f
         val continuousCorners = isBoolTrue(parser.getAttributeValue(null, "continuousCorners")) ||
             parser.getAttributeValue(null, "cornerCurve") == "continuous"
         var bgColor = parseColor(parser.getAttributeValue(null, "backgroundColor"))
         var borderColor = parseColor(parser.getAttributeValue(null, "borderColor"))
-        val borderWidth = parser.getAttributeValue(null, "borderWidth")?.toFloatOrNull() ?: 0f
+        val borderWidth = parser.getAttributeValue(null, "borderWidth").toFiniteFloatOrNull() ?: 0f
         val transform = parseTransform(parser.getAttributeValue(null, "transform"))
         val instanceCount = parser.getAttributeValue(null, "instanceCount")?.toIntOrNull() ?: 1
         val instanceTransformAttr = parser.getAttributeValue(null, "instanceTransform")
         val instanceTransform = if (!instanceTransformAttr.isNullOrEmpty()) parseTransform(instanceTransformAttr) else null
         val contentsMultiplyColor = parseColor(parser.getAttributeValue(null, "contentsMultiplyColor"))
-        val layerBeginTime = parser.getAttributeValue(null, "beginTime")?.toFloatOrNull() ?: 0f
+        val layerBeginTime = parser.getAttributeValue(null, "beginTime").toFiniteFloatOrNull() ?: 0f
+        val matchesPosition = isBoolTrue(parser.getAttributeValue(null, "matchesPosition"))
 
-        // Shape attributes
+        // Shape attributes (CoreAnimation CAShapeLayer defaults fillColor to opaque black when omitted)
         val path = ParsedPath.parse(parser.getAttributeValue(null, "path"))
         var fillColor = parseColor(parser.getAttributeValue(null, "fillColor"))
+            ?: if (kind == LayerKind.SHAPE) Color.BLACK else null
         var strokeColor = parseColor(parser.getAttributeValue(null, "strokeColor"))
-        val lineWidth = parser.getAttributeValue(null, "lineWidth")?.toFloatOrNull() ?: 1f
+        val lineWidth = parser.getAttributeValue(null, "lineWidth").toFiniteFloatOrNull() ?: 1f
         val lineCap = parser.getAttributeValue(null, "lineCap")
         val lineJoin = parser.getAttributeValue(null, "lineJoin")
         val fillRule = parser.getAttributeValue(null, "fillRule")
@@ -547,15 +553,16 @@ object AppleCamlEngine {
         val gradColors = ArrayList<Int>(4)
 
         // Text attributes
-        val textString = parser.getAttributeValue(null, "string")
-        val fontSize = parser.getAttributeValue(null, "fontSize")?.toFloatOrNull() ?: 24f
+        var textString = parser.getAttributeValue(null, "string")
+        val fontSize = parser.getAttributeValue(null, "fontSize").toFiniteFloatOrNull() ?: 24f
         var foregroundColor = parseColor(parser.getAttributeValue(null, "foregroundColor"))
         val alignmentMode = parser.getAttributeValue(null, "alignmentMode")
 
         var compositingFilter: String? = null
         var contentsSrc: String? = null
         var gaussianBlur = 0f
-        var biasAmount = 0f
+        var biasAmount = 0.5f
+        var hasBiasFilter = false
         var portalSourceId: String? = null
         var maskLayer: LayerDef? = null
         val sublayers = ArrayList<LayerDef>()
@@ -584,17 +591,25 @@ object AppleCamlEngine {
                     skipElement(parser)
                 }
                 "fillColor" -> {
-                    parseColor(
-                        parser.getAttributeValue(null, "value"),
-                        parser.getAttributeValue(null, "opacity")
-                    )?.let { fillColor = it }
+                    if (parser.getAttributeValue(null, "type") == "nil") {
+                        fillColor = null
+                    } else {
+                        parseColor(
+                            parser.getAttributeValue(null, "value"),
+                            parser.getAttributeValue(null, "opacity")
+                        )?.let { fillColor = it }
+                    }
                     skipElement(parser)
                 }
                 "strokeColor" -> {
-                    parseColor(
-                        parser.getAttributeValue(null, "value"),
-                        parser.getAttributeValue(null, "opacity")
-                    )?.let { strokeColor = it }
+                    if (parser.getAttributeValue(null, "type") == "nil") {
+                        strokeColor = null
+                    } else {
+                        parseColor(
+                            parser.getAttributeValue(null, "value"),
+                            parser.getAttributeValue(null, "opacity")
+                        )?.let { strokeColor = it }
+                    }
                     skipElement(parser)
                 }
                 "foregroundColor" -> {
@@ -602,6 +617,10 @@ object AppleCamlEngine {
                         parser.getAttributeValue(null, "value"),
                         parser.getAttributeValue(null, "opacity")
                     )?.let { foregroundColor = it }
+                    skipElement(parser)
+                }
+                "string" -> {
+                    textString = parser.getAttributeValue(null, "value")
                     skipElement(parser)
                 }
                 "contents" -> {
@@ -631,9 +650,10 @@ object AppleCamlEngine {
                             val fn = parser.getAttributeValue(null, "filter") ?: parser.getAttributeValue(null, "name")
                             if (isEnabled) {
                                 if (fn == "gaussianBlur") {
-                                    gaussianBlur = parser.getAttributeValue(null, "inputRadius")?.toFloatOrNull() ?: 0f
+                                    gaussianBlur = parser.getAttributeValue(null, "inputRadius").toFiniteFloatOrNull() ?: 0f
                                 } else if (fn == "bias") {
-                                    biasAmount = parser.getAttributeValue(null, "inputAmount")?.toFloatOrNull() ?: 0f
+                                    hasBiasFilter = true
+                                    biasAmount = parser.getAttributeValue(null, "inputAmount").toFiniteFloatOrNull() ?: 0.5f
                                 }
                             }
                             skipElement(parser)
@@ -700,6 +720,7 @@ object AppleCamlEngine {
             beginTime = layerBeginTime,
             gaussianBlurRadius = gaussianBlur,
             biasAmount = biasAmount,
+            hasBiasFilter = hasBiasFilter,
             path = path,
             fillColor = fillColor,
             strokeColor = strokeColor,
@@ -717,6 +738,7 @@ object AppleCamlEngine {
             foregroundColor = foregroundColor,
             alignmentMode = alignmentMode,
             portalSourceId = portalSourceId,
+            matchesPosition = matchesPosition,
             instanceCount = instanceCount,
             instanceTransform = instanceTransform,
             mask = maskLayer,
@@ -730,7 +752,6 @@ object AppleCamlEngine {
         outStates: MutableMap<String, StateDef>,
         outTransitions: MutableList<TransitionDef>
     ): LayerDef {
-        // A <mask type="CAShapeLayer" ...> carries the exact same attributes as a layer!
         val maskType = parser.getAttributeValue(null, "type") ?: "CALayer"
         val layer = parseLayer(parser, outStates, outTransitions)
         val kind = when (maskType) {
@@ -739,7 +760,12 @@ object AppleCamlEngine {
             "CATextLayer" -> LayerKind.TEXT
             else -> LayerKind.CALAYER
         }
-        return layer.copy(kind = kind)
+        val fixedFill = if (kind == LayerKind.SHAPE && layer.fillColor == null && layer.strokeColor == null) {
+            Color.BLACK
+        } else {
+            layer.fillColor
+        }
+        return layer.copy(kind = kind, fillColor = fixedFill)
     }
 
     private fun parseColorsBlock(parser: XmlPullParser, out: MutableList<Int>) {
@@ -850,21 +876,24 @@ object AppleCamlEngine {
             else -> AnimKind.BASIC
         }
         val keyPath = parser.getAttributeValue(null, "keyPath") ?: fallbackKey ?: ""
-        val duration = parser.getAttributeValue(null, "duration")?.toFloatOrNull() ?: 0.35f
-        val beginTime = parser.getAttributeValue(null, "beginTime")?.toFloatOrNull() ?: 0f
-        val speed = parser.getAttributeValue(null, "speed")?.toFloatOrNull() ?: 1f
+        val duration = parser.getAttributeValue(null, "duration").toFiniteFloatOrNull() ?: 0.35f
+        val beginTime = parser.getAttributeValue(null, "beginTime").toFiniteFloatOrNull() ?: 0f
+        val speed = parser.getAttributeValue(null, "speed").toFiniteFloatOrNull() ?: 1f
         val autoreverses = isBoolTrue(parser.getAttributeValue(null, "autoreverses"))
         val repeatStr = parser.getAttributeValue(null, "repeatCount")
         val repeatCount = when {
             repeatStr == null -> 1f
             repeatStr.equals("inf", true) || repeatStr.equals("infinity", true) -> Float.POSITIVE_INFINITY
-            else -> repeatStr.toFloatOrNull() ?: 1f
+            else -> {
+                val parsed = repeatStr.toFiniteFloatOrNull()
+                if (parsed == null || parsed <= 0f) 1f else parsed
+            }
         }
         val timing = CubicBezierTiming.parse(parser.getAttributeValue(null, "timingFunction"))
-        val mass = parser.getAttributeValue(null, "mass")?.toFloatOrNull() ?: 1f
-        val stiffness = parser.getAttributeValue(null, "stiffness")?.toFloatOrNull() ?: 300f
-        val damping = parser.getAttributeValue(null, "damping")?.toFloatOrNull() ?: 30f
-        val initVel = parser.getAttributeValue(null, "velocity")?.toFloatOrNull() ?: 0f
+        val mass = parser.getAttributeValue(null, "mass").toFiniteFloatOrNull() ?: 1f
+        val stiffness = parser.getAttributeValue(null, "stiffness").toFiniteFloatOrNull() ?: 300f
+        val damping = parser.getAttributeValue(null, "damping").toFiniteFloatOrNull() ?: 30f
+        val initVel = parser.getAttributeValue(null, "velocity").toFiniteFloatOrNull() ?: 0f
 
         var fromVal: Any? = null
         var toVal: Any? = null
@@ -932,7 +961,7 @@ object AppleCamlEngine {
         return AnimationDef(
             kind = kind,
             keyPath = keyPath,
-            duration = duration.coerceAtLeast(0.01f),
+            duration = duration.coerceAtLeast(0f),
             beginTime = beginTime,
             speed = if (speed <= 0f) 1f else speed,
             autoreverses = autoreverses,
@@ -950,6 +979,9 @@ object AppleCamlEngine {
         )
     }
 
+    private fun String?.toFiniteFloatOrNull(): Float? =
+        this?.toFloatOrNull()?.takeIf { it.isFinite() }
+
     private fun isBoolTrue(v: String?): Boolean = v == "true" || v == "1"
 
     private fun parseTypedValue(parser: XmlPullParser): Any? {
@@ -957,14 +989,14 @@ object AppleCamlEngine {
         val raw = parser.getAttributeValue(null, "value")
         val op = parser.getAttributeValue(null, "opacity")
         return when (type) {
-            "real", "float", "double" -> raw?.toFloatOrNull() ?: 0f
-            "integer" -> raw?.toFloatOrNull() ?: 0f
+            "real", "float", "double" -> raw.toFiniteFloatOrNull() ?: 0f
+            "integer" -> raw.toFiniteFloatOrNull() ?: 0f
             "bool" -> isBoolTrue(raw)
             "CGColor" -> parseColor(raw, op)
             "CGPoint" -> parseFloatList(raw)
             "CGPath" -> ParsedPath.parse(raw)
             "string" -> raw ?: ""
-            else -> raw?.toFloatOrNull() ?: raw
+            else -> raw.toFiniteFloatOrNull() ?: raw
         }
     }
 
@@ -973,8 +1005,11 @@ object AppleCamlEngine {
         val raw = parser.getAttributeValue(null, "value")
         val op = parser.getAttributeValue(null, "opacity")
         return when (tag) {
-            "real", "integer" -> raw?.toFloatOrNull() ?: 0f
+            "real", "integer" -> raw.toFiniteFloatOrNull() ?: 0f
+            "bool" -> isBoolTrue(raw)
             "CGColor" -> parseColor(raw, op)
+            "CGPoint" -> parseFloatList(raw)
+            "CGPath" -> ParsedPath.parse(raw)
             "string" -> raw ?: ""
             else -> parseTypedValue(parser)
         }
@@ -993,7 +1028,7 @@ object AppleCamlEngine {
         if (raw.isNullOrBlank()) return FloatArray(0)
         val parts = raw.trim().split(Regex("\\s+"))
         val out = FloatArray(parts.size)
-        for (i in parts.indices) out[i] = parts[i].toFloatOrNull() ?: 0f
+        for (i in parts.indices) out[i] = parts[i].toFiniteFloatOrNull() ?: 0f
         return out
     }
 
@@ -1005,9 +1040,14 @@ object AppleCamlEngine {
      */
     fun parseColor(raw: String?, opacityAttr: String? = null): Int? {
         if (raw.isNullOrBlank()) return null
-        val f = parseFloatList(raw)
-        if (f.isEmpty()) return null
-        val opMult = opacityAttr?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 1f
+        val parts = raw.trim().split(Regex("\\s+"))
+        if (parts.isEmpty()) return null
+        val f = FloatArray(parts.size)
+        for (i in parts.indices) {
+            val v = parts[i].toFiniteFloatOrNull() ?: return null
+            f[i] = v
+        }
+        val opMult = opacityAttr.toFiniteFloatOrNull()?.coerceIn(0f, 1f) ?: 1f
         return when (f.size) {
             1 -> {
                 val g = (f[0].coerceIn(0f, 1f) * 255f).toInt()
@@ -1040,35 +1080,43 @@ object AppleCamlEngine {
         var rx = 0f
         var ry = 0f
         var rz = 0f
-        val regex = Regex("(scale|rotate)\\(([^)]+)\\)")
+        var tx = 0f
+        var ty = 0f
+        val regex = Regex("(scale|rotate|translate)\\(([^)]+)\\)")
         for (m in regex.findAll(raw)) {
             val fn = m.groupValues[1]
             val args = m.groupValues[2].split(',').map { it.trim() }
             if (fn == "scale") {
-                val a0 = args.getOrNull(0)?.toFloatOrNull() ?: 1f
-                val a1 = args.getOrNull(1)?.toFloatOrNull() ?: a0
+                val a0 = args.getOrNull(0).toFiniteFloatOrNull() ?: 1f
+                val a1 = args.getOrNull(1).toFiniteFloatOrNull() ?: a0
                 sx *= a0
                 sy *= a1
+            } else if (fn == "translate") {
+                tx += args.getOrNull(0).toFiniteFloatOrNull() ?: 0f
+                ty += args.getOrNull(1).toFiniteFloatOrNull() ?: 0f
             } else if (fn == "rotate") {
                 val angStr = args.getOrNull(0) ?: "0"
                 val rad = if (angStr.endsWith("deg")) {
-                    Math.toRadians((angStr.removeSuffix("deg").toFloatOrNull() ?: 0f).toDouble()).toFloat()
+                    Math.toRadians((angStr.removeSuffix("deg").toFiniteFloatOrNull() ?: 0f).toDouble()).toFloat()
                 } else {
-                    angStr.toFloatOrNull() ?: 0f
+                    angStr.toFiniteFloatOrNull() ?: 0f
                 }
                 if (args.size >= 4) {
-                    val ax = args[1].toFloatOrNull() ?: 0f
-                    val ay = args[2].toFloatOrNull() ?: 0f
-                    val az = args[3].toFloatOrNull() ?: 0f
-                    rx += rad * ax
-                    ry += rad * ay
-                    rz += rad * az
+                    val ax = args[1].toFiniteFloatOrNull() ?: 0f
+                    val ay = args[2].toFiniteFloatOrNull() ?: 0f
+                    val az = args[3].toFiniteFloatOrNull() ?: 0f
+                    val len = kotlin.math.sqrt(ax * ax + ay * ay + az * az)
+                    if (len > 1e-6f) {
+                        rx += rad * (ax / len)
+                        ry += rad * (ay / len)
+                        rz += rad * (az / len)
+                    }
                 } else {
                     rz += rad
                 }
             }
         }
-        return TransformSpec(sx, sy, rx, ry, rz)
+        return TransformSpec(sx, sy, rx, ry, rz, tx, ty)
     }
 
     // ═════════════════════════════════════════════════════════════════════════
@@ -1137,18 +1185,30 @@ object AppleCamlEngine {
             textString = def.textString
             pathDirty = true
         }
+
+        // Cached Skia render objects to avoid per-frame native allocations
+        var cachedBlurRadius: Float = -1f
+        var cachedBlurFilter: BlurMaskFilter? = null
+        var cachedBiasVal: Float = Float.NaN
+        var cachedBiasFilter: ColorMatrixColorFilter? = null
+        var cachedMulColor: Int = 0
+        var cachedMulFilter: PorterDuffColorFilter? = null
+        var cachedGradKey: Long = 0L
+        var cachedGradShader: LinearGradient? = null
     }
 
     private class ActiveAnim(
+        val target: LayerRuntime,
         val targetId: String,
         val keyPath: String,
         val def: AnimationDef,
-        var elapsed: Float = 0f,
+        var elapsed: Double = 0.0,
         val fromVal: Any?,
         val toVal: Any?,
         val spring: AppleSpringState? = null,
         val springY: AppleSpringState? = null,
-        var finished: Boolean = false
+        var finished: Boolean = false,
+        val isStatic: Boolean = false
     )
 
     class CamlInstance(val pkg: CamlPackageDef) {
@@ -1179,8 +1239,8 @@ object AppleCamlEngine {
 
         init {
             rootRt = buildRuntime(pkg.root)
-            // Kick off any static animations baked onto layers
-            installStaticAnimations(pkg.root)
+            // Kick off any static animations baked onto layers (including nameless-ID layers)
+            installStaticAnimations(rootRt)
         }
 
         private fun buildRuntime(def: LayerDef): LayerRuntime {
@@ -1192,12 +1252,43 @@ object AppleCamlEngine {
             return rt
         }
 
-        private fun installStaticAnimations(def: LayerDef) {
-            for (anim in def.staticAnimations) {
-                startDirectAnim(def.id, anim)
+        private fun installStaticAnimations(rt: LayerRuntime) {
+            val tid = rt.def.id.ifEmpty { rt.def.name }
+            for (anim in rt.def.staticAnimations) {
+                startDirectAnimFor(rt, tid, anim, isStatic = true)
             }
-            def.mask?.let { installStaticAnimations(it) }
-            for (c in def.sublayers) installStaticAnimations(c)
+            rt.mask?.let { installStaticAnimations(it) }
+            for (c in rt.sublayers) installStaticAnimations(c)
+        }
+
+        private fun bakeActivePathMorphs() {
+            for (a in activeAnims) {
+                if (!a.isStatic && a.keyPath == "path") {
+                    val rt = a.target
+                    val mt = rt.morphToPath
+                    if (mt != null) {
+                        rt.path = mt
+                        rt.morphFromPath = null
+                        rt.morphToPath = null
+                        rt.morphProgress = 1f
+                        rt.pathDirty = true
+                    }
+                }
+            }
+        }
+
+        private fun valuesEqual(a: Any?, b: Any?): Boolean {
+            if (a === b) return true
+            if (a is Float && b is Float) return abs(a - b) < 1e-4f
+            if (a is FloatArray && b is FloatArray) {
+                return a.size >= 2 && b.size >= 2 && abs(a[0] - b[0]) < 1e-4f && abs(a[1] - b[1]) < 1e-4f
+            }
+            return a == b
+        }
+
+        private fun addOrReplaceAnim(anim: ActiveAnim) {
+            activeAnims.removeAll { it.target === anim.target && it.keyPath == anim.keyPath && it.isStatic == anim.isStatic }
+            activeAnims.add(anim)
         }
 
         /**
@@ -1205,20 +1296,35 @@ object AppleCamlEngine {
          * "ON" -> "OFF", "green", "breathe", "Faceid", "success", "lowbattery", "lpm").
          */
         fun setState(stateName: String, animated: Boolean = true) {
-            if (stateName == currentState && activeAnims.isNotEmpty()) return
+            if (animated && stateName == currentState) return
             val prevState = currentState
             val resolvedTargets = resolveStateTargets(stateName)
             currentState = stateName
 
-            // Snapshot current values before updating
-            val prevSnapshot = HashMap<Pair<String, String>, Any?>()
-            for (entry in resolvedTargets) {
-                val rt = byId[entry.key.first] ?: continue
-                prevSnapshot[entry.key] = readProperty(rt, entry.key.second)
+            // Bake any interrupted CGPath morph before reading snapshots so shackles never snap back
+            bakeActivePathMorphs()
+
+            // Collect ALL keys that may change (new state, previous state, and any in-flight reverting anims)
+            val allModifiedKeys = LinkedHashSet<Pair<String, String>>()
+            allModifiedKeys.addAll(resolvedTargets.keys)
+            if (prevState.isNotEmpty()) {
+                allModifiedKeys.addAll(resolveStateTargets(prevState).keys)
+            }
+            for (a in activeAnims) {
+                if (!a.isStatic && a.targetId.isNotEmpty()) {
+                    allModifiedKeys.add(a.targetId to a.keyPath)
+                }
             }
 
-            // Clear previous non-looping or state animations
-            activeAnims.clear()
+            // Snapshot current values for ALL modified keys BEFORE any writeProperty runs
+            val prevSnapshot = HashMap<Pair<String, String>, Any?>(allModifiedKeys.size)
+            for (k in allModifiedKeys) {
+                val rt = byId[k.first] ?: continue
+                prevSnapshot[k] = readProperty(rt, k.second)
+            }
+
+            // Clear previous non-static state/transition animations (preserve baked static layer <animations>)
+            activeAnims.removeAll { !it.isStatic }
 
             if (!animated) {
                 resetAllToBase()
@@ -1240,12 +1346,6 @@ object AppleCamlEngine {
                 }
             }
 
-            // Compute full target map including properties reverting back to base layer defaults
-            val allModifiedKeys = LinkedHashSet<Pair<String, String>>()
-            allModifiedKeys.addAll(resolvedTargets.keys)
-            if (prevState.isNotEmpty()) {
-                allModifiedKeys.addAll(resolveStateTargets(prevState).keys)
-            }
             for (k in allModifiedKeys) {
                 val rt = byId[k.first] ?: continue
                 val fromV = prevSnapshot[k] ?: readProperty(rt, k.second)
@@ -1255,22 +1355,23 @@ object AppleCamlEngine {
                     readBaseProperty(rt.def, k.second)
                 }
                 val trAnim = animByTargetKey[k]
-                if (trAnim != null) {
-                    startTransitionAnim(k.first, k.second, trAnim, fromV, toV)
+                val isKeyframeOrRepeating = trAnim != null &&
+                    (trAnim.kind == AnimKind.KEYFRAME || trAnim.repeatCount.isInfinite() || trAnim.autoreverses)
+                if (trAnim != null && (!valuesEqual(fromV, toV) || isKeyframeOrRepeating)) {
+                    startTransitionAnim(rt, k.first, k.second, trAnim, fromV, toV)
                 } else {
-                    // Instant or default quick spring if no transition element specified
                     writeProperty(rt, k.second, toV)
                 }
             }
 
-            // Also run any transition elements whose key wasn't in resolvedTargets (e.g. keyframe bounce!)
+            // Also run any transition elements whose key wasn't in resolvedTargets (e.g. keyframe bounce / breathe!)
             for (tr in matchedTransitions) {
                 for (el in tr.elements) {
                     val pair = el.targetId to el.key
                     if (!allModifiedKeys.contains(pair)) {
                         val rt = byId[el.targetId] ?: continue
                         val cur = readProperty(rt, el.key)
-                        startTransitionAnim(el.targetId, el.key, el.anim, cur, cur)
+                        startTransitionAnim(rt, el.targetId, el.key, el.anim, cur, cur)
                     }
                 }
             }
@@ -1327,11 +1428,13 @@ object AppleCamlEngine {
             return out
         }
 
-        private fun installStateAddAnimations(stateName: String) {
+        private fun installStateAddAnimations(stateName: String, visited: MutableSet<String> = HashSet()) {
+            if (visited.size >= 8 || !visited.add(stateName)) return
             val st = pkg.states[stateName] ?: return
-            if (!st.basedOn.isNullOrEmpty()) installStateAddAnimations(st.basedOn)
+            if (!st.basedOn.isNullOrEmpty()) installStateAddAnimations(st.basedOn, visited)
             for (aa in st.addAnimations) {
-                startDirectAnim(aa.targetId, aa.anim)
+                val rt = byId[aa.targetId] ?: continue
+                startDirectAnimFor(rt, aa.targetId, aa.anim, isStatic = false)
             }
         }
 
@@ -1350,17 +1453,16 @@ object AppleCamlEngine {
             return out
         }
 
-        private fun startDirectAnim(targetId: String, anim: AnimationDef) {
-            val rt = byId[targetId] ?: return
+        private fun startDirectAnimFor(rt: LayerRuntime, targetId: String, anim: AnimationDef, isStatic: Boolean) {
             val cur = readProperty(rt, anim.keyPath)
             val fromV = anim.fromValue ?: cur
             val toV = anim.toValue ?: cur
-            // Respect negative layer beginTime phase offset (e.g. FaceID-Trailing 3D orbital rings)
-            val phaseOffset = if (rt.def.beginTime < 0f) (-rt.def.beginTime) * anim.speed else 0f
-            activeAnims.add(ActiveAnim(targetId, anim.keyPath, anim, phaseOffset, fromV, toV))
+            val phaseOffset = if (rt.def.beginTime < 0f) (-rt.def.beginTime).toDouble() else 0.0
+            addOrReplaceAnim(ActiveAnim(rt, targetId, anim.keyPath, anim, phaseOffset, fromV, toV, isStatic = isStatic))
         }
 
         private fun startTransitionAnim(
+            rt: LayerRuntime,
             targetId: String,
             keyPath: String,
             anim: AnimationDef,
@@ -1378,25 +1480,24 @@ object AppleCamlEngine {
                             damping = anim.damping,
                             velocity = anim.initialVelocity
                         )
-                        activeAnims.add(ActiveAnim(targetId, keyPath, anim, 0f, fromV, toV, spring = sp))
+                        addOrReplaceAnim(ActiveAnim(rt, targetId, keyPath, anim, 0.0, fromV, toV, spring = sp))
                     }
                     fromV is FloatArray && toV is FloatArray && fromV.size >= 2 && toV.size >= 2 -> {
                         val spX = AppleSpringState(fromV[0], toV[0], anim.mass, anim.stiffness, anim.damping)
                         val spY = AppleSpringState(fromV[1], toV[1], anim.mass, anim.stiffness, anim.damping)
-                        activeAnims.add(ActiveAnim(targetId, keyPath, anim, 0f, fromV, toV, spring = spX, springY = spY))
+                        addOrReplaceAnim(ActiveAnim(rt, targetId, keyPath, anim, 0.0, fromV, toV, spring = spX, springY = spY))
                     }
                     fromV is ParsedPath && toV is ParsedPath -> {
                         val sp = AppleSpringState(0f, 1f, anim.mass, anim.stiffness, anim.damping)
-                        activeAnims.add(ActiveAnim(targetId, keyPath, anim, 0f, fromV, toV, spring = sp))
+                        addOrReplaceAnim(ActiveAnim(rt, targetId, keyPath, anim, 0.0, fromV, toV, spring = sp))
                     }
                     else -> {
-                        // Color / boolean spring via normalized 0..1 spring progress
                         val sp = AppleSpringState(0f, 1f, anim.mass, anim.stiffness, anim.damping)
-                        activeAnims.add(ActiveAnim(targetId, keyPath, anim, 0f, fromV, toV, spring = sp))
+                        addOrReplaceAnim(ActiveAnim(rt, targetId, keyPath, anim, 0.0, fromV, toV, spring = sp))
                     }
                 }
             } else {
-                activeAnims.add(ActiveAnim(targetId, keyPath, anim, 0f, anim.fromValue ?: fromV, anim.toValue ?: toV))
+                addOrReplaceAnim(ActiveAnim(rt, targetId, keyPath, anim, 0.0, anim.fromValue ?: fromV, anim.toValue ?: toV))
             }
         }
 
@@ -1411,13 +1512,9 @@ object AppleCamlEngine {
             val it = activeAnims.iterator()
             while (it.hasNext()) {
                 val a = it.next()
-                val rt = byId[a.targetId]
-                if (rt == null) {
-                    it.remove()
-                    continue
-                }
-                a.elapsed += dt * a.def.speed
-                val localT = a.elapsed - a.def.beginTime
+                val rt = a.target
+                a.elapsed += dt.toDouble()
+                val localT = ((a.elapsed - a.def.beginTime.toDouble()) * a.def.speed.toDouble()).toFloat()
                 if (localT < 0f) {
                     anyAlive = true
                     continue
@@ -1426,10 +1523,12 @@ object AppleCamlEngine {
                     AnimKind.SPRING -> {
                         val sp = a.spring
                         if (sp != null) {
-                            val active1 = sp.step(dt * a.def.speed)
+                            val maxSpringSec = if (a.def.duration > 0f) max(a.def.duration * 2.5f, 2.5f) else 4.0f
+                            val timedOut = localT >= maxSpringSec
+                            val active1 = if (timedOut) { sp.value = sp.target; sp.velocity = 0f; false } else sp.step(dt * a.def.speed)
                             val spY = a.springY
                             if (spY != null) {
-                                val active2 = spY.step(dt * a.def.speed)
+                                val active2 = if (timedOut) { spY.value = spY.target; spY.velocity = 0f; false } else spY.step(dt * a.def.speed)
                                 writeProperty(rt, a.keyPath, floatArrayOf(sp.value, spY.value))
                                 if (!active1 && !active2) a.finished = true
                             } else if (a.fromVal is Float && a.toVal is Float) {
@@ -1460,11 +1559,13 @@ object AppleCamlEngine {
                         if (prog.second) a.finished = true
                         val eased = a.def.timingFunction.evaluate(prog.first)
                         applyInterpolated(rt, a.keyPath, a.fromVal, a.toVal, eased)
+                        wrapInfiniteElapsed(a, localT)
                     }
                     AnimKind.KEYFRAME -> {
                         val prog = computeCycleProgress(localT, a.def)
                         if (prog.second) a.finished = true
                         evaluateKeyframe(rt, a, prog.first)
+                        wrapInfiniteElapsed(a, localT)
                     }
                 }
                 if (a.finished) it.remove() else anyAlive = true
@@ -1473,8 +1574,20 @@ object AppleCamlEngine {
             return anyAlive
         }
 
+        private fun wrapInfiniteElapsed(a: ActiveAnim, localT: Float) {
+            if (!a.def.repeatCount.isInfinite()) return
+            val dur = a.def.duration
+            if (dur <= 0f) return
+            val cycleDur = (if (a.def.autoreverses) dur * 2.0 else dur.toDouble())
+            if (localT > cycleDur * 100.0 && a.def.speed > 0f) {
+                val periodParent = cycleDur / a.def.speed.toDouble()
+                a.elapsed = a.def.beginTime.toDouble() + ((a.elapsed - a.def.beginTime.toDouble()) % periodParent)
+            }
+        }
+
         private fun computeCycleProgress(localT: Float, def: AnimationDef): Pair<Float, Boolean> {
-            val dur = def.duration.coerceAtLeast(0.01f)
+            val dur = def.duration
+            if (dur <= 0f) return 1f to true
             val cycleDur = if (def.autoreverses) dur * 2f else dur
             val totalDur = if (def.repeatCount.isInfinite()) Float.POSITIVE_INFINITY else cycleDur * def.repeatCount
             val done = localT >= totalDur
@@ -1524,6 +1637,8 @@ object AppleCamlEngine {
             when {
                 fromV is Float && toV is Float -> writeProperty(rt, keyPath, fromV + (toV - fromV) * t)
                 fromV is Int && toV is Int -> writeProperty(rt, keyPath, ColorSpring.lerpColor(fromV, toV, t))
+                fromV is Int && toV == null -> writeProperty(rt, keyPath, ColorSpring.lerpColor(fromV, fromV and 0x00FFFFFF, t))
+                fromV == null && toV is Int -> writeProperty(rt, keyPath, ColorSpring.lerpColor(toV and 0x00FFFFFF, toV, t))
                 fromV is FloatArray && toV is FloatArray && fromV.size >= 2 && toV.size >= 2 -> {
                     writeProperty(
                         rt,
@@ -1703,7 +1818,16 @@ object AppleCamlEngine {
 
             canvas.save()
             if (!isRoot) {
-                canvas.translate(rt.posX, rt.posY)
+                if (rt.def.kind == LayerKind.PORTAL && rt.def.matchesPosition && !rt.def.portalSourceId.isNullOrEmpty()) {
+                    val src = byId[rt.def.portalSourceId]
+                    if (src != null) {
+                        canvas.translate(src.posX, src.posY)
+                    } else {
+                        canvas.translate(rt.posX, rt.posY)
+                    }
+                } else {
+                    canvas.translate(rt.posX, rt.posY)
+                }
             }
 
             // Apply 3D or 2D layer transform around anchorPoint
@@ -1790,14 +1914,17 @@ object AppleCamlEngine {
             drawLayerSelf(canvas, rt, drawAlpha, childYUp, portalDepth)
 
             // 2. Render sublayers in CAML order (with CAReplicatorLayer instanceCount / instanceTransform)
-            if (rt.def.kind == LayerKind.REPLICATOR && rt.def.instanceCount > 1) {
-                val count = rt.def.instanceCount.coerceAtMost(64)
+            if (rt.def.kind == LayerKind.REPLICATOR) {
+                val count = rt.def.instanceCount.coerceIn(0, 64)
                 val itf = rt.def.instanceTransform
                 val rcx = rt.def.boundsX + rt.boundsW * rt.def.anchorX
                 val rcy = rt.def.boundsY + rt.boundsH * rt.def.anchorY
                 for (inst in 0 until count) {
                     val rSave = canvas.save()
                     if (inst > 0 && itf != null) {
+                        if (itf.tx != 0f || itf.ty != 0f) {
+                            canvas.translate(itf.tx * inst, itf.ty * inst)
+                        }
                         canvas.translate(rcx, rcy)
                         if (abs(itf.rotZRad) > 0.0005f) {
                             val deg = Math.toDegrees((itf.rotZRad * inst).toDouble()).toFloat()
@@ -1806,7 +1933,9 @@ object AppleCamlEngine {
                         if (itf.scaleX != 1f || itf.scaleY != 1f) {
                             val sx = Math.pow(itf.scaleX.toDouble(), inst.toDouble()).toFloat()
                             val sy = Math.pow(itf.scaleY.toDouble(), inst.toDouble()).toFloat()
-                            canvas.scale(sx, sy)
+                            if (sx.isFinite() && sy.isFinite() && abs(sx) < 100f && abs(sy) < 100f) {
+                                canvas.scale(sx, sy)
+                            }
                         }
                         canvas.translate(-rcx, -rcy)
                     }
@@ -1867,20 +1996,24 @@ object AppleCamlEngine {
             }
         }
 
-        private fun drawLayerSelf(canvas: Canvas, rt: LayerRuntime, alpha: Float, yUp: Boolean, portalDepth: Int = 0) {
-            val bx = rt.def.boundsX
-            val by = rt.def.boundsY
-            val bw = rt.boundsW
-            val bh = rt.boundsH
+        private fun getCachedBlur(rt: LayerRuntime): BlurMaskFilter? {
+            if (rt.gaussianBlur <= 0.35f) return null
+            val r = rt.gaussianBlur.coerceAtMost(24f)
+            if (rt.cachedBlurFilter == null || abs(rt.cachedBlurRadius - r) > 0.05f) {
+                rt.cachedBlurRadius = r
+                rt.cachedBlurFilter = BlurMaskFilter(r, BlurMaskFilter.Blur.NORMAL)
+            }
+            return rt.cachedBlurFilter
+        }
 
-            // Optional bias / blur setup
-            val blurMask = if (rt.gaussianBlur > 0.35f) {
-                BlurMaskFilter(rt.gaussianBlur.coerceAtMost(24f), BlurMaskFilter.Blur.NORMAL)
-            } else null
-
-            val biasFilter = if (abs(rt.biasAmount) > 0.01f) {
-                val b = (rt.biasAmount * 255f).coerceIn(-255f, 255f)
-                ColorMatrixColorFilter(
+        private fun getCachedBias(rt: LayerRuntime): ColorMatrixColorFilter? {
+            if (!rt.def.hasBiasFilter) return null
+            val delta = rt.biasAmount - 0.5f
+            if (abs(delta) <= 0.005f) return null
+            if (rt.cachedBiasFilter == null || abs(rt.cachedBiasVal - delta) > 0.002f) {
+                rt.cachedBiasVal = delta
+                val b = (delta * 255f).coerceIn(-255f, 255f)
+                rt.cachedBiasFilter = ColorMatrixColorFilter(
                     ColorMatrix(
                         floatArrayOf(
                             1f, 0f, 0f, 0f, b,
@@ -1890,16 +2023,28 @@ object AppleCamlEngine {
                         )
                     )
                 )
-            } else null
+            }
+            return rt.cachedBiasFilter
+        }
 
-            // CAPortalLayer: mirror target sourceLayer including transform & sublayers (e.g. StyleMode.ca #7 -> #1)
+        private fun drawLayerSelf(canvas: Canvas, rt: LayerRuntime, alpha: Float, yUp: Boolean, portalDepth: Int = 0) {
+            val bx = rt.def.boundsX
+            val by = rt.def.boundsY
+            val bw = rt.boundsW
+            val bh = rt.boundsH
+
+            val blurMask = getCachedBlur(rt)
+            val biasFilter = getCachedBias(rt)
+
+            // CAPortalLayer: mirror target sourceLayer including visibility, opacity, blur & sublayers
             if (rt.def.kind == LayerKind.PORTAL) {
                 if (portalDepth >= 4) return
                 val srcId = rt.def.portalSourceId
                 val src = if (!srcId.isNullOrEmpty()) byId[srcId] else null
-                if (src != null && src !== rt) {
+                if (src != null && src !== rt && !src.hidden) {
+                    val portalAlpha = (alpha * src.opacity).coerceIn(0f, 1f)
+                    if (portalAlpha <= 0.004f) return
                     canvas.save()
-                    // Center source layer inside portal bounds and apply source transform
                     canvas.translate(bx + bw * 0.5f, by + bh * 0.5f)
                     if (abs(src.rotZRad) > 0.0005f) {
                         canvas.rotate(Math.toDegrees(src.rotZRad.toDouble()).toFloat())
@@ -1916,10 +2061,12 @@ object AppleCamlEngine {
                     }
                     var pSave = -1
                     val pAlpha: Float
-                    if (srcHasBlend) {
+                    if (srcHasBlend || blurMask != null || biasFilter != null) {
                         layerPaint.reset()
                         layerPaint.isAntiAlias = true
-                        layerPaint.alpha = (alpha * 255f).toInt().coerceIn(0, 255)
+                        layerPaint.alpha = (portalAlpha * 255f).toInt().coerceIn(0, 255)
+                        layerPaint.maskFilter = blurMask
+                        layerPaint.colorFilter = biasFilter
                         val pad = max(src.boundsW, src.boundsH).coerceAtLeast(80f) * 1.6f
                         tmpRect.set(
                             src.def.boundsX - pad, src.def.boundsY - pad,
@@ -1928,7 +2075,7 @@ object AppleCamlEngine {
                         pSave = canvas.saveLayer(tmpRect, layerPaint)
                         pAlpha = 1f
                     } else {
-                        pAlpha = alpha
+                        pAlpha = portalAlpha
                     }
                     drawLayerSelf(canvas, src, pAlpha, yUp, portalDepth + 1)
                     for (child in src.sublayers) {
@@ -1974,14 +2121,20 @@ object AppleCamlEngine {
                     strokePaint.color = bc
                     strokePaint.alpha = (Color.alpha(bc) * alpha).toInt().coerceIn(0, 255)
                     strokePaint.maskFilter = blurMask
-                    val inset = rt.borderWidth * 0.5f
+                    val inset = min(rt.borderWidth * 0.5f, min(bw, bh) * 0.5f)
                     if (rt.cornerRadius > 0.1f) {
-                        canvas.drawRoundRect(
-                            bx + inset, by + inset, bx + bw - inset, by + bh - inset,
-                            (rt.cornerRadius - inset).coerceAtLeast(0f),
-                            (rt.cornerRadius - inset).coerceAtLeast(0f),
-                            strokePaint
-                        )
+                        val cr = (rt.cornerRadius - inset).coerceAtLeast(0f)
+                        if (rt.def.continuousCorners) {
+                            TapasDeviceProfile.buildIosSquirclePath(
+                                tmpPath, bx + inset, by + inset, bx + bw - inset, by + bh - inset, cr
+                            )
+                            canvas.drawPath(tmpPath, strokePaint)
+                        } else {
+                            canvas.drawRoundRect(
+                                bx + inset, by + inset, bx + bw - inset, by + bh - inset,
+                                cr, cr, strokePaint
+                            )
+                        }
                     } else {
                         canvas.drawRect(bx + inset, by + inset, bx + bw - inset, by + bh - inset, strokePaint)
                     }
@@ -1991,17 +2144,22 @@ object AppleCamlEngine {
             // CGImage contents (PNG from extracted .ca/assets/)
             rt.def.contentsSrc?.let { src ->
                 val bmp = pkg.bitmaps[src]
-                if (bmp != null && bw > 0f && bh > 0f) {
+                if (bmp != null && !bmp.isRecycled && bw > 0f && bh > 0f) {
                     bmpPaint.alpha = (alpha * 255f).toInt().coerceIn(0, 255)
                     bmpPaint.maskFilter = blurMask
                     val mulCol = rt.def.contentsMultiplyColor
                     bmpPaint.colorFilter = when {
-                        mulCol != null -> PorterDuffColorFilter(mulCol, PorterDuff.Mode.MULTIPLY)
+                        mulCol != null -> {
+                            if (rt.cachedMulFilter == null || rt.cachedMulColor != mulCol) {
+                                rt.cachedMulColor = mulCol
+                                rt.cachedMulFilter = PorterDuffColorFilter(mulCol, PorterDuff.Mode.MULTIPLY)
+                            }
+                            rt.cachedMulFilter
+                        }
                         else -> biasFilter
                     }
                     canvas.save()
                     if (yUp) {
-                        // Flip image upright in Y-up CoreAnimation space
                         canvas.translate(bx, by + bh)
                         canvas.scale(1f, -1f)
                         tmpRect.set(0f, 0f, bw, bh)
@@ -2025,9 +2183,22 @@ object AppleCamlEngine {
                 val y0 = by + bh * rt.def.startY
                 val x1 = bx + bw * rt.def.endX
                 val y1 = by + bh * rt.def.endY
-                fillPaint.shader = LinearGradient(x0, y0, x1, y1, rt.gradientColors, null, Shader.TileMode.CLAMP)
+                val gKey = (bw.toBits().toLong() shl 32) xor
+                    (bh.toBits().toLong() and 0xFFFFFFFFL) xor
+                    (rt.gradientColors[0].toLong() shl 16) xor
+                    rt.gradientColors[rt.gradientColors.lastIndex].toLong()
+                if (rt.cachedGradShader == null || rt.cachedGradKey != gKey) {
+                    rt.cachedGradKey = gKey
+                    rt.cachedGradShader = LinearGradient(x0, y0, x1, y1, rt.gradientColors, null, Shader.TileMode.CLAMP)
+                }
+                fillPaint.shader = rt.cachedGradShader
                 if (rt.cornerRadius > 0.1f) {
-                    canvas.drawRoundRect(bx, by, bx + bw, by + bh, rt.cornerRadius, rt.cornerRadius, fillPaint)
+                    if (rt.def.continuousCorners) {
+                        TapasDeviceProfile.buildIosSquirclePath(tmpPath, bx, by, bx + bw, by + bh, rt.cornerRadius)
+                        canvas.drawPath(tmpPath, fillPaint)
+                    } else {
+                        canvas.drawRoundRect(bx, by, bx + bw, by + bh, rt.cornerRadius, rt.cornerRadius, fillPaint)
+                    }
                 } else {
                     canvas.drawRect(bx, by, bx + bw, by + bh, fillPaint)
                 }
@@ -2102,12 +2273,17 @@ object AppleCamlEngine {
                     "right" -> Paint.Align.RIGHT
                     else -> Paint.Align.CENTER
                 }
+                val textAnchorX = when (rt.def.alignmentMode) {
+                    "left" -> bx
+                    "right" -> bx + bw
+                    else -> bx + bw * 0.5f
+                }
                 canvas.save()
                 if (yUp) {
-                    canvas.translate(bx + bw * 0.5f, by + bh * 0.5f)
+                    canvas.translate(textAnchorX, by + bh * 0.5f)
                     canvas.scale(1f, -1f)
                 } else {
-                    canvas.translate(bx + bw * 0.5f, by + bh * 0.5f)
+                    canvas.translate(textAnchorX, by + bh * 0.5f)
                 }
                 val fm = textPaint.fontMetrics
                 val baseline = -(fm.ascent + fm.descent) * 0.5f

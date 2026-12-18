@@ -81,4 +81,7 @@ data class FluidEvent(
     val connectedDevices: Int = 0,
     // Реальные интерактивные кнопки действий в раскрытой карточке
     val actions: List<FluidAction> = emptyList()
-)
+) {
+    override fun toString(): String =
+        "FluidEvent(key=$key, type=$type, pkg=$packageName, persistent=$persistent, playing=$isPlaying)"
+}

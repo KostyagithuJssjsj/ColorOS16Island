@@ -15,6 +15,7 @@ import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import java.util.concurrent.ConcurrentHashMap
 
 class FluidWindowManager(private val context: Context) {
 
@@ -32,7 +33,7 @@ class FluidWindowManager(private val context: Context) {
     }
 
     private data class TimedTransient(
-        val event: FluidEvent,
+        var event: FluidEvent,
         var expiresAtMs: Long
     )
 
@@ -48,26 +49,46 @@ class FluidWindowManager(private val context: Context) {
     private var attached = false
     private var fullscreenHidden = false
     private var keyguardLocked = false
+    private var controlCenterOpen = false
     private var privacyCamActive = false
     private var privacyMicActive = false
     private var pendingFullscreenTask: Runnable? = null
+    private var pendingBoundsTask: Runnable? = null
     private var lastReportedVisible = false
 
-    // Единый стек живых активностей (Звонок, Запись, Таймер/Секундомер, Навигация, Загрузка, Медиа, Фонарик)
+    // Единый стек живых активностей + потокобезопасный индекс ключей для hasLiveKey()
     private val liveActivities = LinkedHashMap<String, FluidEvent>()
+    private val liveKeyIndex = ConcurrentHashMap.newKeySet<String>()
     private var pinnedLiveKey: String? = null
 
-    // Стек временных уведомлений / зарядки / BT (позволяет даже 2 уведомлениям стакаться в каплю!)
+    // Стек временных уведомлений / зарядки / BT
     private val transientStack = ArrayList<TimedTransient>()
     private var ttlRunnable: Runnable? = null
+    private val initRenderTask = Runnable { renderTopEvent(allowExpandIncoming = false) }
 
     init {
         view.visibility = View.INVISIBLE
+        view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                attached = true
+            }
+            override fun onViewDetachedFromWindow(v: View) {
+                attached = false
+            }
+        })
         view.onRequestWindowBounds = { w, h, watchOutside, touchable ->
             if (Looper.myLooper() == Looper.getMainLooper()) {
+                pendingBoundsTask?.let { main.removeCallbacks(it) }
+                pendingBoundsTask = null
                 updateWindowBounds(w, h, watchOutside, touchable)
             } else {
-                main.post { updateWindowBounds(w, h, watchOutside, touchable) }
+                val task = Runnable {
+                    pendingBoundsTask = null
+                    updateWindowBounds(w, h, watchOutside, touchable)
+                }
+                pendingBoundsTask?.let { main.removeCallbacks(it) }
+                pendingBoundsTask = task
+                main.post(task)
             }
         }
         view.onVisibilityActiveChanged = { active ->
@@ -103,8 +124,7 @@ class FluidWindowManager(private val context: Context) {
         view.onSelectStacked = { key ->
             selectStackedByKey(key)
         }
-        // Показываем постоянную чёрную капсулу iOS сразу после старта SystemUI, если опция включена
-        main.postDelayed({ renderTopEvent(allowExpandIncoming = false) }, 350L)
+        main.postDelayed(initRenderTask, 350L)
     }
 
     private fun reportVisibility(visible: Boolean) {
@@ -200,17 +220,21 @@ class FluidWindowManager(private val context: Context) {
     private fun orderedLiveList(): List<FluidEvent> =
         liveActivities.values.sortedByDescending { it.type.priority }
 
+    private fun visibleLiveList(): List<FluidEvent> {
+        val live = orderedLiveList()
+        val hasNonPrivacy = live.any { it.type != FluidType.PRIVACY }
+        return if (hasNonPrivacy) live.filter { it.type != FluidType.PRIVACY } else live
+    }
+
     private fun pickTopLive(): FluidEvent? {
-        val list = orderedLiveList()
+        val list = visibleLiveList()
         if (list.isEmpty()) return null
-        // Только ВХОДЯЩИЙ (звенящий) звонок принудительно перехватывает главный слот;
-        // во время уже принятого разговора пользователь может свободно переключаться на каплю!
         val incomingCall = list.firstOrNull { it.type == FluidType.CALL && it.isIncomingCall }
         if (incomingCall != null) {
             pinnedLiveKey = incomingCall.key
             return incomingCall
         }
-        val pinned = pinnedLiveKey?.let { liveActivities[it] }
+        val pinned = pinnedLiveKey?.let { key -> list.firstOrNull { it.key == key } }
         return pinned ?: list.first()
     }
 
@@ -250,7 +274,7 @@ class FluidWindowManager(private val context: Context) {
     /** Собирает полный упорядоченный стек активных событий (primary + капля + остальные для свитчера). */
     private fun buildDisplayStack(): List<FluidEvent> {
         pruneExpiredTransients()
-        val live = orderedLiveList()
+        val live = visibleLiveList()
         val topLive = pickTopLive()
         val incomingCall = live.firstOrNull { it.type == FluidType.CALL && it.isIncomingCall }
 
@@ -263,23 +287,12 @@ class FluidWindowManager(private val context: Context) {
 
         if (incomingCall != null) {
             addUnique(incomingCall)
-            for (ev in live) {
-                if (ev.type != FluidType.PRIVACY) addUnique(ev)
-            }
+            for (ev in live) addUnique(ev)
             for (t in transientStack) addUnique(t.event)
         } else {
-            val hasNonPrivacyLive = live.any { it.type != FluidType.PRIVACY }
-            // Актуальные временные события идут первыми, а живая активность уходит в каплю!
             for (t in transientStack) addUnique(t.event)
-            if (topLive != null && !(hasNonPrivacyLive && topLive.type == FluidType.PRIVACY)) {
-                addUnique(topLive)
-            }
-            for (ev in live) {
-                // Как на настоящем iPhone: если уже есть активный звонок/музыка/запись/таймер,
-                // точка камеры/микрофона рисуется ВНУТРИ капсулы — отдельная капля PRIVACY не дублируется!
-                if (hasNonPrivacyLive && ev.type == FluidType.PRIVACY) continue
-                addUnique(ev)
-            }
+            addUnique(topLive)
+            for (ev in live) addUnique(ev)
         }
         return out
     }
@@ -294,7 +307,7 @@ class FluidWindowManager(private val context: Context) {
 
     private fun renderTopEventInternal(allowExpandIncoming: Boolean, keepExpanded: Boolean) {
         val cfg = FluidConfig.current
-        if (!cfg.enabled) {
+        if (!cfg.enabled || controlCenterOpen) {
             view.setIdlePillAllowed(false)
             view.setStackState(null, emptyList(), 0, 0)
             view.bind(null)
@@ -312,7 +325,6 @@ class FluidWindowManager(private val context: Context) {
             return
         }
 
-        // Если включено «Всегда при любом звуке» — не прячем остров даже в полноэкранном YouTube/видео!
         val keepInFullscreen = incomingCall != null ||
             (cfg.alwaysShowOnAudio && playingAudio != null)
         if (fullscreenHidden && !keepInFullscreen) {
@@ -340,7 +352,7 @@ class FluidWindowManager(private val context: Context) {
 
         ensureAttached()
         view.setIdlePillAllowed(cfg.alwaysShowIdlePill)
-        val liveList = orderedLiveList()
+        val liveList = visibleLiveList()
         val liveIdx = if (transientStack.isEmpty() && liveList.size > 1) {
             liveList.indexOfFirst { it.key == target.key }.coerceAtLeast(0)
         } else 0
@@ -382,8 +394,6 @@ class FluidWindowManager(private val context: Context) {
         }
 
         if (liveActivities.containsKey(key)) {
-            // Если пользователь тапнул по капле живой активности пока висело временное уведомление —
-            // мягко переносим живую активность на главный экран, а временное уведомление убираем из топа
             if (transientStack.isNotEmpty()) {
                 transientStack.clear()
                 cancelTtl()
@@ -395,7 +405,8 @@ class FluidWindowManager(private val context: Context) {
 
     private fun cycleStack(delta: Int) {
         val keepExp = (view.currentMode() == FluidMode.EXPANDED)
-        val liveList = orderedLiveList()
+        pruneExpiredTransients()
+        val liveList = visibleLiveList()
         if (transientStack.isEmpty()) {
             if (liveList.size < 2) return
             val curKey = view.currentEvent()?.key ?: pinnedLiveKey
@@ -408,7 +419,7 @@ class FluidWindowManager(private val context: Context) {
 
         val stack = buildDisplayStack()
         if (stack.size < 2) {
-            dismissTransientByKey(transientStack[0].event.key)
+            transientStack.firstOrNull()?.let { dismissTransientByKey(it.event.key) }
             return
         }
         val curKey = view.currentEvent()?.key
@@ -431,6 +442,7 @@ class FluidWindowManager(private val context: Context) {
             changed = true
         }
         if (liveActivities.remove(key) != null) {
+            liveKeyIndex.remove(key)
             if (pinnedLiveKey == key) pinnedLiveKey = null
             changed = true
         }
@@ -439,20 +451,55 @@ class FluidWindowManager(private val context: Context) {
         }
     }
 
+    private fun syncPrivacyEventInternal(cfg: FluidConfig) {
+        if (cfg.enabled && cfg.showPrivacyDots && (privacyCamActive || privacyMicActive)) {
+            val title = when {
+                privacyCamActive && privacyMicActive -> "Камера и микрофон"
+                privacyCamActive -> "Камера активна"
+                else -> "Микрофон активен"
+            }
+            val accent = if (privacyCamActive) ColorOSAssets.COLOR_PRIVACY_CAMERA else ColorOSAssets.COLOR_PRIVACY_MIC
+            val badge = when {
+                privacyCamActive && privacyMicActive -> "CAM+MIC"
+                privacyCamActive -> "CAM"
+                else -> "MIC"
+            }
+            val ev = FluidEvent(
+                key = "ios_privacy_indicator",
+                type = FluidType.PRIVACY,
+                title = title,
+                subtitle = "Используется в реальном времени",
+                badge = badge,
+                accentColor = accent,
+                persistent = true
+            )
+            liveActivities[ev.key] = ev
+            liveKeyIndex.add(ev.key)
+        } else if (liveActivities.remove("ios_privacy_indicator") != null) {
+            liveKeyIndex.remove("ios_privacy_indicator")
+            if (pinnedLiveKey == "ios_privacy_indicator") pinnedLiveKey = null
+        }
+    }
+
     fun applyConfig(cfg: FluidConfig) {
         main.post {
             if (!cfg.enabled) {
-                clearAll()
+                clearAllInternal()
+                detachWindowInternal()
             } else {
-                liveActivities.entries.removeAll { (_, ev) -> !isTypeEnabled(ev.type, cfg) }
+                liveActivities.entries.removeAll { (k, ev) ->
+                    val drop = !isTypeEnabled(ev.type, cfg)
+                    if (drop) liveKeyIndex.remove(k)
+                    drop
+                }
                 transientStack.removeAll { !isTypeEnabled(it.event.type, cfg) }
                 if (pinnedLiveKey != null && !liveActivities.containsKey(pinnedLiveKey)) {
                     pinnedLiveKey = null
                 }
+                syncPrivacyEventInternal(cfg)
                 view.applyConfig(cfg)
                 rescheduleTransientTicker()
                 renderTopEvent(allowExpandIncoming = false)
-                // Сразу обновляем состояние статус-бара если пользователь переключил тумблер
                 onIslandVisibilityChanged?.invoke(lastReportedVisible)
             }
         }
@@ -483,41 +530,27 @@ class FluidWindowManager(private val context: Context) {
         }
     }
 
+    fun setControlCenterOpen(open: Boolean) {
+        main.post {
+            if (controlCenterOpen == open) return@post
+            controlCenterOpen = open
+            renderTopEvent(allowExpandIncoming = false)
+        }
+    }
+
+    fun setScreenInteractive(interactive: Boolean) {
+        main.post {
+            view.setScreenInteractive(interactive)
+        }
+    }
+
     fun setPrivacyIndicators(cameraActive: Boolean, micActive: Boolean) {
         main.post {
             privacyCamActive = cameraActive
             privacyMicActive = micActive
             view.setPrivacyIndicators(cameraActive, micActive)
-            val cfg = FluidConfig.current
-            if (cfg.enabled && cfg.showPrivacyDots && (cameraActive || micActive)) {
-                val title = when {
-                    cameraActive && micActive -> "Камера и микрофон"
-                    cameraActive -> "Камера активна"
-                    else -> "Микрофон активен"
-                }
-                val accent = if (cameraActive) ColorOSAssets.COLOR_PRIVACY_CAMERA else ColorOSAssets.COLOR_PRIVACY_MIC
-                val badge = when {
-                    cameraActive && micActive -> "CAM+MIC"
-                    cameraActive -> "CAM"
-                    else -> "MIC"
-                }
-                val ev = FluidEvent(
-                    key = "ios_privacy_indicator",
-                    type = FluidType.PRIVACY,
-                    title = title,
-                    subtitle = "Используется в реальном времени",
-                    badge = badge,
-                    accentColor = accent,
-                    persistent = true
-                )
-                liveActivities[ev.key] = ev
-                renderTopEvent(allowExpandIncoming = false)
-            } else {
-                if (liveActivities.remove("ios_privacy_indicator") != null) {
-                    if (pinnedLiveKey == "ios_privacy_indicator") pinnedLiveKey = null
-                    renderTopEvent(allowExpandIncoming = false)
-                }
-            }
+            syncPrivacyEventInternal(FluidConfig.current)
+            renderTopEvent(allowExpandIncoming = false)
         }
     }
 
@@ -560,11 +593,23 @@ class FluidWindowManager(private val context: Context) {
         }
     }
 
+    /** Обновляет данные активного временного события в стеке (например, реальные Вт зарядки) без сброса TTL. */
+    fun updateTransientInPlace(event: FluidEvent) {
+        main.post {
+            val item = transientStack.firstOrNull { it.event.key == event.key } ?: return@post
+            item.event = event.copy(persistent = false)
+            val cur = view.currentEvent()
+            if (cur != null && cur.key == event.key && view.currentMode() != FluidMode.HIDDEN) {
+                view.updateInPlace(item.event)
+            }
+        }
+    }
+
     /** Атомарный переход замка из живого состояния на экране блокировки в короткую анимацию открытия без мерцания. */
     fun transitionUnlockToUnlocked(event: FluidEvent) {
         main.post {
             val cfg = FluidConfig.current
-            liveActivities.remove(event.key)
+            if (liveActivities.remove(event.key) != null) liveKeyIndex.remove(event.key)
             if (pinnedLiveKey == event.key) pinnedLiveKey = null
             if (!cfg.enabled || !cfg.showUnlockAnim || fullscreenHidden) {
                 renderTopEvent(allowExpandIncoming = false)
@@ -588,31 +633,38 @@ class FluidWindowManager(private val context: Context) {
     }
 
     fun upsertLive(event: FluidEvent) {
-        main.post {
-            val cfg = FluidConfig.current
-            if (!cfg.enabled || !isTypeEnabled(event.type, cfg)) return@post
-            val isNew = !liveActivities.containsKey(event.key)
-            val prev = liveActivities[event.key]
-            liveActivities[event.key] = event.copy(persistent = true)
+        main.post { upsertLiveInternal(event) }
+    }
 
-            if (isNew) {
-                val curPinned = pinnedLiveKey?.let { liveActivities[it] }
-                if (curPinned == null || event.type.priority >= curPinned.type.priority) {
-                    pinnedLiveKey = event.key
-                }
-            } else if (event.type == FluidType.CALL && event.isIncomingCall && prev?.isIncomingCall != true) {
+    private fun upsertLiveInternal(event: FluidEvent) {
+        val cfg = FluidConfig.current
+        if (!cfg.enabled || !isTypeEnabled(event.type, cfg)) return
+        val isNew = !liveActivities.containsKey(event.key)
+        val prev = liveActivities[event.key]
+        liveActivities[event.key] = event.copy(persistent = true)
+        liveKeyIndex.add(event.key)
+
+        if (transientStack.removeAll { it.event.key == event.key }) {
+            rescheduleTransientTicker()
+        }
+
+        if (isNew) {
+            val curPinned = pinnedLiveKey?.let { liveActivities[it] }
+            if (curPinned == null || event.type.priority >= curPinned.type.priority) {
                 pinnedLiveKey = event.key
             }
-
-            if (event.type == FluidType.CALL) {
-                cancelTtl()
-                transientStack.clear()
-            }
-
-            renderTopEvent(
-                allowExpandIncoming = isNew || (event.type == FluidType.CALL && event.isIncomingCall && prev?.isIncomingCall != true)
-            )
+        } else if (event.type == FluidType.CALL && event.isIncomingCall && prev?.isIncomingCall != true) {
+            pinnedLiveKey = event.key
         }
+
+        if (event.type == FluidType.CALL) {
+            cancelTtl()
+            transientStack.clear()
+        }
+
+        renderTopEvent(
+            allowExpandIncoming = isNew || (event.type == FluidType.CALL && event.isIncomingCall && prev?.isIncomingCall != true)
+        )
     }
 
     fun updateMedia(event: FluidEvent?) {
@@ -630,7 +682,7 @@ class FluidWindowManager(private val context: Context) {
             if (!cfg.enabled || !cfg.showMedia) return@post
             val normalized = event.copy(key = "media_active", persistent = true)
             if (!liveActivities.containsKey("media_active") || playingChanged) {
-                upsertLive(normalized)
+                upsertLiveInternal(normalized)
                 return@post
             }
             liveActivities["media_active"] = normalized
@@ -647,16 +699,39 @@ class FluidWindowManager(private val context: Context) {
         }
     }
 
-    fun hasLiveKey(key: String): Boolean = liveActivities.containsKey(key)
+    fun hasLiveKey(key: String): Boolean = liveKeyIndex.contains(key)
 
     fun clearAll() {
+        main.post { clearAllInternal() }
+    }
+
+    private fun clearAllInternal() {
+        cancelTtl()
+        transientStack.clear()
+        liveActivities.clear()
+        liveKeyIndex.clear()
+        pinnedLiveKey = null
+        renderTopEvent(allowExpandIncoming = false)
+    }
+
+    fun destroy() {
         main.post {
-            cancelTtl()
-            transientStack.clear()
-            liveActivities.clear()
-            pinnedLiveKey = null
-            renderTopEvent(allowExpandIncoming = false)
+            main.removeCallbacks(initRenderTask)
+            pendingFullscreenTask?.let { main.removeCallbacks(it) }
+            pendingFullscreenTask = null
+            pendingBoundsTask?.let { main.removeCallbacks(it) }
+            pendingBoundsTask = null
+            clearAllInternal()
+            detachWindowInternal()
         }
+    }
+
+    private fun detachWindowInternal() {
+        if (!attached && !view.isAttachedToWindow) return
+        runCatching { wm?.removeViewImmediate(view) }
+            .onFailure { runCatching { wm?.removeView(view) } }
+        attached = false
+        params = null
     }
 
     private fun cancelTtl() {
@@ -668,24 +743,29 @@ class FluidWindowManager(private val context: Context) {
         runCatching {
             val field = WindowManager.LayoutParams::class.java.getDeclaredField("privateFlags")
             field.isAccessible = true
-            val cur = field.getInt(lp)
-            field.setInt(lp, cur or PRIVATE_FLAG_TRUSTED_OVERLAY or PRIVATE_FLAG_NO_MOVE_ANIMATION)
+            var mask = PRIVATE_FLAG_NO_MOVE_ANIMATION
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                mask = mask or PRIVATE_FLAG_TRUSTED_OVERLAY
+            }
+            field.setInt(lp, field.getInt(lp) or mask)
         }.onFailure {
             Log.w(TAG, "privateFlags reflection failed: ${it.message}")
         }
     }
 
     private fun ensureAttached() {
-        if (attached) return
-        // Гарантия 1 окна: если остался старый экземпляр FluidCloudView, немедленно снимаем его
+        if (attached && view.isAttachedToWindow) return
+        attached = false
+        val wmSvc = wm ?: return
         activeViewRef?.get()?.let { oldView ->
             if (oldView !== view && oldView.isAttachedToWindow) {
-                runCatching { wm.removeViewImmediate(oldView) }
-                    .onFailure { runCatching { wm.removeView(oldView) } }
+                runCatching { wmSvc.removeViewImmediate(oldView) }
+                    .onFailure { runCatching { wmSvc.removeView(oldView) } }
                 Log.w(TAG, "Removed stale duplicate FluidCloudView window before attaching new one")
             }
         }
         val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
             WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -695,7 +775,7 @@ class FluidWindowManager(private val context: Context) {
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             view.recommendedWindowHeight(),
-            TYPE_NAVIGATION_BAR_PANEL,
+            TYPE_STATUS_BAR_SUB_PANEL,
             baseFlags,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -708,19 +788,24 @@ class FluidWindowManager(private val context: Context) {
                 fitInsetsTypes = 0
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
         applyWindowPrivateFlags(lp)
 
         for (candidateType in intArrayOf(
-            TYPE_NAVIGATION_BAR_PANEL,
             TYPE_STATUS_BAR_SUB_PANEL,
             TYPE_STATUS_BAR_ADDITIONAL,
-            2021
+            TYPE_NAVIGATION_BAR_PANEL
         )) {
+            if (view.parent != null) {
+                runCatching { wmSvc.removeViewImmediate(view) }
+            }
             lp.type = candidateType
             val ok = runCatching {
-                wm.addView(view, lp)
+                wmSvc.addView(view, lp)
                 params = lp
                 attached = true
                 activeViewRef = java.lang.ref.WeakReference(view)
@@ -733,9 +818,13 @@ class FluidWindowManager(private val context: Context) {
     }
 
     private fun updateWindowBounds(w: Int, h: Int, watchOutside: Boolean, touchable: Boolean) {
-        if (!attached) ensureAttached()
+        if (!attached || !view.isAttachedToWindow) {
+            if (!touchable || !FluidConfig.current.enabled) return
+            ensureAttached()
+        }
         val lp = params ?: return
         var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
             WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
@@ -748,22 +837,36 @@ class FluidWindowManager(private val context: Context) {
         val targetGravity: Int
         if (view.isTouchableRegionSupported()) {
             targetW = WindowManager.LayoutParams.MATCH_PARENT
-            targetH = view.recommendedWindowHeight()
+            targetH = view.recommendedWindowHeight().coerceAtLeast(1)
             targetGravity = Gravity.TOP or Gravity.START
         } else {
-            targetW = w
-            targetH = h
+            targetW = w.coerceAtLeast(1)
+            targetH = h.coerceAtLeast(1)
             targetGravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
         }
 
         if (lp.width != targetW || lp.height != targetH || lp.flags != flags || lp.gravity != targetGravity) {
+            val prevW = lp.width
+            val prevH = lp.height
+            val prevFlags = lp.flags
+            val prevGravity = lp.gravity
             lp.width = targetW
             lp.height = targetH
             lp.flags = flags
             lp.gravity = targetGravity
             lp.windowAnimations = 0
-            runCatching { wm.updateViewLayout(view, lp) }
-                .onFailure { Log.w(TAG, "updateViewLayout failed: ${it.message}") }
+            val res = runCatching { wm?.updateViewLayout(view, lp) }
+            if (res.isFailure) {
+                lp.width = prevW
+                lp.height = prevH
+                lp.flags = prevFlags
+                lp.gravity = prevGravity
+                if (!view.isAttachedToWindow) {
+                    attached = false
+                    params = null
+                }
+                Log.w(TAG, "updateViewLayout failed: ${res.exceptionOrNull()?.message}")
+            }
         }
     }
 }

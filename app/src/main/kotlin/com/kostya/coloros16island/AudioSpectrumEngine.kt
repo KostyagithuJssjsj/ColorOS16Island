@@ -2,6 +2,7 @@ package com.kostya.coloros16island
 
 import android.content.Context
 import android.media.AudioManager
+import android.media.AudioRecordingConfiguration
 import android.media.audiofx.Visualizer
 import android.os.Handler
 import android.os.Looper
@@ -9,6 +10,7 @@ import android.os.SystemClock
 import android.util.Log
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -17,9 +19,9 @@ import kotlin.math.sqrt
  * Zero-allocation на горячем пути: без copyOf(), без Math.hypot(), без частых Binder IPC
  * на главном потоке SystemUI.
  *
- * Во время VoIP/телефонных звонков (MODE_IN_COMMUNICATION / MODE_IN_CALL) реальный
- * Visualizer(0) автоматически отключается, чтобы не создавать xrun/треск в AudioFlinger
- * и r_submix при записи экрана с захватом голоса (Discord и т.п.).
+ * Во время VoIP/телефонных звонков или активной записи микрофона/r_submix реальный
+ * Visualizer(0) мгновенно отключается через OnModeChangedListener / AudioRecordingCallback,
+ * чтобы не создавать xrun/треск в AudioFlinger.
  */
 class AudioSpectrumEngine(
     private val context: Context,
@@ -62,33 +64,55 @@ class AudioSpectrumEngine(
     private var lastBeatMs = 0L
     private var lastSparkMs = 0L
 
-    // Кэширование Binder-запросов audioManager (раз в 750 мс вместо 22 раз/сек!)
+    // Кэширование состояния аудио + мгновенные системные слушатели VoIP/записи
     private var lastAudibleCheckMs = 0L
     private var cachedAudible = false
-    private var cachedInVoiceCall = false
-    private var detachedForVoiceCall = false
+    private var cachedInVoiceOrRec = false
+    private var detachedForVoiceOrRec = false
+    private var listenersRegistered = false
+
+    private val modeChangedListener = AudioManager.OnModeChangedListener { mode ->
+        if (!active) return@OnModeChangedListener
+        val inCall = isVoiceOrCallMode(mode)
+        if (inCall != cachedInVoiceOrRec) {
+            lastAudibleCheckMs = 0L
+            refreshAudioStateIfNeeded(SystemClock.elapsedRealtime())
+            syncVisualizerForVoiceState()
+        }
+    }
+
+    private val recordingCallback = object : AudioManager.AudioRecordingCallback() {
+        override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
+            if (!active) return
+            lastAudibleCheckMs = 0L
+            refreshAudioStateIfNeeded(SystemClock.elapsedRealtime())
+            syncVisualizerForVoiceState()
+        }
+    }
 
     // Один переиспользуемый Runnable вместо аллокации лямбды на каждый FFT-кадр
     private val dispatchRunnable = Runnable {
-        if (!active) {
-            pendingDispatch = false
-            return@Runnable
-        }
         var e = 0f
         var b = 0f
         var s = 0f
+        var shouldEmit = false
         synchronized(dispatchLock) {
             pendingDispatch = false
-            e = pendingEnergy
-            b = pendingBeat
-            s = pendingSpark
-            pendingBeat = 0f
-            pendingSpark = 0f
-            for (i in 0 until 5) {
-                dispatchBands[i] = fftNormBands[i]
+            if (active) {
+                e = pendingEnergy
+                b = pendingBeat
+                s = pendingSpark
+                pendingBeat = 0f
+                pendingSpark = 0f
+                for (i in 0 until 5) {
+                    dispatchBands[i] = fftNormBands[i]
+                }
+                shouldEmit = true
             }
         }
-        onFrame(dispatchBands, e, b, s)
+        if (shouldEmit) {
+            onFrame(dispatchBands, e, b, s)
+        }
     }
 
     // Состояние фоллбэка (используется при аппаратном offload, VoIP-звонке или недоступности Visualizer)
@@ -103,23 +127,12 @@ class AudioSpectrumEngine(
             }
             val now = SystemClock.elapsedRealtime()
             refreshAudioStateIfNeeded(now)
-
-            if (cachedInVoiceCall) {
-                if (realVisualizerAttached) {
-                    Log.i(TAG, "AudioSpectrumEngine: voice call active, detaching Visualizer(0) to avoid AudioFlinger/r_submix crackle")
-                    releaseVisualizer()
-                }
-                detachedForVoiceCall = true
-            } else if (detachedForVoiceCall && !realVisualizerAttached && !demoPreview) {
-                detachedForVoiceCall = false
-                attachVisualizer()
-            }
+            syncVisualizerForVoiceState()
 
             val hasFreshRealFft = realVisualizerAttached && (now - lastRealFftMs) < REAL_FFT_STALE_MS
             if (!hasFreshRealFft) {
                 emitOrganicFallbackFrame(now)
             }
-            // Если реальный FFT активен — опрашиваем сторож реже (250 мс), в фоллбэке — плавные 55 мс
             main.postDelayed(this, if (hasFreshRealFft) 250L else 55L)
         }
     }
@@ -129,25 +142,54 @@ class AudioSpectrumEngine(
             main.post { setActive(enabled, demoMode) }
             return
         }
+        val demoChanged = (demoPreview != demoMode)
         demoPreview = demoMode
-        if (active == enabled) return
+        if (active == enabled) {
+            if (enabled && demoChanged) {
+                lastAudibleCheckMs = 0L
+                refreshAudioStateIfNeeded(SystemClock.elapsedRealtime())
+                if (demoPreview) {
+                    detachedForVoiceOrRec = false
+                    releaseVisualizer()
+                } else if (!cachedInVoiceOrRec) {
+                    detachedForVoiceOrRec = false
+                    attachVisualizer()
+                } else {
+                    detachedForVoiceOrRec = true
+                }
+            }
+            return
+        }
         active = enabled
         if (enabled) {
+            lastRealFftMs = 0L
             lastAudibleCheckMs = 0L
+            registerAudioListeners()
             refreshAudioStateIfNeeded(SystemClock.elapsedRealtime())
-            if (!cachedInVoiceCall && !demoPreview) {
-                detachedForVoiceCall = false
+            if (!cachedInVoiceOrRec && !demoPreview) {
+                detachedForVoiceOrRec = false
                 attachVisualizer()
             } else {
-                detachedForVoiceCall = cachedInVoiceCall
+                detachedForVoiceOrRec = cachedInVoiceOrRec
                 releaseVisualizer()
             }
             startFallbackMonitor()
         } else {
             stopFallbackMonitor()
-            main.removeCallbacks(dispatchRunnable)
-            pendingDispatch = false
+            unregisterAudioListeners()
             releaseVisualizer()
+            synchronized(dispatchLock) {
+                pendingDispatch = false
+                pendingEnergy = 0f
+                pendingBeat = 0f
+                pendingSpark = 0f
+                for (i in fftNormBands.indices) fftNormBands[i] = 0f
+            }
+            main.removeCallbacks(dispatchRunnable)
+            lastRealFftMs = 0L
+            avgBass = 0.15f
+            avgTreble = 0.15f
+            for (i in bandPeaks.indices) bandPeaks[i] = 8f
             for (i in fallbackBands.indices) fallbackBands[i] = 0f
             onFrame(fallbackBands, 0f, 0f, 0f)
         }
@@ -157,13 +199,54 @@ class AudioSpectrumEngine(
         setActive(false)
     }
 
+    private fun registerAudioListeners() {
+        if (listenersRegistered) return
+        val am = audioManager ?: return
+        listenersRegistered = true
+        runCatching { am.addOnModeChangedListener({ r -> main.post(r) }, modeChangedListener) }
+        runCatching { am.registerAudioRecordingCallback(recordingCallback, main) }
+    }
+
+    private fun unregisterAudioListeners() {
+        if (!listenersRegistered) return
+        listenersRegistered = false
+        val am = audioManager ?: return
+        runCatching { am.removeOnModeChangedListener(modeChangedListener) }
+        runCatching { am.unregisterAudioRecordingCallback(recordingCallback) }
+    }
+
+    private fun isVoiceOrCallMode(mode: Int): Boolean =
+        mode == AudioManager.MODE_IN_COMMUNICATION ||
+            mode == AudioManager.MODE_IN_CALL ||
+            mode == AudioManager.MODE_RINGTONE ||
+            mode == AudioManager.MODE_CALL_SCREENING ||
+            mode == AudioManager.MODE_CALL_REDIRECT ||
+            mode == AudioManager.MODE_COMMUNICATION_REDIRECT
+
+    private fun syncVisualizerForVoiceState() {
+        if (!active) return
+        if (cachedInVoiceOrRec) {
+            if (realVisualizerAttached) {
+                Log.i(TAG, "AudioSpectrumEngine: voice/recording active, detaching Visualizer(0) to avoid AudioFlinger crackle")
+                releaseVisualizer()
+            }
+            detachedForVoiceOrRec = true
+        } else if (detachedForVoiceOrRec && !realVisualizerAttached && !demoPreview) {
+            detachedForVoiceOrRec = false
+            attachVisualizer()
+        }
+    }
+
     private fun refreshAudioStateIfNeeded(now: Long) {
         if (now - lastAudibleCheckMs < AUDIBLE_POLL_INTERVAL_MS && lastAudibleCheckMs != 0L) return
         lastAudibleCheckMs = now
         val mode = runCatching { audioManager?.mode ?: AudioManager.MODE_NORMAL }
             .getOrDefault(AudioManager.MODE_NORMAL)
-        cachedInVoiceCall = (mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_IN_CALL)
-        cachedAudible = if (demoPreview || cachedInVoiceCall) {
+        val activeRec = runCatching {
+            audioManager?.activeRecordingConfigurations?.any { !it.isClientSilenced } == true
+        }.getOrDefault(false)
+        cachedInVoiceOrRec = isVoiceOrCallMode(mode) || activeRec
+        cachedAudible = if (demoPreview) {
             true
         } else {
             runCatching { audioManager?.isMusicActive == true }.getOrDefault(false)
@@ -172,8 +255,8 @@ class AudioSpectrumEngine(
 
     private fun attachVisualizer() {
         releaseVisualizer()
-        if (cachedInVoiceCall) {
-            Log.i(TAG, "AudioSpectrumEngine: skipping Visualizer(0) during voice call")
+        if (cachedInVoiceOrRec) {
+            Log.i(TAG, "AudioSpectrumEngine: skipping Visualizer(0) during voice call/recording")
             return
         }
         var created: Visualizer? = null
@@ -183,17 +266,19 @@ class AudioSpectrumEngine(
             v.setEnabled(false)
             val range = Visualizer.getCaptureSizeRange()
             val size = 128.coerceIn(range[0], range[1])
-            v.setCaptureSize(size)
+            val csRes = v.setCaptureSize(size)
+            if (csRes != Visualizer.SUCCESS) error("setCaptureSize failed ($csRes)")
             runCatching {
                 v.setScalingMode(Visualizer.SCALING_MODE_NORMALIZED)
             }
-            // 15 Гц достаточно для точного бита и плавного спектра при минимальной нагрузке на AudioFlinger
-            val rate = Visualizer.getMaxCaptureRate().coerceAtMost(15_000)
-            v.setDataCaptureListener(
+            val maxRate = Visualizer.getMaxCaptureRate()
+            if (maxRate <= 0) error("invalid maxCaptureRate ($maxRate)")
+            val rate = maxRate.coerceAtMost(15_000)
+            val listenerRes = v.setDataCaptureListener(
                 object : Visualizer.OnDataCaptureListener {
                     override fun onWaveFormDataCapture(v: Visualizer?, waveform: ByteArray?, samplingRate: Int) = Unit
                     override fun onFftDataCapture(v: Visualizer?, fft: ByteArray?, samplingRate: Int) {
-                        if (!active || fft == null || fft.size < 16) return
+                        if (!active || fft == null || fft.size < 32) return
                         processFft(fft)
                     }
                 },
@@ -201,13 +286,16 @@ class AudioSpectrumEngine(
                 false,
                 true
             )
-            v.setEnabled(true)
+            if (listenerRes != Visualizer.SUCCESS) error("setDataCaptureListener failed ($listenerRes)")
+            val enRes = v.setEnabled(true)
+            if (enRes != Visualizer.SUCCESS) error("setEnabled(true) failed ($enRes)")
             visualizer = v
             realVisualizerAttached = true
             Log.i(TAG, "AudioSpectrumEngine: Visualizer(0) attached (size=$size, rate=${rate / 1000}Hz)")
             true
         }.onFailure {
             runCatching { created?.setEnabled(false) }
+            runCatching { created?.setDataCaptureListener(null, 0, false, false) }
             runCatching { created?.release() }
             realVisualizerAttached = false
             Log.w(TAG, "AudioSpectrumEngine: Visualizer(0) unavailable (${it.message}), using organic fallback")
@@ -240,18 +328,22 @@ class AudioSpectrumEngine(
         val binCount = fft.size ushr 1
         if (binCount < 16) return
         val lastBin = binCount - 1
+        // Proportional logarithmic band edges (matches 1..2, 3..6, 7..14, 15..28, 29..56 at binCount == 64)
+        val scale = binCount / 64f
 
         var maxRaw = 0f
+        var prevHi = 0
         for (b in 0 until 5) {
-            val lo: Int
-            val hi: Int
-            when (b) {
-                0 -> { lo = 1; hi = minOf(2, lastBin) }
-                1 -> { lo = 3; hi = minOf(6, lastBin) }
-                2 -> { lo = 7; hi = minOf(14, lastBin) }
-                3 -> { lo = 15; hi = minOf(28, lastBin) }
-                else -> { lo = 29; hi = minOf(56, lastBin) }
+            val targetHi = when (b) {
+                0 -> (2f * scale).roundToInt()
+                1 -> (6f * scale).roundToInt()
+                2 -> (14f * scale).roundToInt()
+                3 -> (28f * scale).roundToInt()
+                else -> (56f * scale).roundToInt()
             }
+            val lo = (prevHi + 1).coerceIn(1, lastBin)
+            val hi = targetHi.coerceIn(lo, lastBin)
+            prevHi = hi
             var sum = 0f
             var cnt = 0
             for (k in lo..hi) {
@@ -283,7 +375,6 @@ class AudioSpectrumEngine(
         }
         val energy = (energySum * 0.2f).coerceIn(0f, 1f)
 
-        // Строгий детектор реального бита (кик / бас-удар — без ложных срабатываний)
         val bassNow = fftWorkBands[0] * 0.65f + fftWorkBands[1] * 0.35f
         val bassFlux = (bassNow - avgBass * 1.24f).coerceAtLeast(0f)
         avgBass = avgBass * 0.86f + bassNow * 0.14f
@@ -306,6 +397,7 @@ class AudioSpectrumEngine(
 
         var shouldPost = false
         synchronized(dispatchLock) {
+            if (!active) return
             for (b in 0 until 5) {
                 fftNormBands[b] = fftWorkBands[b]
             }
@@ -330,6 +422,7 @@ class AudioSpectrumEngine(
         }
 
         fallbackPhase += 0.28f
+        if (fallbackPhase > 10_000f) fallbackPhase -= 10_000f
         var beat = 0f
         if (now >= fallbackNextBeatAt) {
             beat = (0.48f + 0.44f * abs(sin(fallbackPhase * 0.73f))).coerceIn(0.40f, 0.96f)

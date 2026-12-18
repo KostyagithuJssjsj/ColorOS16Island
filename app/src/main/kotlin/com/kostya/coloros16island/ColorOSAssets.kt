@@ -4,9 +4,14 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
+import android.os.SystemClock
 import android.provider.Settings
+import android.util.Log
+import java.util.concurrent.ConcurrentHashMap
 
 object ColorOSAssets {
+    private const val TAG = "FluidCloud16"
     const val MODULE_PKG = "com.kostya.coloros16island"
     const val ACTION_TEST = "com.kostya.coloros16island.TEST_EVENT"
     const val ACTION_RELOAD = "com.kostya.coloros16island.RELOAD_CONFIG"
@@ -55,41 +60,65 @@ object ColorOSAssets {
     const val CA_LPM = "lpm-asset-v1.ca"
     const val CA_LOCK = "lock-3x-d73.ca"
 
-    private val camlCache = java.util.concurrent.ConcurrentHashMap<String, AppleCamlEngine.CamlPackageDef>()
+    private const val MODULE_LOAD_RETRY_MS = 10_000L
+
+    private val camlCache = ConcurrentHashMap<String, AppleCamlEngine.CamlPackageDef>()
+    private val missingCamlKeys = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var moduleAssetManager: android.content.res.AssetManager? = null
     @Volatile private var moduleContext: Context? = null
-    private val oneUiDrawableCache = java.util.concurrent.ConcurrentHashMap<String, android.graphics.drawable.Drawable>()
+    @Volatile private var lastModuleLoadAttemptMs = 0L
+    private val oneUiStateCache = ConcurrentHashMap<String, Drawable.ConstantState>()
+    private val oneUiDrawableCache = ConcurrentHashMap<String, Drawable>()
+    private val missingOneUiIcons = ConcurrentHashMap.newKeySet<String>()
 
     fun loadFromModule(sysuiContext: Context) {
+        if (moduleContext != null && moduleAssetManager != null) return
+        val now = SystemClock.elapsedRealtime()
+        if (lastModuleLoadAttemptMs != 0L && now - lastModuleLoadAttemptMs < MODULE_LOAD_RETRY_MS) return
+        lastModuleLoadAttemptMs = now
+
         runCatching {
-            val modCtx = if (sysuiContext.packageName == MODULE_PKG) {
-                sysuiContext
+            val baseCtx = sysuiContext.applicationContext ?: sysuiContext
+            val modCtx = if (baseCtx.packageName == MODULE_PKG) {
+                baseCtx
             } else {
-                sysuiContext.createPackageContext(MODULE_PKG, Context.CONTEXT_IGNORE_SECURITY)
+                baseCtx.createPackageContext(MODULE_PKG, Context.CONTEXT_IGNORE_SECURITY)
             }
             val assets = modCtx.assets
             moduleAssetManager = assets
             moduleContext = modCtx
-            // Чистая типографика в пропорциях SF Pro (без Oppo OPlusSans)
+            missingCamlKeys.clear()
+            missingOneUiIcons.clear()
             sansRegular = Typeface.create(Typeface.SANS_SERIF, 400, false)
             sansMedium = Typeface.create(Typeface.SANS_SERIF, 500, false)
             sansBold = Typeface.create(Typeface.SANS_SERIF, 600, false)
             chargeFont = Typeface.create(Typeface.SANS_SERIF, 600, false)
-            // Предзагрузка оригинальных .ca пакетов Apple (Dynamic Island + Control Center)
             preloadCamlPackages(assets)
+        }.onFailure { err ->
+            Log.w(TAG, "ColorOSAssets.loadFromModule failed: ${err.message}")
         }
     }
 
     private fun preloadCamlPackages(assets: android.content.res.AssetManager) {
         val pkgs = arrayOf(
-            CA_BATTERY, CA_BATTERY_MINIMAL, CA_RINGER_LEADING_D83, CA_RINGER_LEADING_D73,
+            CA_BATTERY, CA_BATTERY_MINIMAL, CA_RINGER_LEADING_D83,
             CA_RINGER_MINIMAL, CA_FLASHLIGHT_LEADING, CA_FLASHLIGHT_EXPANDED,
             CA_IN_CALL, CA_VIDEO_CALL, CA_AUDIO_RECORDING, CA_NAVIGATION,
             CA_TETHERING, CA_AIRPLAY, CA_FACE_ID, CA_LOCK, CA_LPM
         )
         for (name in pkgs) {
-            if (!camlCache.containsKey(name)) {
-                AppleCamlEngine.loadPackage(assets, CA_DIR, name)?.let { camlCache[name] = it }
+            if (!camlCache.containsKey(name) && !missingCamlKeys.contains(name)) {
+                val loaded = AppleCamlEngine.loadPackage(assets, CA_DIR, name)
+                if (loaded != null) {
+                    val prev = camlCache.putIfAbsent(name, loaded)
+                    if (prev != null) {
+                        for (bmp in loaded.bitmaps.values) {
+                            runCatching { if (!bmp.isRecycled) bmp.recycle() }
+                        }
+                    }
+                } else {
+                    missingCamlKeys.add(name)
+                }
             }
         }
     }
@@ -107,14 +136,26 @@ object ColorOSAssets {
     ): AppleCamlEngine.CamlInstance? {
         var def = camlCache[cacheKey]
         if (def == null) {
-            val am = moduleAssetManager ?: runCatching {
-                fallbackContext?.let {
-                    if (it.packageName == MODULE_PKG) it.assets
-                    else it.createPackageContext(MODULE_PKG, Context.CONTEXT_IGNORE_SECURITY).assets
-                }
-            }.getOrNull()?.also { moduleAssetManager = it }
+            if (missingCamlKeys.contains(cacheKey)) return null
+            if (moduleAssetManager == null && fallbackContext != null) {
+                loadFromModule(fallbackContext)
+            }
+            val am = moduleAssetManager
             if (am != null) {
-                def = AppleCamlEngine.loadPackage(am, baseDir, packageName)?.also { camlCache[cacheKey] = it }
+                val loaded = AppleCamlEngine.loadPackage(am, baseDir, packageName)
+                if (loaded != null) {
+                    val prev = camlCache.putIfAbsent(cacheKey, loaded)
+                    if (prev != null) {
+                        for (bmp in loaded.bitmaps.values) {
+                            runCatching { if (!bmp.isRecycled) bmp.recycle() }
+                        }
+                        def = prev
+                    } else {
+                        def = loaded
+                    }
+                } else {
+                    missingCamlKeys.add(cacheKey)
+                }
             }
         }
         return def?.let { AppleCamlEngine.CamlInstance(it) }
@@ -130,48 +171,53 @@ object ColorOSAssets {
     const val COLOR_PRIVACY_CAMERA = 0xFF30D158.toInt()
     const val COLOR_PRIVACY_MIC = 0xFFFF9F0A.toInt()
 
-    // Кольцевой кэш акцента обложек (0 мс на повторных вызовах) + переиспользуемый HSV-буфер
+    // Кольцевой кэш акцента обложек (0 мс на повторных вызовах)
     private const val ACCENT_CACHE_SIZE = 8
     private val accentCacheIds = IntArray(ACCENT_CACHE_SIZE)
     private val accentCacheDims = IntArray(ACCENT_CACHE_SIZE)
+    private val accentCacheGens = IntArray(ACCENT_CACHE_SIZE)
     private val accentCacheColors = IntArray(ACCENT_CACHE_SIZE)
     private var accentCacheCursor = 0
     private val accentLock = Any()
-    private val accentHsv = FloatArray(3)
 
-    /** Извлечение сочного акцентного цвета из обложки альбома для iOS-эквалайзера (15×15 центрированная сетка + кэш). */
+    /** Извлечение сочного акцентного цвета из обложки альбома для iOS-эквалайзера (15×15 сетка, lock-free sampling). */
     fun extractAccentColor(bmp: Bitmap?): Int {
         if (bmp == null || bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return COLOR_TEXT_PRIMARY
         val id = System.identityHashCode(bmp)
         val dimKey = (bmp.width shl 16) xor bmp.height
+        val genId = runCatching { bmp.generationId }.getOrDefault(0)
         synchronized(accentLock) {
             for (i in 0 until ACCENT_CACHE_SIZE) {
-                if (accentCacheIds[i] == id && accentCacheDims[i] == dimKey) {
+                if (accentCacheIds[i] == id && accentCacheDims[i] == dimKey && accentCacheGens[i] == genId) {
                     return accentCacheColors[i]
                 }
             }
         }
-        val computed = runCatching {
+        val computed: Int? = runCatching {
             val isHw = bmp.config == Bitmap.Config.HARDWARE
-            val sampleBmp = if (isHw) bmp.copy(Bitmap.Config.ARGB_8888, false) ?: bmp else bmp
+            val sampleBmp = if (isHw) {
+                bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return@runCatching null
+            } else {
+                bmp
+            }
             try {
-            val w = sampleBmp.width
-            val h = sampleBmp.height
-            val grid = 15
-            var bestColor = COLOR_TEXT_PRIMARY
-            var bestScore = -1f
-            var fallbackColor = COLOR_TEXT_PRIMARY
-            var fallbackBright = -1f
-            synchronized(accentLock) {
+                val w = sampleBmp.width
+                val h = sampleBmp.height
+                val grid = 15
+                val hsv = FloatArray(3)
+                var bestColor = COLOR_TEXT_PRIMARY
+                var bestScore = -1f
+                var fallbackColor = COLOR_TEXT_PRIMARY
+                var fallbackBright = -1f
                 for (gy in 0 until grid) {
                     val y = ((gy + 0.5f) * h / grid).toInt().coerceIn(0, h - 1)
                     for (gx in 0 until grid) {
                         val x = ((gx + 0.5f) * w / grid).toInt().coerceIn(0, w - 1)
                         val c = sampleBmp.getPixel(x, y)
                         if (Color.alpha(c) > 180) {
-                            Color.colorToHSV(c, accentHsv)
-                            val sat = accentHsv[1]
-                            val valB = accentHsv[2]
+                            Color.colorToHSV(c, hsv)
+                            val sat = hsv[1]
+                            val valB = hsv[2]
                             if (sat > 0.16f && valB > 0.20f) {
                                 val score = sat * 0.80f + valB * 0.20f
                                 if (score > bestScore) {
@@ -186,19 +232,21 @@ object ColorOSAssets {
                     }
                 }
                 val chosen = if (bestScore > 0f) bestColor else fallbackColor
-                Color.colorToHSV(chosen, accentHsv)
-                accentHsv[1] = if (bestScore > 0f) accentHsv[1].coerceIn(0.45f, 0.92f) else accentHsv[1].coerceIn(0.05f, 0.25f)
-                accentHsv[2] = accentHsv[2].coerceIn(0.84f, 1.0f)
-                Color.HSVToColor(accentHsv)
-            }
+                Color.colorToHSV(chosen, hsv)
+                hsv[1] = if (bestScore > 0f) hsv[1].coerceIn(0.45f, 0.92f) else hsv[1].coerceAtMost(0.25f)
+                hsv[2] = hsv[2].coerceIn(0.84f, 1.0f)
+                Color.HSVToColor(hsv)
             } finally {
                 if (sampleBmp !== bmp) sampleBmp.recycle()
             }
-        }.getOrDefault(COLOR_TEXT_PRIMARY)
+        }.getOrNull()
+
+        if (computed == null) return COLOR_TEXT_PRIMARY
 
         synchronized(accentLock) {
             accentCacheIds[accentCacheCursor] = id
             accentCacheDims[accentCacheCursor] = dimKey
+            accentCacheGens[accentCacheCursor] = genId
             accentCacheColors[accentCacheCursor] = computed
             accentCacheCursor = (accentCacheCursor + 1) % ACCENT_CACHE_SIZE
         }
@@ -215,18 +263,35 @@ object ColorOSAssets {
     /**
      * Загружает оригинальный векторный Drawable из Samsung One UI 8 SystemUI (API 36),
      * упакованный в res/drawable/oneui8_ic_*.xml нашего модуля.
+     * [slotKey] изолирует mutable VectorDrawable по слоту отрисовки (без перерастеризации при разных tint/bounds).
      */
-    fun getOneUi8Icon(resName: String, fallbackContext: Context): android.graphics.drawable.Drawable? {
-        oneUiDrawableCache[resName]?.let { return it }
+    fun getOneUi8Icon(resName: String, fallbackContext: Context, slotKey: String = resName): Drawable? {
+        oneUiDrawableCache[slotKey]?.let { return it }
+        if (missingOneUiIcons.contains(resName)) return null
         val ctx = moduleContext ?: run {
             loadFromModule(fallbackContext)
             moduleContext
         } ?: return null
+
+        val cachedState = oneUiStateCache[resName]
+        if (cachedState != null) {
+            return runCatching {
+                cachedState.newDrawable(ctx.resources).mutate().also {
+                    oneUiDrawableCache.putIfAbsent(slotKey, it)
+                }
+            }.getOrNull()
+        }
+
         return runCatching {
             val res = ctx.resources
             val id = res.getIdentifier(resName, "drawable", MODULE_PKG)
-            if (id == 0) return null
-            res.getDrawable(id, ctx.theme)?.mutate()?.also { oneUiDrawableCache[resName] = it }
+            if (id == 0) {
+                missingOneUiIcons.add(resName)
+                return null
+            }
+            val loaded = res.getDrawable(id, ctx.theme)?.mutate() ?: return null
+            loaded.constantState?.let { oneUiStateCache.putIfAbsent(resName, it) }
+            oneUiDrawableCache.putIfAbsent(slotKey, loaded) ?: loaded
         }.getOrNull()
     }
 }
@@ -331,6 +396,4 @@ data class FluidConfig(
             return cfg
         }
     }
-
-
 }

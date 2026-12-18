@@ -18,15 +18,25 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.min
 
 class MainActivity : Activity() {
+
+    companion object {
+        private val suExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "cos16-su").apply { isDaemon = true }
+        }
+    }
 
     private val bgCol = Color.parseColor("#000000")
     private val cardCol = Color.parseColor("#1C1C1E")
@@ -66,6 +76,15 @@ class MainActivity : Activity() {
         window.statusBarColor = bgCol
         @Suppress("DEPRECATION")
         window.navigationBarColor = bgCol
+        window.decorView.post {
+            runCatching {
+                window.insetsController?.setSystemBarsAppearance(
+                    0,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                )
+            }
+        }
 
         fontReg = Typeface.create(Typeface.SANS_SERIF, 400, false)
         fontMed = Typeface.create(Typeface.SANS_SERIF, 500, false)
@@ -79,9 +98,24 @@ class MainActivity : Activity() {
             setBackgroundColor(bgCol)
             isVerticalScrollBarEnabled = false
         }
+        val basePadH = dp(16)
+        val basePadTop = dp(14)
+        val basePadBot = dp(28)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(46), dp(16), dp(40))
+            setPadding(basePadH, dp(46), basePadH, dp(40))
+            setOnApplyWindowInsetsListener { v, insets ->
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                )
+                v.setPadding(
+                    basePadH + bars.left,
+                    basePadTop + bars.top,
+                    basePadH + bars.right,
+                    basePadBot + bars.bottom
+                )
+                insets
+            }
         }
         scroll.addView(root)
 
@@ -488,38 +522,71 @@ class MainActivity : Activity() {
         ))
     }
 
+    private fun runSuCommand(cmd: String): Boolean {
+        var proc: Process? = null
+        return runCatching {
+            val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+            proc = p
+            runCatching { p.outputStream.close() }
+            runCatching { p.inputStream.bufferedReader().use { it.readText() } }
+            val finished = p.waitFor(3, TimeUnit.SECONDS)
+            if (!finished) {
+                p.destroyForcibly()
+                false
+            } else {
+                p.exitValue() == 0
+            }
+        }.onFailure {
+            runCatching { proc?.destroyForcibly() }
+        }.getOrDefault(false)
+    }
+
     private fun putGlobal(key: String, value: Int) {
-        val ok = runCatching { Settings.Global.putInt(contentResolver, key, value) }.getOrDefault(false)
-        if (!ok) {
-            Thread {
-                runCatching {
-                    Runtime.getRuntime().exec(arrayOf("su", "-c", "settings put global $key $value")).waitFor()
-                }
-                runOnUiThread { sendBroadcast(Intent(ColorOSAssets.ACTION_RELOAD)) }
-            }.start()
+        val appCtx = applicationContext
+        val ok = runCatching { Settings.Global.putInt(appCtx.contentResolver, key, value) }.getOrDefault(false)
+        if (ok) {
+            FluidConfig.reload(appCtx)
+            appCtx.sendBroadcast(Intent(ColorOSAssets.ACTION_RELOAD).setPackage("com.android.systemui"))
             return
         }
-        sendBroadcast(Intent(ColorOSAssets.ACTION_RELOAD))
+        val safeKey = key.replace(Regex("[^a-zA-Z0-9_.-]"), "")
+        suExecutor.execute {
+            val suOk = runSuCommand("settings put global $safeKey $value")
+            FluidConfig.reload(appCtx)
+            if (suOk) {
+                appCtx.sendBroadcast(Intent(ColorOSAssets.ACTION_RELOAD).setPackage("com.android.systemui"))
+            } else {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    Toast.makeText(
+                        appCtx,
+                        "Не удалось сохранить настройку: нужен root или WRITE_SECURE_SETTINGS",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
     }
 
     private fun sendTest(kind: String) {
-        sendBroadcast(Intent(ColorOSAssets.ACTION_TEST).apply { putExtra("kind", kind) })
+        applicationContext.sendBroadcast(
+            Intent(ColorOSAssets.ACTION_TEST)
+                .setPackage("com.android.systemui")
+                .putExtra("kind", kind)
+        )
     }
 
     private fun restartSystemUiRoot() {
-        Thread {
-            val ok = runCatching {
-                val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "pkill -f com.android.systemui"))
-                p.waitFor() == 0
-            }.getOrDefault(false)
-            runOnUiThread {
+        val appCtx = applicationContext
+        suExecutor.execute {
+            val ok = runSuCommand("pkill -x com.android.systemui || killall com.android.systemui")
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
                 Toast.makeText(
-                    this,
+                    appCtx,
                     if (ok) "SystemUI перезапускается..." else "Выдайте root-доступ или перезагрузите телефон",
                     Toast.LENGTH_SHORT
                 ).show()
             }
-        }.start()
+        }
     }
 
     // ═════════════════════════════════════════════════════════════════════════
@@ -556,6 +623,12 @@ class MainActivity : Activity() {
                 start()
             }
             onCheckedChanged?.invoke(isChecked)
+        }
+
+        override fun onDetachedFromWindow() {
+            anim?.cancel()
+            anim = null
+            super.onDetachedFromWindow()
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -613,6 +686,7 @@ class MainActivity : Activity() {
                     parent?.requestDisallowInterceptTouchEvent(true)
                     dragging = true
                     updateFromX(event.x, pad, usable)
+                    invalidate()
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -624,6 +698,7 @@ class MainActivity : Activity() {
                     if (dragging) {
                         dragging = false
                         parent?.requestDisallowInterceptTouchEvent(false)
+                        invalidate()
                         onValueCommitted?.invoke(value)
                     }
                     return true
@@ -916,6 +991,39 @@ class MainActivity : Activity() {
         }
         private val rect = RectF()
         private val pillPath = Path()
+        private var bgGradient: LinearGradient? = null
+        private var artGradient: LinearGradient? = null
+        private var artGradKey = 0f
+        private val mediaBarHeights = floatArrayOf(0.45f, 0.85f, 1.0f, 0.70f, 0.92f, 0.40f)
+        private val colBgStops = intArrayOf(
+            Color.parseColor("#1B2130"),
+            Color.parseColor("#13151B"),
+            Color.parseColor("#1B1926")
+        )
+        private val colBgPos = floatArrayOf(0f, 0.55f, 1f)
+        private val colCamGlint = Color.parseColor("#171C29")
+        private val colArtStart = Color.parseColor("#FF375F")
+        private val colArtEnd = Color.parseColor("#5E5CE6")
+        private val colBars = Color.parseColor("#FF6482")
+        private val colFaceRing = Color.parseColor("#64D2FF")
+        private val colChargeGreen = Color.parseColor("#30D158")
+        private val colCaption = Color.parseColor("#8E8E93")
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (w > 0 && h > 0) {
+                bgGradient = LinearGradient(
+                    0f, 0f, w.toFloat(), h.toFloat(),
+                    colBgStops, colBgPos, Shader.TileMode.CLAMP
+                )
+            }
+        }
+
+        override fun onDetachedFromWindow() {
+            animator?.cancel()
+            animator = null
+            super.onDetachedFromWindow()
+        }
 
         fun setPillHeight(px: Int) {
             pillH = px
@@ -952,16 +1060,7 @@ class MainActivity : Activity() {
             if (w <= 0f || h <= 0f) return
 
             // Wallpaper-inspired subtle iOS 18 obsidian titanium gradient frame
-            paint.shader = LinearGradient(
-                0f, 0f, w, h,
-                intArrayOf(
-                    Color.parseColor("#1B2130"),
-                    Color.parseColor("#13151B"),
-                    Color.parseColor("#1B1926")
-                ),
-                floatArrayOf(0f, 0.55f, 1f),
-                Shader.TileMode.CLAMP
-            )
+            paint.shader = bgGradient
             rect.set(0f, 0f, w, h)
             canvas.drawRoundRect(rect, 18f * density, 18f * density, paint)
             paint.shader = null
@@ -1014,26 +1113,32 @@ class MainActivity : Activity() {
             when (demoMode) {
                 0 -> {
                     // Subtle camera hole glint inside idle pill
-                    paint.color = Color.parseColor("#171C29")
+                    paint.color = colCamGlint
                     canvas.drawCircle(cx, cy, ph * 0.24f, paint)
                 }
                 1 -> {
                     // Mini album artwork + 6-bar iOS waveform
-                    paint.shader = LinearGradient(
-                        left + pad, cy - ic * 0.5f, left + pad + ic, cy + ic * 0.5f,
-                        Color.parseColor("#FF375F"), Color.parseColor("#5E5CE6"), Shader.TileMode.CLAMP
-                    )
-                    rect.set(left + pad, cy - ic * 0.5f, left + pad + ic, cy + ic * 0.5f)
+                    val artL = left + pad
+                    val artT = cy - ic * 0.5f
+                    val key = artL * 1000f + artT + ic
+                    if (artGradient == null || abs(artGradKey - key) > 0.5f) {
+                        artGradKey = key
+                        artGradient = LinearGradient(
+                            artL, artT, artL + ic, artT + ic,
+                            colArtStart, colArtEnd, Shader.TileMode.CLAMP
+                        )
+                    }
+                    paint.shader = artGradient
+                    rect.set(artL, artT, artL + ic, artT + ic)
                     canvas.drawRoundRect(rect, 4f * density, 4f * density, paint)
                     paint.shader = null
 
-                    val barHeights = floatArrayOf(0.45f, 0.85f, 1.0f, 0.70f, 0.92f, 0.40f)
-                    paint.color = Color.parseColor("#FF6482")
+                    paint.color = colBars
                     val barW = 2f * density
                     val gap = 1.4f * density
-                    val startX = right - pad - (barHeights.size * (barW + gap))
-                    for (i in barHeights.indices) {
-                        val bh = ic * 0.62f * barHeights[i]
+                    val startX = right - pad - (mediaBarHeights.size * (barW + gap))
+                    for (i in mediaBarHeights.indices) {
+                        val bh = ic * 0.62f * mediaBarHeights[i]
                         val bx = startX + i * (barW + gap)
                         rect.set(bx, cy - bh * 0.5f, bx + barW, cy + bh * 0.5f)
                         canvas.drawRoundRect(rect, barW * 0.5f, barW * 0.5f, paint)
@@ -1044,7 +1149,7 @@ class MainActivity : Activity() {
                     paint.color = Color.WHITE
                     rect.set(left + pad + 2f * density, cy - 2f * density, left + pad + 11f * density, cy + 5.5f * density)
                     canvas.drawRoundRect(rect, 2f * density, 2f * density, paint)
-                    strokePaint.color = Color.parseColor("#64D2FF")
+                    strokePaint.color = colFaceRing
                     strokePaint.strokeWidth = 2f * density
                     canvas.drawCircle(right - pad - ic * 0.45f, cy, ic * 0.36f, strokePaint)
                     strokePaint.strokeWidth = 1.1f * density
@@ -1055,7 +1160,7 @@ class MainActivity : Activity() {
                     textPaint.color = Color.WHITE
                     textPaint.textAlign = Paint.Align.LEFT
                     canvas.drawText("Зарядка", left + pad + 2f * density, cy + 3.8f * density, textPaint)
-                    textPaint.color = Color.parseColor("#30D158")
+                    textPaint.color = colChargeGreen
                     textPaint.textAlign = Paint.Align.RIGHT
                     canvas.drawText("86%", right - pad - 2f * density, cy + 3.8f * density, textPaint)
                     textPaint.textSize = 13.5f * density
@@ -1069,7 +1174,7 @@ class MainActivity : Activity() {
                 2 -> "Apple Lock + Face ID · ${pillH} px"
                 else -> "Зарядка Apple Battery · ${pillH} px"
             }
-            textPaint.color = Color.parseColor("#8E8E93")
+            textPaint.color = colCaption
             textPaint.textSize = 11.5f * density
             textPaint.textAlign = Paint.Align.CENTER
             canvas.drawText(caption, cx, h - 14f * density, textPaint)

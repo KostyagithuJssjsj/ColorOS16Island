@@ -1,16 +1,90 @@
 package com.kostya.coloros16island
 
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import android.view.Choreographer
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
+
+/**
+ * Closed-form analytical damped harmonic oscillator solver (unconditionally stable
+ * for any mass > 0, stiffness > 0, damping >= 0, and dt > 0, computed in Double to
+ * prevent IEEE-754 Float32 ULP stalling on large pixel coordinates).
+ */
+private object AnalyticalSpringSolver {
+    inline fun step(
+        value: Float,
+        target: Float,
+        velocity: Float,
+        mass: Float,
+        stiffness: Float,
+        damping: Float,
+        dtSec: Float,
+        onResult: (newValue: Float, newVelocity: Float) -> Unit
+    ) {
+        val m = mass.toDouble().coerceAtLeast(0.01)
+        val k = stiffness.toDouble().coerceAtLeast(1.0)
+        val c = damping.toDouble().coerceAtLeast(0.0)
+        val t = dtSec.toDouble().coerceAtLeast(0.0)
+        val tgt = target.toDouble()
+        val x0 = value.toDouble() - tgt
+        val v0 = velocity.toDouble()
+
+        val w0 = sqrt(k / m)
+        val zeta = c / (2.0 * sqrt(k * m))
+
+        val xNew: Double
+        val vNew: Double
+        when {
+            zeta < 1.0 - 1e-4 -> {
+                val wd = w0 * sqrt(1.0 - zeta * zeta)
+                val decay = exp(-zeta * w0 * t)
+                val a = x0
+                val b = (v0 + zeta * w0 * x0) / wd
+                val cosWt = cos(wd * t)
+                val sinWt = sin(wd * t)
+                xNew = decay * (a * cosWt + b * sinWt)
+                vNew = decay * ((-zeta * w0 * a + wd * b) * cosWt + (-zeta * w0 * b - wd * a) * sinWt)
+            }
+            zeta <= 1.0 + 1e-4 -> {
+                val decay = exp(-w0 * t)
+                val a = x0
+                val b = v0 + w0 * x0
+                xNew = decay * (a + b * t)
+                vNew = decay * (b - w0 * (a + b * t))
+            }
+            else -> {
+                val s = w0 * sqrt(zeta * zeta - 1.0)
+                val r1 = -zeta * w0 + s
+                val r2 = -zeta * w0 - s
+                val c1 = (v0 - r2 * x0) / (2.0 * s)
+                val c2 = x0 - c1
+                val e1 = exp(r1 * t)
+                val e2 = exp(r2 * t)
+                xNew = c1 * e1 + c2 * e2
+                vNew = c1 * r1 * e1 + c2 * r2 * e2
+            }
+        }
+
+        val outX = (tgt + xNew).toFloat()
+        val outV = vNew.toFloat()
+        if (outX.isFinite() && outV.isFinite()) {
+            onResult(outX, outV)
+        } else {
+            onResult(target, 0f)
+        }
+    }
+}
 
 /**
  * Authentic Apple CoreAnimation CASpringAnimation + damped harmonic spring physics
  * and 120Hz Choreographer SpringDriver.
- *
- * Keeps 100% source & binary compatibility with FluidCloudView and ControlCenterView
- * while adding exact Apple CASpringAnimation(mass, stiffness, damping, initialVelocity)
- * and CubicBezierTiming for CAML (.ca/main.caml) execution.
  */
 class SpringFloat(
     initial: Float = 0f,
@@ -18,8 +92,8 @@ class SpringFloat(
     var dampingRatio: Float = 0.85f,
     var epsilon: Float = 0.25f
 ) {
-    var value: Float = initial
-    var target: Float = initial
+    var value: Float = if (initial.isFinite()) initial else 0f
+    var target: Float = value
     var velocity: Float = 0f
     var mass: Float = 1f
 
@@ -27,55 +101,61 @@ class SpringFloat(
     var explicitDamping: Float = -1f
 
     val isSettled: Boolean
-        get() = abs(value - target) <= epsilon && abs(velocity) <= epsilon * 4f
+        get() {
+            val d = value - target
+            if (!d.isFinite() || !velocity.isFinite()) return false
+            val effEps = max(epsilon.coerceAtLeast(1e-5f), abs(target) * 5e-5f)
+            return abs(d) <= effEps && abs(velocity) <= effEps * 4f
+        }
 
     fun configure(newStiffness: Float, newDampingRatio: Float) {
-        stiffness = newStiffness
-        dampingRatio = newDampingRatio
+        stiffness = if (newStiffness.isFinite()) newStiffness.coerceAtLeast(1f) else 300f
+        dampingRatio = if (newDampingRatio.isFinite()) newDampingRatio.coerceAtLeast(0.05f) else 0.85f
         explicitDamping = -1f
     }
 
     fun configureApple(newMass: Float, newStiffness: Float, newDamping: Float) {
-        mass = newMass.coerceAtLeast(0.05f)
-        stiffness = newStiffness.coerceAtLeast(1f)
-        explicitDamping = newDamping.coerceAtLeast(0.1f)
+        mass = if (newMass.isFinite()) newMass.coerceAtLeast(0.05f) else 1f
+        stiffness = if (newStiffness.isFinite()) newStiffness.coerceAtLeast(1f) else 300f
+        explicitDamping = if (newDamping.isFinite()) newDamping.coerceAtLeast(0.1f) else 20f
     }
 
     fun snapTo(v: Float) {
-        value = v
-        target = v
+        val safe = if (v.isFinite()) v else 0f
+        value = safe
+        target = safe
         velocity = 0f
     }
 
     fun step(dtSeconds: Float): Boolean {
+        if (!target.isFinite()) {
+            snapTo(0f)
+            return false
+        }
+        if (!value.isFinite() || !velocity.isFinite() || !dtSeconds.isFinite()) {
+            value = target
+            velocity = 0f
+            return false
+        }
         if (isSettled) {
             value = target
             velocity = 0f
             return false
         }
-        val totalDt = dtSeconds.coerceIn(0.0005f, 0.033f)
-        val m = mass.coerceAtLeast(0.05f)
-        val c = if (explicitDamping > 0f) {
+        val totalDt = dtSeconds.coerceIn(0.0005f, 0.05f)
+        val m = if (mass.isFinite()) mass.coerceAtLeast(0.05f) else 1f
+        val k = if (stiffness.isFinite()) stiffness.coerceAtLeast(1f) else 300f
+        val dr = if (dampingRatio.isFinite()) dampingRatio.coerceAtLeast(0.05f) else 0.85f
+        val c = if (explicitDamping.isFinite() && explicitDamping > 0f) {
             explicitDamping
         } else {
-            2f * dampingRatio * sqrt(stiffness * m)
+            2f * dr * sqrt(k * m)
         }
 
-        // Substep at <= 4ms for unconditional stability at 60Hz–120Hz even with high stiffness
-        val steps = ((totalDt / 0.004f).toInt() + 1).coerceIn(1, 8)
-        val dt = totalDt / steps
-        var x = value
-        var v = velocity
-        val tgt = target
-        val k = stiffness
-        for (i in 0 until steps) {
-            val force = -k * (x - tgt) - c * v
-            val accel = force / m
-            v += accel * dt
-            x += v * dt
+        AnalyticalSpringSolver.step(value, target, velocity, m, k, c, totalDt) { nx, nv ->
+            value = nx
+            velocity = nv
         }
-        value = x
-        velocity = v
 
         if (isSettled) {
             value = target
@@ -93,53 +173,95 @@ class SpringDriver(
     private val onTick: (dtSeconds: Float, elapsedSeconds: Float) -> Boolean
 ) : Choreographer.FrameCallback {
 
+    companion object {
+        private const val TAG = "FluidCloud16"
+        private const val ELAPSED_WRAP_NS = 3_600_000_000_000L // Wrap hourly to keep Float32 sub-ms precision
+        private const val VSYNC_TOLERANCE_NS = 1_500_000L
+    }
+
     @Volatile var minFrameIntervalNs: Long = 0L
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var running = false
+    private var frameScheduled = false
     private var lastFrameNs = 0L
     private var startNs = 0L
 
     fun wake() {
-        if (running) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { wake() }
+            return
+        }
+        if (running && frameScheduled) return
         running = true
         lastFrameNs = 0L
-        Choreographer.getInstance().postFrameCallback(this)
+        if (!frameScheduled) {
+            frameScheduled = true
+            Choreographer.getInstance().postFrameCallback(this)
+        }
     }
 
     fun stop() {
-        if (!running) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { stop() }
+            return
+        }
         running = false
-        Choreographer.getInstance().removeFrameCallback(this)
+        if (frameScheduled) {
+            frameScheduled = false
+            Choreographer.getInstance().removeFrameCallback(this)
+        }
         lastFrameNs = 0L
     }
 
     override fun doFrame(frameTimeNanos: Long) {
+        frameScheduled = false
         if (!running) return
-        if (startNs == 0L) startNs = frameTimeNanos
+        if (startNs == 0L || frameTimeNanos < startNs) startNs = frameTimeNanos
+        val wrappedElapsedNs = (frameTimeNanos - startNs) % ELAPSED_WRAP_NS
+        val elapsed = (wrappedElapsedNs * 1e-9).toFloat()
+
         if (lastFrameNs == 0L) {
             lastFrameNs = frameTimeNanos
-            val keepGoing = onTick(1f / 120f, (frameTimeNanos - startNs) * 1e-9f)
-            if (keepGoing && running) {
-                Choreographer.getInstance().postFrameCallback(this)
-            } else {
-                running = false
-            }
+            dispatchTick(1f / 120f, elapsed)
             return
         }
         val deltaNs = frameTimeNanos - lastFrameNs
+        if (deltaNs <= 0L) {
+            scheduleNextIfRunning()
+            return
+        }
         val minInt = minFrameIntervalNs
-        if (minInt > 0L && deltaNs < minInt) {
-            Choreographer.getInstance().postFrameCallback(this)
+        if (minInt > 0L && deltaNs < (minInt - VSYNC_TOLERANCE_NS).coerceAtLeast(0L)) {
+            scheduleNextIfRunning()
             return
         }
         lastFrameNs = frameTimeNanos
-        val dt = (deltaNs * 1e-9f).coerceIn(0.001f, 0.033f)
-        val elapsed = (frameTimeNanos - startNs) * 1e-9f
-        val keepGoing = onTick(dt, elapsed)
-        if (keepGoing && running) {
-            Choreographer.getInstance().postFrameCallback(this)
-        } else {
+        val dt = (deltaNs * 1e-9).toFloat().coerceIn(0.001f, 0.033f)
+        dispatchTick(dt, elapsed)
+    }
+
+    private fun dispatchTick(dt: Float, elapsed: Float) {
+        val keepGoing = try {
+            onTick(dt, elapsed)
+        } catch (t: Throwable) {
+            Log.e(TAG, "SpringDriver tick failed", t)
             running = false
+            lastFrameNs = 0L
+            false
+        }
+        if (keepGoing && running) {
+            scheduleNextIfRunning()
+        } else if (!keepGoing) {
+            running = false
+            lastFrameNs = 0L
+        }
+    }
+
+    private fun scheduleNextIfRunning() {
+        if (running && !frameScheduled) {
+            frameScheduled = true
+            Choreographer.getInstance().postFrameCallback(this)
         }
     }
 }
@@ -153,32 +275,48 @@ class AppleSpringState(
     var mass: Float = 2f,
     var stiffness: Float = 300f,
     var damping: Float = 50f,
-    var velocity: Float = 0f
+    var velocity: Float = 0f,
+    var epsilon: Float = 0.0005f
 ) {
+    private val effectiveEpsilon: Float
+        get() = max(epsilon.coerceAtLeast(1e-5f), max(abs(target), abs(value)) * 5e-5f)
+
     val isSettled: Boolean
-        get() = abs(value - target) < 0.0005f && abs(velocity) < 0.002f
+        get() {
+            val d = value - target
+            if (!d.isFinite() || !velocity.isFinite()) return false
+            val eps = effectiveEpsilon
+            return abs(d) <= eps && abs(velocity) <= eps * 4f
+        }
 
     fun step(dtSec: Float): Boolean {
+        if (!target.isFinite()) {
+            value = 0f
+            target = 0f
+            velocity = 0f
+            return false
+        }
+        if (!value.isFinite() || !velocity.isFinite() || !dtSec.isFinite()) {
+            value = target
+            velocity = 0f
+            return false
+        }
         if (isSettled) {
             value = target
             velocity = 0f
             return false
         }
-        val totalDt = dtSec.coerceIn(0.0005f, 0.033f)
-        val m = mass.coerceAtLeast(0.05f)
-        val k = stiffness.coerceAtLeast(1f)
-        val c = damping.coerceAtLeast(0.1f)
-        val steps = ((totalDt / 0.003f).toInt() + 1).coerceIn(1, 10)
-        val dt = totalDt / steps
-        var x = value
-        var v = velocity
-        for (i in 0 until steps) {
-            val a = (-k * (x - target) - c * v) / m
-            v += a * dt
-            x += v * dt
+        // Analytical solver is unconditionally stable even when dtSec is pre-multiplied by CAML speed (>2x)
+        val totalDt = dtSec.coerceIn(0.0002f, 0.25f)
+        val m = if (mass.isFinite()) mass.coerceAtLeast(0.05f) else 2f
+        val k = if (stiffness.isFinite()) stiffness.coerceAtLeast(1f) else 300f
+        val c = if (damping.isFinite()) damping.coerceAtLeast(0.1f) else 50f
+
+        AnalyticalSpringSolver.step(value, target, velocity, m, k, c, totalDt) { nx, nv ->
+            value = nx
+            velocity = nv
         }
-        value = x
-        velocity = v
+
         if (isSettled) {
             value = target
             velocity = 0f
@@ -198,7 +336,7 @@ data class CubicBezierTiming(
     val y2: Float
 ) {
     fun evaluate(t: Float): Float {
-        if (t <= 0f) return 0f
+        if (!t.isFinite() || t <= 0f) return 0f
         if (t >= 1f) return 1f
         if (x1 == y1 && x2 == y2) return t
 
@@ -213,14 +351,15 @@ data class CubicBezierTiming(
         if (abs(sampleX(u) - t) > 1e-3f) {
             var lo = 0f
             var hi = 1f
-            u = t
-            for (i in 0 until 10) {
+            u = 0.5f
+            for (i in 0 until 14) {
                 val x = sampleX(u)
                 if (x < t) lo = u else hi = u
                 u = 0.5f * (lo + hi)
             }
         }
-        return sampleY(u)
+        val res = sampleY(u)
+        return if (res.isFinite()) res else t
     }
 
     private fun sampleX(u: Float): Float {
@@ -245,6 +384,9 @@ data class CubicBezierTiming(
         val EASE_OUT = CubicBezierTiming(0f, 0f, 0.58f, 1f)
         val EASE_IN_EASE_OUT = CubicBezierTiming(0.42f, 0f, 0.58f, 1f)
 
+        private fun parseFinite(s: String, fallback: Float): Float =
+            s.toFloatOrNull()?.takeIf { it.isFinite() } ?: fallback
+
         fun parse(spec: String?): CubicBezierTiming {
             if (spec.isNullOrBlank()) return DEFAULT
             return when (spec.trim()) {
@@ -257,10 +399,10 @@ data class CubicBezierTiming(
                     val parts = spec.trim().split(Regex("\\s+"))
                     if (parts.size >= 4) {
                         CubicBezierTiming(
-                            parts[0].toFloatOrNull() ?: 0.25f,
-                            parts[1].toFloatOrNull() ?: 0.1f,
-                            parts[2].toFloatOrNull() ?: 0.25f,
-                            parts[3].toFloatOrNull() ?: 1f
+                            parseFinite(parts[0], 0.25f).coerceIn(0f, 1f),
+                            parseFinite(parts[1], 0.1f),
+                            parseFinite(parts[2], 0.25f).coerceIn(0f, 1f),
+                            parseFinite(parts[3], 1f)
                         )
                     } else DEFAULT
                 }
@@ -304,15 +446,15 @@ class ColorSpring(initialColor: Int = 0xFF000000.toInt()) {
 
     companion object {
         fun lerpColor(a: Int, b: Int, t: Float): Int {
-            val tc = t.coerceIn(0f, 1f)
+            val tc = if (t.isFinite()) t.coerceIn(0f, 1f) else 1f
             val aA = (a ushr 24) and 0xFF; val aR = (a ushr 16) and 0xFF
             val aG = (a ushr 8) and 0xFF;  val aB = a and 0xFF
             val bA = (b ushr 24) and 0xFF; val bR = (b ushr 16) and 0xFF
             val bG = (b ushr 8) and 0xFF;  val bB = b and 0xFF
-            val rA = (aA + (bA - aA) * tc).toInt().coerceIn(0, 255)
-            val rR = (aR + (bR - aR) * tc).toInt().coerceIn(0, 255)
-            val rG = (aG + (bG - aG) * tc).toInt().coerceIn(0, 255)
-            val rB = (aB + (bB - aB) * tc).toInt().coerceIn(0, 255)
+            val rA = (aA + (bA - aA) * tc).roundToInt().coerceIn(0, 255)
+            val rR = (aR + (bR - aR) * tc).roundToInt().coerceIn(0, 255)
+            val rG = (aG + (bG - aG) * tc).roundToInt().coerceIn(0, 255)
+            val rB = (aB + (bB - aB) * tc).roundToInt().coerceIn(0, 255)
             return (rA shl 24) or (rR shl 16) or (rG shl 8) or rB
         }
     }

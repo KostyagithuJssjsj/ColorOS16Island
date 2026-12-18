@@ -2,21 +2,15 @@ package com.kostya.coloros16island
 
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Build
 import android.view.DisplayCutout
+import kotlin.math.abs
 import kotlin.math.min
 
 /**
  * Hardware geometry profile for Redmi Note 12 4G (`tapas` / `topaz`) mapped 1:1 from
  * Apple iPhone 15 Pro (`D83` / `D73`, 393pt viewport) SystemAperture specifications.
- *
- * Redmi Note 12 4G (`tapas`) physical screen:
- *  - Resolution: 1080 x 2400 px (AMOLED 120Hz, centered punch-hole camera)
- *  - Typical logical density: 2.75 (440 dpi) -> 392.73 dp wide — virtually identical to iPhone 15 Pro's 393pt!
- *  - Physical punch-hole center Y: ~52px from top edge (top ~24px, bottom ~80px, diameter ~56px).
- *
- * Also handles non-tapas devices gracefully by dynamically scaling against actual screenWidthPx
- * and auto-reading WindowInsets DisplayCutout.boundingRectTop when available.
  */
 object TapasDeviceProfile {
     // iPhone 15 Pro (D83) reference width in points
@@ -43,18 +37,22 @@ object TapasDeviceProfile {
             val d = (Build.DEVICE ?: "").lowercase()
             val p = (Build.PRODUCT ?: "").lowercase()
             val m = (Build.MODEL ?: "").lowercase()
+            val exactNote12 = m.contains("redmi note 12") &&
+                !m.contains("pro") && !m.contains("5g") &&
+                !m.contains("turbo") && !m.contains("12s") && !m.contains("12r")
             return d.contains("tapas") || d.contains("topaz") ||
                 p.contains("tapas") || p.contains("topaz") ||
                 m.contains("23021raaeg") || m.contains("23021ra2yl") ||
-                m.contains("23028ra60l") || m.contains("redmi note 12")
+                m.contains("23028ra60l") || exactNote12
         }
 
     /**
-     * Converts iPhone 15 Pro points (`pt`) into exact pixels on the host screen
-     * so Dynamic Island proportions match iOS 1:1 on Redmi Note 12 4G (1080px / 393pt = 2.748 px/pt).
+     * Converts iPhone 15 Pro points (`pt`) into pixels relative to portrait reference width.
+     * Callers in landscape should pass the portrait short edge (`min(widthPixels, heightPixels)`).
      */
     fun ptToPx(pt: Float, screenWidthPx: Int): Float {
-        val refW = screenWidthPx.coerceAtLeast(720).toFloat()
+        if (!pt.isFinite()) return 0f
+        val refW = screenWidthPx.coerceAtLeast(320).toFloat()
         return pt * (refW / IPHONE_15_PRO_WIDTH_PT)
     }
 
@@ -70,23 +68,57 @@ object TapasDeviceProfile {
     )
 
     fun measureCutout(cutout: DisplayCutout?, screenWidthPx: Int, fallbackCenterY: Int): CutoutMetrics {
-        val defaultCx = screenWidthPx * 0.5f
+        val safeScreenW = screenWidthPx.coerceAtLeast(320)
+        val defaultCx = safeScreenW * 0.5f
+        val minCy = (safeScreenW * 0.018f).coerceAtLeast(16f)
+        val maxCy = (safeScreenW * 0.14f).coerceAtLeast(120f)
+        val maxCutoutH = (safeScreenW * 0.22f).toInt().coerceAtLeast(180)
+
         if (cutout != null) {
-            val topRect: Rect? = runCatching { cutout.boundingRectTop }.getOrNull()
-            if (topRect != null && !topRect.isEmpty && topRect.height() in 16..180) {
-                // MIUI/HyperOS sometimes reports top=0 for boundingRectTop even when there is a top bezel gap above the hole.
-                // If top == 0 and bottom is around 75..95px on tapas, the real camera circle sits near the bottom half of the rect.
+            // API 31+: cutoutPath gives the actual physical hole without top bezel padding
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val pathBounds = runCatching {
+                    val path = cutout.cutoutPath ?: return@runCatching null
+                    val rf = RectF()
+                    path.computeBounds(rf, true)
+                    if (!rf.isEmpty && rf.top < safeScreenW * 0.20f && rf.height() in 10f..maxCutoutH.toFloat()) rf else null
+                }.getOrNull()
+                if (pathBounds != null) {
+                    val safeCy = pathBounds.centerY().coerceIn(minCy, maxCy)
+                    val cx = if (abs(pathBounds.centerX() - defaultCx) < safeScreenW * 0.08f) {
+                        defaultCx
+                    } else {
+                        pathBounds.centerX()
+                    }
+                    return CutoutMetrics(
+                        centerXPx = cx,
+                        centerYPx = safeCy,
+                        cutoutHeightPx = pathBounds.height(),
+                        cutoutWidthPx = pathBounds.width(),
+                        detected = true
+                    )
+                }
+            }
+
+            val topRect: Rect? = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cutout.boundingRectTop
+                } else {
+                    cutout.boundingRects.firstOrNull { it.top <= 4 && !it.isEmpty }
+                }
+            }.getOrNull()
+
+            if (topRect != null && !topRect.isEmpty && topRect.height() in 12..maxCutoutH) {
                 val rectH = topRect.height().toFloat()
                 val rectW = topRect.width().toFloat()
                 val rawCy = if (topRect.top == 0 && rectW > 0f && rectH > rectW * 1.15f) {
-                    // Top bezel + circle: center of circle is bottom - radius
                     topRect.bottom - (rectW * 0.5f)
                 } else {
                     topRect.exactCenterY()
                 }
-                val safeCy = rawCy.coerceIn(24f, 120f)
-                val cx = if (kotlin.math.abs(topRect.exactCenterX() - defaultCx) < screenWidthPx * 0.08f) {
-                    defaultCx // Keep symmetrically centered for punch-hole phones
+                val safeCy = rawCy.coerceIn(minCy, maxCy)
+                val cx = if (abs(topRect.exactCenterX() - defaultCx) < safeScreenW * 0.08f) {
+                    defaultCx
                 } else {
                     topRect.exactCenterX()
                 }
@@ -99,22 +131,19 @@ object TapasDeviceProfile {
                 )
             }
         }
-        val cy = if (fallbackCenterY > 0) fallbackCenterY.toFloat() else TAPAS_DEFAULT_CENTER_Y_PX.toFloat()
+        val cy = if (fallbackCenterY > 0) fallbackCenterY.toFloat() else ptToPx(17.5f, safeScreenW)
         return CutoutMetrics(
             centerXPx = defaultCx,
             centerYPx = cy,
-            cutoutHeightPx = ptToPx(24f, screenWidthPx),
-            cutoutWidthPx = ptToPx(24f, screenWidthPx),
+            cutoutHeightPx = ptToPx(24f, safeScreenW),
+            cutoutWidthPx = ptToPx(24f, safeScreenW),
             detected = false
         )
     }
 
     /**
-     * Builds an Apple `cornerCurve = "continuous"` squircle rounded-rectangle Path.
-     *
-     * Unlike Android's circular `Path.addRoundRect` (G1 continuity), Apple's continuous corner
-     * curve uses elongated cubic Bezier shoulders (`handleRatio ≈ 1.28` clamped to half-edge) for
-     * G2 curvature continuity — the signature optical smoothness of iOS Dynamic Island & widgets.
+     * Builds a symmetric, tangent-continuous (G1) Apple-style continuous squircle Path
+     * that smoothly blends into a true circular capsule as corner radius approaches half-edge.
      */
     fun buildIosSquirclePath(
         out: Path,
@@ -125,51 +154,53 @@ object TapasDeviceProfile {
         radius: Float
     ) {
         out.reset()
+        if (!left.isFinite() || !top.isFinite() || !right.isFinite() || !bottom.isFinite()) return
         val w = (right - left).coerceAtLeast(0f)
         val h = (bottom - top).coerceAtLeast(0f)
         if (w <= 0.1f || h <= 0.1f) return
 
         val halfW = w * 0.5f
         val halfH = h * 0.5f
-        val r = radius.coerceIn(0f, min(halfW, halfH))
+        val minHalf = min(halfW, halfH)
+        val safeRadius = if (radius.isFinite()) radius else 0f
+        val r = safeRadius.coerceIn(0f, minHalf)
 
-        // For full pills (r >= 0.96 * halfH), pure capsule circle caps match iOS compact Dynamic Island exactly
-        if (r >= halfH * 0.96f && r >= halfW * 0.96f) {
+        if (r <= 0.05f) {
+            out.addRect(left, top, right, bottom, Path.Direction.CW)
+            return
+        }
+        if (r >= halfH * 0.99f && r >= halfW * 0.99f) {
             out.addOval(left, top, right, bottom, Path.Direction.CW)
             return
         }
-        if (r >= halfH * 0.96f) {
+        if (r >= halfH * 0.99f || r >= halfW * 0.99f) {
             out.addRoundRect(left, top, right, bottom, r, r, Path.Direction.CW)
             return
         }
 
-        // Apple continuous curvature shoulder extension (1.28x radius, smoothly clamped to edge midpoint)
-        val sX = min(r * 1.28f, halfW)
-        val sY = min(r * 1.28f, halfH)
-        // Cubic Bezier control points tuned to Apple's G2 continuous squircle curve
-        val c1X = r * 0.62f
-        val c1Y = r * 0.62f
-        val c2X = r * 0.12f
-        val c2Y = r * 0.12f
+        // Smoothly blend shoulder extension (1.28 -> 1.0) and handle ratio (0.74 -> 0.55228475 circle)
+        // as r -> minHalf so morphing between compact pill and expanded card has zero pop/snap.
+        val ratio = (r / minHalf).coerceIn(0f, 1f)
+        val rawBlend = ((ratio - 0.70f) / 0.29f).coerceIn(0f, 1f)
+        val pillBlend = rawBlend * rawBlend * (3f - 2f * rawBlend)
+        val ext = 1.28f + (1.0f - 1.28f) * pillBlend
+        val handle = 0.74f + (0.55228475f - 0.74f) * pillBlend
 
-        // Start on top edge after top-left shoulder
+        val sX = min(r * ext, halfW)
+        val sY = min(r * ext, halfH)
+        // P1 lies strictly on the departing edge, P2 strictly on the arriving edge -> exact G1 & 4-way symmetry
+        val cX = sX * (1f - handle)
+        val cY = sY * (1f - handle)
+
         out.moveTo(left + sX, top)
-        // Top straight edge
         out.lineTo(right - sX, top)
-        // Top-right continuous corner
-        out.cubicTo(right - c1X, top, right - c2X, top + c2Y, right, top + sY)
-        // Right straight edge
+        out.cubicTo(right - cX, top, right, top + cY, right, top + sY)
         out.lineTo(right, bottom - sY)
-        // Bottom-right continuous corner
-        out.cubicTo(right, bottom - c1Y, right - c2X, bottom - c2Y, right - sX, bottom)
-        // Bottom straight edge
+        out.cubicTo(right, bottom - cY, right - cX, bottom, right - sX, bottom)
         out.lineTo(left + sX, bottom)
-        // Bottom-left continuous corner
-        out.cubicTo(left + c1X, bottom, left + c2X, bottom - c2Y, left, bottom - sY)
-        // Left straight edge
+        out.cubicTo(left + cX, bottom, left, bottom - cY, left, bottom - sY)
         out.lineTo(left, top + sY)
-        // Top-left continuous corner
-        out.cubicTo(left, top + c1Y, left + c2X, top + c2Y, left + sX, top)
+        out.cubicTo(left, top + cY, left + cX, top, left + sX, top)
         out.close()
     }
 }

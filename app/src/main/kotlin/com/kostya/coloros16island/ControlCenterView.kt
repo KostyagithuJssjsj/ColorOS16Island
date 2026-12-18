@@ -1,6 +1,7 @@
 package com.kostya.coloros16island
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.Canvas
@@ -10,15 +11,21 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.os.Build
 import android.text.TextPaint
 import android.text.TextUtils
+import android.text.format.DateFormat
 import android.util.Log
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -97,6 +104,7 @@ class ControlCenterView(context: Context) : View(context) {
 
     // Callbacks (100% совместимость с ControlCenterWindowManager)
     var onBlurProgressChanged: ((Float) -> Unit)? = null
+    var onClosing: (() -> Unit)? = null
     var onDismissed: (() -> Unit)? = null
     var onToggleAirplane: (() -> Unit)? = null
     var onToggleMobileData: (() -> Unit)? = null
@@ -110,6 +118,7 @@ class ControlCenterView(context: Context) : View(context) {
     var onToggleTorch: (() -> Unit)? = null
     var onToggleLowPower: (() -> Unit)? = null
     var onOpenSoundSettings: (() -> Unit)? = null
+    var onOpenModesSettings: (() -> Unit)? = null
     var onOpenCastSettings: (() -> Unit)? = null
     var onOpenTimer: (() -> Unit)? = null
     var onOpenCalculator: (() -> Unit)? = null
@@ -123,10 +132,12 @@ class ControlCenterView(context: Context) : View(context) {
     var onBrightnessChanged: ((Float) -> Unit)? = null
     var onVolumeChanged: ((Float) -> Unit)? = null
 
-    private val dm = resources.displayMetrics
     private val taptic = TapticEngine(context)
-    private fun dp(v: Float): Float = v * dm.density
-    private fun sp(v: Float): Float = v * dm.density
+    private val density: Float get() = resources.displayMetrics.density
+    private fun dp(v: Float): Float = v * density
+    private fun sp(v: Float): Float = v * density
+    private var layoutVScale = 1f
+    private fun vdp(v: Float): Float = v * density * layoutVScale
 
     private var state = ControlCenterState()
 
@@ -162,7 +173,8 @@ class ControlCenterView(context: Context) : View(context) {
     private val tmpRect = RectF()
 
     // Touch state
-    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private val touchSlop: Float get() = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var activeHit = HIT_NONE
     private var pressedHit = HIT_NONE
     private var activeSlider = HIT_NONE
@@ -171,10 +183,26 @@ class ControlCenterView(context: Context) : View(context) {
     private var draggingDismiss = false
     private var lastHapticStep = -1
 
-    // Форматтеры времени и даты
-    private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
-    private val dateFmt = SimpleDateFormat("EEE, d MMM", Locale.getDefault())
+    // Форматтеры времени и даты (синхронизируются с текущей TimeZone / Locale / 24h)
+    private var timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+    private var dateFmt = SimpleDateFormat("EEE, d MMM", Locale.getDefault())
+    private var fmtLocale: Locale = Locale.getDefault()
+    private var fmtIs24h: Boolean = true
     private val nowDate = Date()
+
+    private val clockRefreshRunnable = object : Runnable {
+        override fun run() {
+            if (visibility == View.VISIBLE && isOpenOrOpening()) {
+                invalidate()
+                scheduleMinuteClockTick()
+            }
+        }
+    }
+
+    private var backCallbackRegistered = false
+    private val backCallback = OnBackInvokedCallback {
+        if (isOpenOrOpening()) close()
+    }
 
     // Paints
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -244,7 +272,48 @@ class ControlCenterView(context: Context) : View(context) {
     fun isOpenOrOpening(): Boolean =
         openTarget || interactivePull || (visibility == View.VISIBLE && spOpen.value > 0.02f)
 
+    private fun syncDateTimeFormatters() {
+        val loc = Locale.getDefault()
+        val is24 = runCatching { DateFormat.is24HourFormat(context) }.getOrDefault(true)
+        if (loc != fmtLocale || is24 != fmtIs24h) {
+            fmtLocale = loc
+            fmtIs24h = is24
+            timeFmt = SimpleDateFormat(if (is24) "HH:mm" else "h:mm", loc)
+            dateFmt = SimpleDateFormat("EEE, d MMM", loc)
+        }
+        val tz = TimeZone.getDefault()
+        if (timeFmt.timeZone != tz) timeFmt.timeZone = tz
+        if (dateFmt.timeZone != tz) dateFmt.timeZone = tz
+    }
+
+    private fun scheduleMinuteClockTick() {
+        removeCallbacks(clockRefreshRunnable)
+        if (visibility != View.VISIBLE) return
+        val now = System.currentTimeMillis()
+        val delay = (60_000L - (now % 60_000L)).coerceIn(1000L, 60_000L)
+        postDelayed(clockRefreshRunnable, delay)
+    }
+
+    private fun clearTransientTouchState() {
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        activeHit = HIT_NONE
+        pressedHit = HIT_NONE
+        activeSlider = HIT_NONE
+        draggingDismiss = false
+        lastHapticStep = -1
+    }
+
+    private fun releaseArtworkCache() {
+        cachedArtBitmap = null
+        cachedArtShader = null
+        if (state.mediaArtwork != null) {
+            state = state.copy(mediaArtwork = null)
+        }
+    }
+
     fun open() {
+        syncDateTimeFormatters()
+        clearTransientTouchState()
         interactivePull = false
         openTarget = true
         visibility = View.VISIBLE
@@ -253,29 +322,48 @@ class ControlCenterView(context: Context) : View(context) {
         spBrightFill.snapTo(state.brightness.coerceIn(0f, 1f))
         spVolFill.snapTo(state.volume.coerceIn(0f, 1f))
         driver.wake()
+        scheduleMinuteClockTick()
         invalidate()
     }
 
     fun close() {
+        val wasOpen = openTarget || interactivePull || visibility == View.VISIBLE
         interactivePull = false
         openTarget = false
-        activeSlider = HIT_NONE
-        pressedHit = HIT_NONE
-        draggingDismiss = false
+        clearTransientTouchState()
+        removeCallbacks(clockRefreshRunnable)
         spOpen.target = 0f
         spDismissY.target = 0f
+        if (wasOpen) onClosing?.invoke()
         driver.wake()
         invalidate()
     }
 
+    fun closeImmediate() {
+        driver.stop()
+        removeCallbacks(clockRefreshRunnable)
+        interactivePull = false
+        openTarget = false
+        clearTransientTouchState()
+        spOpen.snapTo(0f)
+        spDismissY.snapTo(0f)
+        releaseArtworkCache()
+        notifyBlur(0f)
+        visibility = View.GONE
+        onClosing?.invoke()
+        onDismissed?.invoke()
+    }
+
     fun startInteractivePull(progress: Float) {
-        val p = progress.coerceIn(0f, 1f)
+        val p = if (progress.isFinite()) progress.coerceIn(0f, 1f) else 0f
         interactivePull = true
         openTarget = false
         if (visibility != View.VISIBLE) {
+            syncDateTimeFormatters()
             visibility = View.VISIBLE
             spBrightFill.snapTo(state.brightness.coerceIn(0f, 1f))
             spVolFill.snapTo(state.volume.coerceIn(0f, 1f))
+            scheduleMinuteClockTick()
         }
         spOpen.snapTo(p)
         spDismissY.snapTo(0f)
@@ -291,16 +379,20 @@ class ControlCenterView(context: Context) : View(context) {
             spDismissY.target = 0f
             taptic.tap()
         } else {
+            clearTransientTouchState()
+            removeCallbacks(clockRefreshRunnable)
             spOpen.target = 0f
             spDismissY.target = 0f
+            onClosing?.invoke()
         }
         driver.wake()
         invalidate()
     }
 
     private fun notifyBlur(p: Float) {
+        if (!p.isFinite()) return
         val clamped = p.coerceIn(0f, 1f)
-        if (abs(clamped - lastBlurSent) >= 0.015f || clamped == 0f || clamped == 1f) {
+        if (abs(clamped - lastBlurSent) >= 0.04f || clamped == 0f || clamped == 1f) {
             lastBlurSent = clamped
             onBlurProgressChanged?.invoke(clamped)
         }
@@ -317,6 +409,8 @@ class ControlCenterView(context: Context) : View(context) {
             if (!openTarget && !interactivePull && spOpen.value <= 0.01f && !busy) {
                 spOpen.snapTo(0f)
                 spDismissY.snapTo(0f)
+                removeCallbacks(clockRefreshRunnable)
+                releaseArtworkCache()
                 notifyBlur(0f)
                 visibility = View.GONE
                 onDismissed?.invoke()
@@ -328,13 +422,62 @@ class ControlCenterView(context: Context) : View(context) {
             busy
         } catch (err: Throwable) {
             Log.e(TAG, "OneUI8 QuickPanel onDriverTick caught", err)
+            if (!openTarget && !interactivePull) {
+                removeCallbacks(clockRefreshRunnable)
+                spOpen.snapTo(0f)
+                spDismissY.snapTo(0f)
+                releaseArtworkCache()
+                notifyBlur(0f)
+                visibility = View.GONE
+                onDismissed?.invoke()
+            }
             false
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !backCallbackRegistered) {
+            runCatching {
+                findOnBackInvokedDispatcher()?.registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    backCallback
+                )
+                backCallbackRegistered = true
+            }
         }
     }
 
     override fun onDetachedFromWindow() {
         driver.stop()
+        removeCallbacks(clockRefreshRunnable)
+        releaseArtworkCache()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backCallbackRegistered) {
+            runCatching {
+                findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(backCallback)
+            }
+            backCallbackRegistered = false
+        }
         super.onDetachedFromWindow()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_BACK && isOpenOrOpening()) {
+            if (event.action == KeyEvent.ACTION_UP) {
+                close()
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        syncDateTimeFormatters()
+        if (width > 0 && height > 0) {
+            computeLayout(width.toFloat(), height.toFloat())
+            invalidate()
+        }
     }
 
     // ── Геометрия Samsung One UI 8 Quick Panel ───────────────────────────────
@@ -346,16 +489,21 @@ class ControlCenterView(context: Context) : View(context) {
 
     private fun computeLayout(w: Float, h: Float) {
         val sidePad = dp(16f)
-        val contentW = (w - sidePad * 2f).coerceAtLeast(dp(260f))
+        val maxContentW = if (w > h) dp(440f) else (w - sidePad * 2f)
+        val contentW = min(w - sidePad * 2f, maxContentW).coerceAtLeast(dp(260f))
         val left = (w - contentW) * 0.5f
         val right = left + contentW
-        val cardGap = dp(12f)
 
-        val topInset = max(dp(44f), h * 0.052f)
-        val headerH = dp(42f)
+        // Fit vertically on landscape & compact screens without clipping Media Card
+        val nominalNeedH = dp(788f)
+        layoutVScale = (h / nominalNeedH).coerceIn(0.46f, 1f)
+        val cardGap = vdp(12f)
+
+        val topInset = if (w > h) max(dp(12f), h * 0.03f) else max(dp(44f), h * 0.052f)
+        val headerH = vdp(42f)
         val headerCy = topInset + headerH * 0.5f
 
-        val hdrBtnSize = dp(36f)
+        val hdrBtnSize = vdp(36f)
         rectSettings.set(
             right - hdrBtnSize,
             headerCy - hdrBtnSize * 0.5f,
@@ -369,10 +517,10 @@ class ControlCenterView(context: Context) : View(context) {
             headerCy + hdrBtnSize * 0.5f
         )
 
-        var y = topInset + headerH + dp(14f)
+        var y = topInset + headerH + vdp(14f)
 
         // Ряд 1: Wi-Fi + Bluetooth (2 крупные капсулы)
-        val pillH = dp(68f)
+        val pillH = vdp(68f)
         val halfW = (contentW - cardGap) * 0.5f
         rectWifi.set(left, y, left + halfW, y + pillH)
         rectBluetooth.set(left + halfW + cardGap, y, right, y + pillH)
@@ -380,10 +528,10 @@ class ControlCenterView(context: Context) : View(context) {
 
         // Ряд 2: Карточка Quick Settings 4×3 (12 круглых плиток)
         val gridPadX = dp(12f)
-        val gridPadTop = dp(18f)
-        val gridPadBot = dp(14f)
-        val rowH = dp(78f)
-        val circleD = min(dp(50f), (contentW - gridPadX * 2f) / 4f - dp(14f))
+        val gridPadTop = vdp(18f)
+        val gridPadBot = vdp(14f)
+        val rowH = vdp(78f)
+        val circleD = min(vdp(50f), (contentW - gridPadX * 2f) / 4f - dp(14f))
         val gridH = gridPadTop + rowH * 3f + gridPadBot
         rectGridCard.set(left, y, right, y + gridH)
 
@@ -396,15 +544,15 @@ class ControlCenterView(context: Context) : View(context) {
             val cx = cellL + cellW * 0.5f
             val cy = cellT + circleD * 0.5f
             tileCircles[i].set(cx - circleD * 0.5f, cy - circleD * 0.5f, cx + circleD * 0.5f, cy + circleD * 0.5f)
-            tileHitBoxes[i].set(cellL, cellT - dp(4f), cellL + cellW, cellT + rowH)
+            tileHitBoxes[i].set(cellL, cellT - vdp(4f), cellL + cellW, cellT + rowH)
         }
         y += gridH + cardGap
 
         // Ряд 3: Единая карточка слайдеров (brightness_slider_height = 42dp)
         val sliderPadX = dp(16f)
-        val sliderPadY = dp(16f)
-        val sliderH = dp(42f)
-        val sliderInnerGap = dp(12f)
+        val sliderPadY = vdp(16f)
+        val sliderH = vdp(42f)
+        val sliderInnerGap = vdp(12f)
         val sliderCardH = sliderPadY * 2f + sliderH * 2f + sliderInnerGap
         rectSliderCard.set(left, y, right, y + sliderCardH)
         sliderBright.set(left + sliderPadX, y + sliderPadY, right - sliderPadX, y + sliderPadY + sliderH)
@@ -412,39 +560,50 @@ class ControlCenterView(context: Context) : View(context) {
         y += sliderCardH + cardGap
 
         // Ряд 4: Smart View + Режимы (2 капсулы)
-        val actionH = dp(56f)
+        val actionH = vdp(56f)
         rectSmartView.set(left, y, left + halfW, y + actionH)
         rectModes.set(left + halfW + cardGap, y, right, y + actionH)
         y += actionH + cardGap
 
         // Ряд 5: Карточка Media Output / Now Playing
-        val mediaH = dp(82f)
+        val mediaH = vdp(82f)
         rectMediaCard.set(left, y, right, y + mediaH)
-        val artSize = dp(48f)
+        val artSize = vdp(48f)
         val mediaCy = rectMediaCard.centerY()
         rectMediaArt.set(left + dp(16f), mediaCy - artSize * 0.5f, left + dp(16f) + artSize, mediaCy + artSize * 0.5f)
         val btnW = dp(38f)
-        val btnH = dp(44f)
+        val btnH = vdp(44f)
         rectMediaNext.set(right - dp(14f) - btnW, mediaCy - btnH * 0.5f, right - dp(14f), mediaCy + btnH * 0.5f)
         rectMediaPlay.set(rectMediaNext.left - dp(2f) - btnW, mediaCy - btnH * 0.5f, rectMediaNext.left - dp(2f), mediaCy + btnH * 0.5f)
         rectMediaPrev.set(rectMediaPlay.left - dp(2f) - btnW, mediaCy - btnH * 0.5f, rectMediaPlay.left - dp(2f), mediaCy + btnH * 0.5f)
         y += mediaH
 
-        panelBounds.set(left, topInset, right, y + dp(14f))
+        panelBounds.set(left, topInset, right, y + vdp(14f))
 
-        tpTime.textSize = sp(22f)
-        tpDate.textSize = sp(13f)
-        tpPillTitle.textSize = sp(14.5f)
-        tpPillSub.textSize = sp(12f)
-        tpTileLabel.textSize = sp(11.5f)
-        tpBatPct.textSize = sp(10.5f)
+        val textScale = layoutVScale.coerceIn(0.75f, 1f)
+        tpTime.textSize = sp(22f) * textScale
+        tpDate.textSize = sp(13f) * textScale
+        tpPillTitle.textSize = sp(14.5f) * textScale
+        tpPillSub.textSize = sp(12f) * textScale
+        tpTileLabel.textSize = sp(11.5f) * textScale
+        tpBatPct.textSize = sp(10.5f) * textScale
     }
 
     // ── Отрисовка Samsung One UI 8 Quick Panel ───────────────────────────────
 
     override fun onDraw(canvas: Canvas) {
+        try {
+            onDrawInternal(canvas)
+        } catch (t: Throwable) {
+            Log.e(TAG, "OneUI8 QuickPanel onDraw caught", t)
+        }
+    }
+
+    private fun onDrawInternal(canvas: Canvas) {
         if (width <= 0 || height <= 0) return
-        val p = spOpen.value.coerceIn(0f, 1.05f)
+        val rawP = spOpen.value
+        if (!rawP.isFinite()) return
+        val p = rawP.coerceIn(0f, 1.05f)
         if (p <= 0.004f) return
 
         val alphaF = p.coerceIn(0f, 1f)
@@ -454,7 +613,8 @@ class ControlCenterView(context: Context) : View(context) {
         fillPaint.color = mulAlpha(ONEUI_SCRIM, alphaF)
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fillPaint)
 
-        val slideY = -(1f - alphaF) * dp(44f) + spDismissY.value
+        val dismissY = if (spDismissY.value.isFinite()) spDismissY.value else 0f
+        val slideY = -(1f - alphaF) * dp(44f) + dismissY
         val scale = 0.94f + 0.06f * alphaF
         canvas.save()
         canvas.translate(0f, slideY)
@@ -491,9 +651,10 @@ class ControlCenterView(context: Context) : View(context) {
         cy: Float,
         sizePx: Float,
         tintColor: Int,
-        alpha: Int
+        alpha: Int,
+        slotKey: String = resName
     ) {
-        val d = ColorOSAssets.getOneUi8Icon(resName, context) ?: return
+        val d = ColorOSAssets.getOneUi8Icon(resName, context, slotKey) ?: return
         val half = (sizePx * 0.5f).roundToInt()
         val icx = cx.roundToInt()
         val icy = cy.roundToInt()
@@ -504,6 +665,7 @@ class ControlCenterView(context: Context) : View(context) {
     }
 
     private fun drawHeader(canvas: Canvas, alphaF: Float, alpha: Int) {
+        syncDateTimeFormatters()
         nowDate.time = System.currentTimeMillis()
         val timeStr = timeFmt.format(nowDate)
         val dateStr = dateFmt.format(nowDate).replaceFirstChar { it.uppercase() }
@@ -511,21 +673,26 @@ class ControlCenterView(context: Context) : View(context) {
         val left = panelBounds.left + dp(6f)
         val cy = rectSettings.centerY()
 
-        tpTime.alpha = alpha
-        val timeY = cy + dp(4f)
-        canvas.drawText(timeStr, left, timeY, tpTime)
-        val timeW = tpTime.measureText(timeStr)
-
-        tpDate.alpha = (alpha * 0.85f).roundToInt()
-        canvas.drawText(dateStr, left + timeW + dp(10f), timeY - dp(1f), tpDate)
-
         // Фирменная капсула батареи Samsung One UI 8 с % внутри
         val batW = dp(38f)
-        val batH = dp(19f)
+        val batH = vdp(19f)
         val batRight = rectPower.left - dp(12f)
         val batLeft = batRight - batW
         val batTop = cy - batH * 0.5f
         tmpRect.set(batLeft, batTop, batRight, batTop + batH)
+
+        tpTime.color = mulAlpha(Color.WHITE, alphaF)
+        val timeY = cy + vdp(4f)
+        canvas.drawText(timeStr, left, timeY, tpTime)
+        val timeW = tpTime.measureText(timeStr)
+
+        val dateX = left + timeW + dp(10f)
+        val maxDateW = (batLeft - dp(8f) - dateX).coerceAtLeast(0f)
+        if (maxDateW > dp(16f)) {
+            tpDate.color = mulAlpha(0xCCFFFFFF.toInt(), alphaF)
+            val dateEllip = TextUtils.ellipsize(dateStr, tpDate, maxDateW, TextUtils.TruncateAt.END).toString()
+            canvas.drawText(dateEllip, dateX, timeY - dp(1f), tpDate)
+        }
 
         val batBg = when {
             state.charging -> ONEUI_GREEN
@@ -631,15 +798,13 @@ class ControlCenterView(context: Context) : View(context) {
         val textLeft = badgeCx + badgeR + dp(10f)
         val maxTextW = (rect.right - dp(14f) - textLeft).coerceAtLeast(dp(40f))
 
-        tpPillTitle.color = Color.WHITE
-        tpPillTitle.alpha = alpha
+        tpPillTitle.color = mulAlpha(Color.WHITE, alphaF)
         val tEllip = TextUtils.ellipsize(title, tpPillTitle, maxTextW, TextUtils.TruncateAt.END).toString()
-        canvas.drawText(tEllip, textLeft, badgeCy - dp(2f), tpPillTitle)
+        canvas.drawText(tEllip, textLeft, badgeCy - vdp(2f), tpPillTitle)
 
-        tpPillSub.color = if (active) 0xE6FFFFFF.toInt() else 0xA6FFFFFF.toInt()
-        tpPillSub.alpha = (alpha * 0.85f).roundToInt()
+        tpPillSub.color = mulAlpha(if (active) 0xE6FFFFFF.toInt() else 0xA6FFFFFF.toInt(), alphaF)
         val sEllip = TextUtils.ellipsize(subtitle, tpPillSub, maxTextW, TextUtils.TruncateAt.END).toString()
-        canvas.drawText(sEllip, textLeft, badgeCy + dp(14f), tpPillSub)
+        canvas.drawText(sEllip, textLeft, badgeCy + vdp(14f), tpPillSub)
 
         canvas.restore()
     }
@@ -716,11 +881,10 @@ class ControlCenterView(context: Context) : View(context) {
 
             drawOneUi8Icon(canvas, iconRes, circle.centerX(), circle.centerY(), iconSize, iconTint, alpha)
 
-            tpTileLabel.color = ONEUI_LABEL_COLOR
-            tpTileLabel.alpha = (alpha * 0.92f).roundToInt()
+            tpTileLabel.color = mulAlpha(ONEUI_LABEL_COLOR, alphaF)
             val maxW = tileHitBoxes[i].width() - dp(4f)
             val ellip = TextUtils.ellipsize(label, tpTileLabel, maxW, TextUtils.TruncateAt.END).toString()
-            canvas.drawText(ellip, circle.centerX(), circle.bottom + dp(15f), tpTileLabel)
+            canvas.drawText(ellip, circle.centerX(), circle.bottom + vdp(15f), tpTileLabel)
 
             canvas.restore()
         }
@@ -770,9 +934,8 @@ class ControlCenterView(context: Context) : View(context) {
         val pctStr = "${(v * 100f).roundToInt()}%"
         tpPillSub.textAlign = Paint.Align.RIGHT
         val overFill = fillW > rect.width() - dp(38f)
-        tpPillSub.color = if (overFill) ONEUI_TILE_ON_ICON else 0xCCFFFFFF.toInt()
-        tpPillSub.alpha = alpha
-        canvas.drawText(pctStr, rect.right - dp(14f), iconCy + dp(4f), tpPillSub)
+        tpPillSub.color = mulAlpha(if (overFill) ONEUI_TILE_ON_ICON else 0xCCFFFFFF.toInt(), alphaF)
+        canvas.drawText(pctStr, rect.right - dp(14f), iconCy + vdp(4f), tpPillSub)
         tpPillSub.textAlign = Paint.Align.LEFT
     }
 
@@ -812,31 +975,46 @@ class ControlCenterView(context: Context) : View(context) {
     private fun drawMediaCard(canvas: Canvas, alphaF: Float, alpha: Int) {
         drawOneUiCard(canvas, rectMediaCard, ONEUI_CARD_BG, alphaF)
 
-        val artR = dp(14f)
+        val artR = vdp(14f)
         val bmp = state.mediaArtwork
-        if (bmp != null && !bmp.isRecycled) {
-            if (cachedArtBitmap !== bmp) {
-                cachedArtBitmap = bmp
-                cachedArtShader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-            }
-            cachedArtShader?.let { shader ->
-                val sx = rectMediaArt.width() / bmp.width.coerceAtLeast(1)
-                val sy = rectMediaArt.height() / bmp.height.coerceAtLeast(1)
-                val s = max(sx, sy)
-                val dx = rectMediaArt.left + (rectMediaArt.width() - bmp.width * s) * 0.5f
-                val dy = rectMediaArt.top + (rectMediaArt.height() - bmp.height * s) * 0.5f
-                artMatrix.setScale(s, s)
-                artMatrix.postTranslate(dx, dy)
-                shader.setLocalMatrix(artMatrix)
-                artPaint.shader = shader
-                artPaint.alpha = alpha
-                canvas.drawRoundRect(rectMediaArt, artR, artR, artPaint)
+        var drewArt = false
+        if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0 &&
+            (canvas.isHardwareAccelerated || bmp.config != Bitmap.Config.HARDWARE)
+        ) {
+            runCatching {
+                if (cachedArtBitmap !== bmp) {
+                    cachedArtBitmap = bmp
+                    cachedArtShader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                }
+                cachedArtShader?.let { shader ->
+                    val sx = rectMediaArt.width() / bmp.width.coerceAtLeast(1)
+                    val sy = rectMediaArt.height() / bmp.height.coerceAtLeast(1)
+                    val s = max(sx, sy)
+                    val dx = rectMediaArt.left + (rectMediaArt.width() - bmp.width * s) * 0.5f
+                    val dy = rectMediaArt.top + (rectMediaArt.height() - bmp.height * s) * 0.5f
+                    artMatrix.setScale(s, s)
+                    artMatrix.postTranslate(dx, dy)
+                    shader.setLocalMatrix(artMatrix)
+                    artPaint.shader = shader
+                    artPaint.alpha = alpha
+                    canvas.drawRoundRect(rectMediaArt, artR, artR, artPaint)
+                    artPaint.shader = null
+                    drewArt = true
+                }
+            }.onFailure {
                 artPaint.shader = null
+                cachedArtBitmap = null
+                cachedArtShader = null
             }
-        } else {
+        }
+        if (!drewArt) {
             fillPaint.color = mulAlpha(0x28FFFFFF, alphaF)
             canvas.drawRoundRect(rectMediaArt, artR, artR, fillPaint)
-            drawOneUi8Icon(canvas, "oneui8_ic_media_play", rectMediaArt.centerX(), rectMediaArt.centerY(), dp(22f), 0xCCFFFFFF.toInt(), alpha)
+            drawOneUi8Icon(
+                canvas, "oneui8_ic_media_play",
+                rectMediaArt.centerX(), rectMediaArt.centerY(), vdp(22f),
+                0xCCFFFFFF.toInt(), alpha, slotKey = "oneui8_ic_media_play#placeholder"
+            )
         }
 
         val textL = rectMediaArt.right + dp(12f)
@@ -846,29 +1024,27 @@ class ControlCenterView(context: Context) : View(context) {
         val title = state.mediaTitle.ifBlank { "Медиа не воспроизводится" }
         val artist = state.mediaArtist.ifBlank { "Нажмите, чтобы открыть плеер" }
 
-        tpPillTitle.color = Color.WHITE
-        tpPillTitle.alpha = alpha
+        tpPillTitle.color = mulAlpha(Color.WHITE, alphaF)
         canvas.drawText(
             TextUtils.ellipsize(title, tpPillTitle, maxW, TextUtils.TruncateAt.END).toString(),
             textL,
-            cy - dp(3f),
+            cy - vdp(3f),
             tpPillTitle
         )
 
-        tpPillSub.color = 0xA6FFFFFF.toInt()
-        tpPillSub.alpha = (alpha * 0.85f).roundToInt()
+        tpPillSub.color = mulAlpha(0xA6FFFFFF.toInt(), alphaF)
         canvas.drawText(
             TextUtils.ellipsize(artist, tpPillSub, maxW, TextUtils.TruncateAt.END).toString(),
             textL,
-            cy + dp(14f),
+            cy + vdp(14f),
             tpPillSub
         )
 
         // Оригинальные Samsung кнопки плеера (sec_media_preview / player / pause / next)
-        drawOneUi8Icon(canvas, "oneui8_ic_media_prev", rectMediaPrev.centerX(), cy, dp(22f), Color.WHITE, alpha)
+        drawOneUi8Icon(canvas, "oneui8_ic_media_prev", rectMediaPrev.centerX(), cy, vdp(22f), Color.WHITE, alpha)
         val playIcon = if (state.mediaPlaying) "oneui8_ic_media_pause" else "oneui8_ic_media_play"
-        drawOneUi8Icon(canvas, playIcon, rectMediaPlay.centerX(), cy, dp(26f), Color.WHITE, alpha)
-        drawOneUi8Icon(canvas, "oneui8_ic_media_next", rectMediaNext.centerX(), cy, dp(22f), Color.WHITE, alpha)
+        drawOneUi8Icon(canvas, playIcon, rectMediaPlay.centerX(), cy, vdp(26f), Color.WHITE, alpha, slotKey = "$playIcon#btn")
+        drawOneUi8Icon(canvas, "oneui8_ic_media_next", rectMediaNext.centerX(), cy, vdp(22f), Color.WHITE, alpha)
     }
 
     private fun drawBottomHandle(canvas: Canvas, alphaF: Float) {
@@ -924,12 +1100,21 @@ class ControlCenterView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (visibility != View.VISIBLE) return false
-        val x = event.x
-        val y = event.y
+        if (visibility != View.VISIBLE || (!openTarget && !interactivePull)) return false
+        return try {
+            handleTouchEvent(event)
+        } catch (t: Throwable) {
+            Log.e(TAG, "OneUI8 QuickPanel onTouchEvent caught", t)
+            false
+        }
+    }
 
+    private fun handleTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                activePointerId = event.getPointerId(0)
+                val x = event.x
+                val y = event.y
                 downX = x
                 downY = y
                 draggingDismiss = false
@@ -946,7 +1131,15 @@ class ControlCenterView(context: Context) : View(context) {
                 return true
             }
 
+            MotionEvent.ACTION_POINTER_DOWN -> return true
+
             MotionEvent.ACTION_MOVE -> {
+                val pIdx = if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    event.findPointerIndex(activePointerId)
+                } else 0
+                if (pIdx < 0) return true
+                val x = event.getX(pIdx)
+                val y = event.getY(pIdx)
                 if (activeSlider != HIT_NONE) {
                     updateSliderFromTouch(activeSlider, x)
                     return true
@@ -960,7 +1153,9 @@ class ControlCenterView(context: Context) : View(context) {
                 }
                 if (draggingDismiss) {
                     val dragY = dy.coerceAtMost(0f)
-                    val p = (1f + dragY / (height * 0.42f)).coerceIn(0.15f, 1f)
+                    val denom = (height * 0.42f).coerceAtLeast(1f)
+                    val rawP = 1f + dragY / denom
+                    val p = if (rawP.isFinite()) rawP.coerceIn(0.15f, 1f) else 1f
                     spDismissY.snapTo(dragY * 0.85f)
                     spOpen.snapTo(p)
                     notifyBlur(p)
@@ -974,7 +1169,29 @@ class ControlCenterView(context: Context) : View(context) {
                 return true
             }
 
+            MotionEvent.ACTION_POINTER_UP -> {
+                val idx = event.actionIndex
+                if (event.getPointerId(idx) == activePointerId) {
+                    val newIdx = if (idx == 0) 1 else 0
+                    if (newIdx < event.pointerCount) {
+                        activePointerId = event.getPointerId(newIdx)
+                        downX = event.getX(newIdx)
+                        downY = event.getY(newIdx)
+                    } else {
+                        activePointerId = MotionEvent.INVALID_POINTER_ID
+                    }
+                }
+                return true
+            }
+
             MotionEvent.ACTION_UP -> {
+                val pIdx = if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    event.findPointerIndex(activePointerId)
+                } else 0
+                val x = if (pIdx >= 0) event.getX(pIdx) else event.x
+                val y = if (pIdx >= 0) event.getY(pIdx) else event.y
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+
                 if (activeSlider != HIT_NONE) {
                     activeSlider = HIT_NONE
                     pressedHit = HIT_NONE
@@ -983,7 +1200,7 @@ class ControlCenterView(context: Context) : View(context) {
                 }
                 if (draggingDismiss) {
                     draggingDismiss = false
-                    if (y - downY < -dp(80f)) {
+                    if (y - downY < -dp(80f) || !openTarget) {
                         close()
                     } else {
                         spOpen.target = 1f
@@ -1005,12 +1222,13 @@ class ControlCenterView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
                 activeSlider = HIT_NONE
                 pressedHit = HIT_NONE
                 activeHit = HIT_NONE
                 if (draggingDismiss) {
                     draggingDismiss = false
-                    spOpen.target = 1f
+                    spOpen.target = if (openTarget) 1f else 0f
                     spDismissY.target = 0f
                     driver.wake()
                 }
@@ -1018,13 +1236,13 @@ class ControlCenterView(context: Context) : View(context) {
                 return true
             }
         }
-        return super.onTouchEvent(event)
+        return true
     }
 
     private fun dispatchHit(hit: Int) {
         taptic.tap()
         when (hit) {
-            HIT_POWER -> { close(); onOpenPowerMenu?.invoke() }
+            HIT_POWER -> { closeImmediate(); onOpenPowerMenu?.invoke() }
             HIT_SETTINGS -> { close(); onOpenSettings?.invoke() }
             HIT_WIFI -> onToggleWifi?.invoke()
             HIT_BLUETOOTH -> onToggleBluetooth?.invoke()
@@ -1041,7 +1259,7 @@ class ControlCenterView(context: Context) : View(context) {
             HIT_TILE_BASE + 10 -> { close(); onOpenCalculator?.invoke() }
             HIT_TILE_BASE + 11 -> { close(); onOpenCamera?.invoke() }
             HIT_SMART_VIEW -> { close(); onOpenCastSettings?.invoke() }
-            HIT_MODES -> { close(); onOpenSoundSettings?.invoke() }
+            HIT_MODES -> { close(); (onOpenModesSettings ?: onOpenSoundSettings)?.invoke() }
             HIT_MEDIA_PREV -> onMediaPrev?.invoke()
             HIT_MEDIA_PLAY -> onMediaPlayPause?.invoke()
             HIT_MEDIA_NEXT -> onMediaNext?.invoke()
