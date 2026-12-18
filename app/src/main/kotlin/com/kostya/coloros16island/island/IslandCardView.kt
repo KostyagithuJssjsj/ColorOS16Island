@@ -48,7 +48,7 @@ abstract class BaseIslandCardView(context: Context) : FrameLayout(context) {
     var onHapticTick: (() -> Unit)? = null
 
     protected var boundEvent: FluidEvent? = null
-    protected var screenOn: Boolean = true
+    protected var isScreenOnNow: Boolean = true
     protected var lastExpandProgress: Float = 0f
     protected var lastCurW: Float = 0f
     protected var lastCurH: Float = 0f
@@ -90,7 +90,7 @@ abstract class BaseIslandCardView(context: Context) : FrameLayout(context) {
     open fun onClockTick() {}
 
     open fun setScreenOn(on: Boolean) {
-        screenOn = on
+        isScreenOnNow = on
     }
 
     open fun setSpectrumLevels(levels: FloatArray) {}
