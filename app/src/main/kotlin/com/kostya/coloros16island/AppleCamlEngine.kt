@@ -1220,8 +1220,6 @@ object AppleCamlEngine {
         var currentState: String = ""
             private set
 
-        fun isAnimating(): Boolean = activeAnims.isNotEmpty()
-
         // Reusable zero-alloc drawing helpers
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }

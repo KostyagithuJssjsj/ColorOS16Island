@@ -15,8 +15,6 @@ import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import com.kostya.coloros16island.island.IslandHostContainer
-import com.kostya.coloros16island.island.IslandSlotController
 import java.util.concurrent.ConcurrentHashMap
 
 class FluidWindowManager(private val context: Context) {
@@ -41,17 +39,11 @@ class FluidWindowManager(private val context: Context) {
 
     private val wm = context.getSystemService(WindowManager::class.java)
     private val main = Handler(Looper.getMainLooper())
-    val controller = IslandSlotController(context)
-    val hostView: IslandHostContainer
-        get() = controller.host
+    val view = FluidCloudView(context)
 
     var onStartPendingIntentViaSystemUI: ((PendingIntent) -> Boolean)? = null
     var onCustomAction: ((actionId: String, event: FluidEvent) -> Unit)? = null
     var onIslandVisibilityChanged: ((visible: Boolean) -> Unit)? = null
-    var onMediaPlayPause: (() -> Unit)? = null
-    var onMediaPrev: (() -> Unit)? = null
-    var onMediaNext: (() -> Unit)? = null
-    var onMediaSeek: ((Long) -> Unit)? = null
 
     private var params: WindowManager.LayoutParams? = null
     private var attached = false
@@ -76,8 +68,8 @@ class FluidWindowManager(private val context: Context) {
     private val initRenderTask = Runnable { renderTopEvent(allowExpandIncoming = false) }
 
     init {
-        hostView.visibility = View.INVISIBLE
-        hostView.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+        view.visibility = View.INVISIBLE
+        view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) {
                 attached = true
             }
@@ -85,7 +77,7 @@ class FluidWindowManager(private val context: Context) {
                 attached = false
             }
         })
-        controller.onRequestWindowBounds = { w, h, watchOutside, touchable ->
+        view.onRequestWindowBounds = { w, h, watchOutside, touchable ->
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 pendingBoundsTask?.let { main.removeCallbacks(it) }
                 pendingBoundsTask = null
@@ -100,64 +92,40 @@ class FluidWindowManager(private val context: Context) {
                 main.post(task)
             }
         }
-        controller.onVisibilityActiveChanged = { active ->
+        view.onVisibilityActiveChanged = { active ->
             reportVisibility(active)
         }
-        controller.onOpenEvent = { ev ->
+        view.onOpenEvent = { ev ->
             val launched = launchEvent(ev)
             Log.i(TAG, "onOpenEvent key=${ev.key} type=${ev.type} pkg=${ev.packageName} launched=$launched")
             if (!ev.persistent) {
                 dismissTransientByKey(ev.key)
             } else {
-                controller.setExpanded(false)
+                view.setExpanded(false)
             }
         }
-        controller.onTriggerAction = { ev, action ->
+        view.onTriggerAction = { ev, action ->
             val ok = executeAction(ev, action)
             Log.i(TAG, "onTriggerAction key=${ev.key} label=${action.label} ok=$ok")
             if (!ev.persistent) {
                 dismissTransientByKey(ev.key)
             } else if (action.style == 2 || action.customActionId != null) {
-                controller.setExpanded(false)
+                view.setExpanded(false)
             }
         }
-        controller.onDismissEvent = { ev ->
+        view.onDismissEvent = { ev ->
             dismissByKeyInternal(ev.key)
         }
-        controller.onCycleLiveActivity = { delta ->
+        view.onCycleLiveActivity = { delta ->
             cycleStack(delta)
         }
-        controller.onSwapSecondary = {
+        view.onSwapSecondary = {
             swapWithSecondary()
         }
-        controller.onSelectStacked = { key ->
+        view.onSelectStacked = { key ->
             selectStackedByKey(key)
         }
-        controller.onMediaControl = { cmd ->
-            when (cmd) {
-                "prev" -> onMediaPrev?.invoke()
-                "next" -> onMediaNext?.invoke()
-                "toggle" -> onMediaPlayPause?.invoke()
-            }
-        }
-        controller.onMediaSeek = { posMs ->
-            onMediaSeek?.invoke(posMs)
-        }
         main.postDelayed(initRenderTask, 350L)
-    }
-
-    fun currentEvent(): FluidEvent? = controller.currentEvent()
-    fun currentMode(): FluidMode = controller.currentMode()
-
-    fun updateAudioSpectrum(bands: FloatArray, energy: Float, beat: Float, spark: Float) {
-        controller.setSpectrumLevels(bands)
-    }
-
-    fun setShadeExpansion(fraction: Float) {
-        main.post {
-            shadeExpansion = fraction.coerceIn(0f, 1f)
-            controller.setShadeExpansion(if (keyguardLocked) 0f else shadeExpansion)
-        }
     }
 
     private fun reportVisibility(visible: Boolean) {
@@ -274,7 +242,7 @@ class FluidWindowManager(private val context: Context) {
     private fun pruneExpiredTransients() {
         if (transientStack.isEmpty()) return
         val now = SystemClock.elapsedRealtime()
-        val expandedKey = if (controller.currentMode() == FluidMode.EXPANDED) controller.currentEvent()?.key else null
+        val expandedKey = if (view.currentMode() == FluidMode.EXPANDED) view.currentEvent()?.key else null
         val it = transientStack.iterator()
         while (it.hasNext()) {
             val item = it.next()
@@ -341,9 +309,9 @@ class FluidWindowManager(private val context: Context) {
     private fun renderTopEventInternal(allowExpandIncoming: Boolean, keepExpanded: Boolean) {
         val cfg = FluidConfig.current
         if (!cfg.enabled || controlCenterOpen) {
-            controller.setIdlePillAllowed(false)
-            controller.setStackState(null, emptyList(), 0, 0)
-            controller.bind(null)
+            view.setIdlePillAllowed(false)
+            view.setStackState(null, emptyList(), 0, 0)
+            view.bind(null)
             return
         }
 
@@ -352,30 +320,30 @@ class FluidWindowManager(private val context: Context) {
         val playingAudio = stack.firstOrNull { it.type == FluidType.MEDIA && it.isPlaying }
 
         if (keyguardLocked && !cfg.showOnLockscreen) {
-            controller.setIdlePillAllowed(false)
-            controller.setStackState(null, emptyList(), 0, 0)
-            controller.bind(null)
+            view.setIdlePillAllowed(false)
+            view.setStackState(null, emptyList(), 0, 0)
+            view.bind(null)
             return
         }
 
         val keepInFullscreen = incomingCall != null ||
             (cfg.alwaysShowOnAudio && playingAudio != null)
         if (fullscreenHidden && !keepInFullscreen) {
-            controller.setIdlePillAllowed(false)
-            controller.setStackState(null, emptyList(), 0, 0)
-            controller.bind(null)
+            view.setIdlePillAllowed(false)
+            view.setStackState(null, emptyList(), 0, 0)
+            view.bind(null)
             return
         }
 
         if (stack.isEmpty()) {
             if (cfg.alwaysShowIdlePill) {
                 ensureAttached()
-                controller.setIdlePillAllowed(true)
+                view.setIdlePillAllowed(true)
             } else {
-                controller.setIdlePillAllowed(false)
+                view.setIdlePillAllowed(false)
             }
-            controller.setStackState(null, emptyList(), 0, 0)
-            controller.bind(null)
+            view.setStackState(null, emptyList(), 0, 0)
+            view.bind(null)
             return
         }
 
@@ -384,26 +352,26 @@ class FluidWindowManager(private val context: Context) {
         val secondary = others.firstOrNull()
 
         ensureAttached()
-        controller.setIdlePillAllowed(cfg.alwaysShowIdlePill)
+        view.setIdlePillAllowed(cfg.alwaysShowIdlePill)
         val liveList = visibleLiveList()
         val liveIdx = if (transientStack.isEmpty() && liveList.size > 1) {
             liveList.indexOfFirst { it.key == target.key }.coerceAtLeast(0)
         } else 0
-        controller.setStackState(secondary, others, stack.size, liveIdx)
+        view.setStackState(secondary, others, stack.size, liveIdx)
 
-        val cur = controller.currentEvent()
-        val curMode = controller.currentMode()
+        val cur = view.currentEvent()
+        val curMode = view.currentMode()
         if (cur != null && cur.key == target.key && curMode != FluidMode.HIDDEN) {
             val wasIncoming = cur.type == FluidType.CALL && cur.isIncomingCall
             val nowAnswered = target.type == FluidType.CALL && !target.isIncomingCall
-            controller.updateInPlace(target)
+            view.updateInPlace(target)
             if (wasIncoming && nowAnswered && curMode == FluidMode.EXPANDED) {
-                controller.setExpanded(false)
+                view.setExpanded(false)
             }
         } else {
             val autoExpand = keepExpanded ||
                 (allowExpandIncoming && target.type == FluidType.CALL && target.isIncomingCall && target.actions.isNotEmpty())
-            controller.bind(target, expandImmediately = autoExpand)
+            view.bind(target, expand = autoExpand)
         }
     }
 
@@ -411,10 +379,10 @@ class FluidWindowManager(private val context: Context) {
         val stack = buildDisplayStack()
         if (stack.size < 2) return
         val sec = stack[1]
-        selectStackedByKey(sec.key, keepExpanded = (controller.currentMode() == FluidMode.EXPANDED))
+        selectStackedByKey(sec.key, keepExpanded = (view.currentMode() == FluidMode.EXPANDED))
     }
 
-    private fun selectStackedByKey(key: String, keepExpanded: Boolean = (controller.currentMode() == FluidMode.EXPANDED)) {
+    private fun selectStackedByKey(key: String, keepExpanded: Boolean = (view.currentMode() == FluidMode.EXPANDED)) {
         val now = SystemClock.elapsedRealtime()
         val tIdx = transientStack.indexOfFirst { it.event.key == key }
         if (tIdx >= 0) {
@@ -437,12 +405,12 @@ class FluidWindowManager(private val context: Context) {
     }
 
     private fun cycleStack(delta: Int) {
-        val keepExp = (controller.currentMode() == FluidMode.EXPANDED)
+        val keepExp = (view.currentMode() == FluidMode.EXPANDED)
         pruneExpiredTransients()
         val liveList = visibleLiveList()
         if (transientStack.isEmpty()) {
             if (liveList.size < 2) return
-            val curKey = controller.currentEvent()?.key ?: pinnedLiveKey
+            val curKey = view.currentEvent()?.key ?: pinnedLiveKey
             val curIdx = liveList.indexOfFirst { it.key == curKey }.coerceAtLeast(0)
             val nextIdx = ((curIdx + delta) % liveList.size + liveList.size) % liveList.size
             pinnedLiveKey = liveList[nextIdx].key
@@ -455,7 +423,7 @@ class FluidWindowManager(private val context: Context) {
             transientStack.firstOrNull()?.let { dismissTransientByKey(it.event.key) }
             return
         }
-        val curKey = controller.currentEvent()?.key
+        val curKey = view.currentEvent()?.key
         val curIdx = stack.indexOfFirst { it.key == curKey }.coerceAtLeast(0)
         val nextIdx = ((curIdx + delta) % stack.size + stack.size) % stack.size
         selectStackedByKey(stack[nextIdx].key, keepExpanded = keepExp)
@@ -530,7 +498,7 @@ class FluidWindowManager(private val context: Context) {
                     pinnedLiveKey = null
                 }
                 syncPrivacyEventInternal(cfg)
-                controller.applyConfigChanged()
+                view.applyConfig(cfg)
                 rescheduleTransientTicker()
                 renderTopEvent(allowExpandIncoming = false)
                 onIslandVisibilityChanged?.invoke(lastReportedVisible)
@@ -559,8 +527,16 @@ class FluidWindowManager(private val context: Context) {
         main.post {
             if (keyguardLocked == locked) return@post
             keyguardLocked = locked
-            controller.setShadeExpansion(if (locked) 0f else shadeExpansion)
+            // На экране блокировки (keyguardLocked=true) шторка всегда 1.0 — не скрываем остров!
+            view.setShadeExpansion(if (locked) 0f else shadeExpansion)
             renderTopEvent(allowExpandIncoming = false)
+        }
+    }
+
+    fun setShadeExpansion(fraction: Float) {
+        main.post {
+            shadeExpansion = fraction.coerceIn(0f, 1f)
+            view.setShadeExpansion(if (keyguardLocked) 0f else shadeExpansion)
         }
     }
 
@@ -574,7 +550,7 @@ class FluidWindowManager(private val context: Context) {
 
     fun setScreenInteractive(interactive: Boolean) {
         main.post {
-            controller.setScreenOn(interactive)
+            view.setScreenInteractive(interactive)
         }
     }
 
@@ -582,6 +558,7 @@ class FluidWindowManager(private val context: Context) {
         main.post {
             privacyCamActive = cameraActive
             privacyMicActive = micActive
+            view.setPrivacyIndicators(cameraActive, micActive)
             syncPrivacyEventInternal(FluidConfig.current)
             renderTopEvent(allowExpandIncoming = false)
         }
@@ -631,9 +608,9 @@ class FluidWindowManager(private val context: Context) {
         main.post {
             val item = transientStack.firstOrNull { it.event.key == event.key } ?: return@post
             item.event = event.copy(persistent = false)
-            val cur = controller.currentEvent()
-            if (cur != null && cur.key == event.key && controller.currentMode() != FluidMode.HIDDEN) {
-                controller.updateInPlace(item.event)
+            val cur = view.currentEvent()
+            if (cur != null && cur.key == event.key && view.currentMode() != FluidMode.HIDDEN) {
+                view.updateInPlace(item.event)
             }
         }
     }
@@ -719,9 +696,9 @@ class FluidWindowManager(private val context: Context) {
                 return@post
             }
             liveActivities["media_active"] = normalized
-            val cur = controller.currentEvent()
-            if (cur != null && cur.key == "media_active" && controller.currentMode() != FluidMode.HIDDEN) {
-                controller.updateInPlace(normalized)
+            val cur = view.currentEvent()
+            if (cur != null && cur.key == "media_active" && view.currentMode() != FluidMode.HIDDEN) {
+                view.updateInPlace(normalized)
             }
         }
     }
@@ -755,15 +732,14 @@ class FluidWindowManager(private val context: Context) {
             pendingBoundsTask?.let { main.removeCallbacks(it) }
             pendingBoundsTask = null
             clearAllInternal()
-            controller.destroy()
             detachWindowInternal()
         }
     }
 
     private fun detachWindowInternal() {
-        if (!attached && !hostView.isAttachedToWindow) return
-        runCatching { wm?.removeViewImmediate(hostView) }
-            .onFailure { runCatching { wm?.removeView(hostView) } }
+        if (!attached && !view.isAttachedToWindow) return
+        runCatching { wm?.removeViewImmediate(view) }
+            .onFailure { runCatching { wm?.removeView(view) } }
         attached = false
         params = null
     }
@@ -788,14 +764,14 @@ class FluidWindowManager(private val context: Context) {
     }
 
     private fun ensureAttached() {
-        if (attached && hostView.isAttachedToWindow) return
+        if (attached && view.isAttachedToWindow) return
         attached = false
         val wmSvc = wm ?: return
         activeViewRef?.get()?.let { oldView ->
-            if (oldView !== hostView && oldView.isAttachedToWindow) {
+            if (oldView !== view && oldView.isAttachedToWindow) {
                 runCatching { wmSvc.removeViewImmediate(oldView) }
                     .onFailure { runCatching { wmSvc.removeView(oldView) } }
-                Log.w(TAG, "Removed stale duplicate IslandHostContainer window before attaching new one")
+                Log.w(TAG, "Removed stale duplicate FluidCloudView window before attaching new one")
             }
         }
         val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -808,7 +784,7 @@ class FluidWindowManager(private val context: Context) {
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
-            controller.recommendedWindowHeight(),
+            view.recommendedWindowHeight(),
             TYPE_STATUS_BAR_SUB_PANEL,
             baseFlags,
             PixelFormat.TRANSLUCENT
@@ -834,25 +810,25 @@ class FluidWindowManager(private val context: Context) {
             TYPE_STATUS_BAR_ADDITIONAL,
             TYPE_NAVIGATION_BAR_PANEL
         )) {
-            if (hostView.parent != null) {
-                runCatching { wmSvc.removeViewImmediate(hostView) }
+            if (view.parent != null) {
+                runCatching { wmSvc.removeViewImmediate(view) }
             }
             lp.type = candidateType
             val ok = runCatching {
-                wmSvc.addView(hostView, lp)
+                wmSvc.addView(view, lp)
                 params = lp
                 attached = true
-                activeViewRef = java.lang.ref.WeakReference(hostView)
-                Log.i(TAG, "IslandHostContainer window attached (type=$candidateType, hwAccel=true)")
+                activeViewRef = java.lang.ref.WeakReference(view)
+                Log.i(TAG, "FluidCloud window attached (type=$candidateType, hwAccel=true)")
             }
             if (ok.isSuccess) return
             Log.w(TAG, "Attach failed for type=$candidateType:${ok.exceptionOrNull()?.message}")
         }
-        Log.e(TAG, "Failed to attach IslandHostContainer window on all candidate types")
+        Log.e(TAG, "Failed to attach FluidCloud window on all candidate types")
     }
 
     private fun updateWindowBounds(w: Int, h: Int, watchOutside: Boolean, touchable: Boolean) {
-        if (!attached || !hostView.isAttachedToWindow) {
+        if (!attached || !view.isAttachedToWindow) {
             if (!touchable || !FluidConfig.current.enabled) return
             ensureAttached()
         }
@@ -869,9 +845,9 @@ class FluidWindowManager(private val context: Context) {
         val targetW: Int
         val targetH: Int
         val targetGravity: Int
-        if (controller.isTouchableRegionSupported()) {
+        if (view.isTouchableRegionSupported()) {
             targetW = WindowManager.LayoutParams.MATCH_PARENT
-            targetH = controller.recommendedWindowHeight().coerceAtLeast(1)
+            targetH = view.recommendedWindowHeight().coerceAtLeast(1)
             targetGravity = Gravity.TOP or Gravity.START
         } else {
             targetW = w.coerceAtLeast(1)
@@ -889,13 +865,13 @@ class FluidWindowManager(private val context: Context) {
             lp.flags = flags
             lp.gravity = targetGravity
             lp.windowAnimations = 0
-            val res = runCatching { wm?.updateViewLayout(hostView, lp) }
+            val res = runCatching { wm?.updateViewLayout(view, lp) }
             if (res.isFailure) {
                 lp.width = prevW
                 lp.height = prevH
                 lp.flags = prevFlags
                 lp.gravity = prevGravity
-                if (!hostView.isAttachedToWindow) {
+                if (!view.isAttachedToWindow) {
                     attached = false
                     params = null
                 }

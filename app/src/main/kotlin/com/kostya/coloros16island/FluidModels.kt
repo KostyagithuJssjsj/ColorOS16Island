@@ -3,7 +3,6 @@ package com.kostya.coloros16island
 import android.app.PendingIntent
 import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
-import android.widget.RemoteViews
 
 enum class FluidType(val priority: Int) {
     CALL(100),
@@ -81,9 +80,7 @@ data class FluidEvent(
     val progressPoints: List<Int> = emptyList(),
     val connectedDevices: Int = 0,
     // Реальные интерактивные кнопки действий в раскрытой карточке
-    val actions: List<FluidAction> = emptyList(),
-    // Опциональный RemoteViews из уведомления (Live Updates / медиа / кастомные карточки)
-    val customContentView: RemoteViews? = null
+    val actions: List<FluidAction> = emptyList()
 ) {
     override fun toString(): String =
         "FluidEvent(key=$key, type=$type, pkg=$packageName, persistent=$persistent, playing=$isPlaying)"

@@ -34,4 +34,5 @@ android {
 
 dependencies {
     compileOnly("io.github.libxposed:api:102.0.0")
+    implementation("com.airbnb.android:lottie:6.6.2")
 }

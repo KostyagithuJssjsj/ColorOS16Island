@@ -245,7 +245,7 @@ class ColorOSIslandModule : XposedModule() {
 
         spectrumEngine = runCatching {
             AudioSpectrumEngine(app) { bands, energy, beat, spark ->
-                mgr.updateAudioSpectrum(bands, energy, beat, spark)
+                mgr.view.updateAudioSpectrum(bands, energy, beat, spark)
             }
         }.getOrNull()
 
@@ -279,10 +279,10 @@ class ColorOSIslandModule : XposedModule() {
             else dispatchGlobalMediaKey(app, KeyEvent.KEYCODE_MEDIA_NEXT)
         }
 
-        mgr.onMediaPlayPause = playPauseAction
-        mgr.onMediaPrev = prevAction
-        mgr.onMediaNext = nextAction
-        mgr.onMediaSeek = { posMs ->
+        mgr.view.onMediaPlayPause = playPauseAction
+        mgr.view.onMediaPrev = prevAction
+        mgr.view.onMediaNext = nextAction
+        mgr.view.onMediaSeek = { posMs ->
             runCatching { activeMediaController?.transportControls?.seekTo(posMs) }
             currentMediaEvent?.let { ev ->
                 val updated = ev.copy(positionMs = posMs)
@@ -1146,8 +1146,6 @@ class ColorOSIslandModule : XposedModule() {
         val countDown = extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN, false)
         val badgeText = shortCrit.ifBlank { if (curVal > 0) "$pct%" else "" }
 
-        @Suppress("DEPRECATION")
-        val customRv = n.contentView
         markNotifTaken(sbn.key)
         windowMgr?.upsertLive(
             FluidEvent(
@@ -1169,8 +1167,7 @@ class ColorOSIslandModule : XposedModule() {
                 progressMax = maxVal,
                 progressSegments = segments,
                 progressPoints = points,
-                actions = extractActions(n, maxCount = 2),
-                customContentView = customRv
+                actions = extractActions(n, maxCount = 2)
             )
         )
     }
@@ -2320,7 +2317,6 @@ class ColorOSIslandModule : XposedModule() {
     }
 
     private fun publishPrivacyState() {
-        // Не перебиваем свежие нативные события PrivacyItemController, но сохраняем живой фолбэк
         if (SystemClock.elapsedRealtime() - lastNativePrivacyMs < 3000L) return
         val camActive = activeCameraIds.any { id -> !(torchEnabledNow && id == torchCameraId) }
         windowMgr?.setPrivacyIndicators(camActive, privacyMicActive)
@@ -2404,7 +2400,6 @@ class ColorOSIslandModule : XposedModule() {
                         m.isAccessible = true
                         hook(m).intercept { chain ->
                             val res = chain.proceed()
-                            // Мгновенно пробуждаем MediaSessionManager как единый источник истины
                             main.post { refreshActiveMediaSessions() }
                             res
                         }
@@ -3151,8 +3146,8 @@ class ColorOSIslandModule : XposedModule() {
     }
 
     private fun refreshChargingWattsIfVisible(ctx: Context, batteryIntent: Intent?) {
-        val cur = windowMgr?.currentEvent() ?: return
-        if (cur.key == "charging" && windowMgr?.currentMode() != FluidMode.HIDDEN) {
+        val cur = windowMgr?.view?.currentEvent() ?: return
+        if (cur.key == "charging" && windowMgr?.view?.currentMode() != FluidMode.HIDDEN) {
             windowMgr?.updateTransientInPlace(buildChargingEvent(ctx, batteryIntent))
         }
     }

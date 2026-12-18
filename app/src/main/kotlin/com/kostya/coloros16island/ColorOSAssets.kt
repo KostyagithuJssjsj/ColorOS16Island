@@ -16,25 +16,39 @@ object ColorOSAssets {
     const val ACTION_TEST = "com.kostya.coloros16island.TEST_EVENT"
     const val ACTION_RELOAD = "com.kostya.coloros16island.RELOAD_CONFIG"
 
-    // Оригинальная палитра iOS 18 Dynamic Island (iPhone 15 Pro / 16 Pro)
+    // Официальная палитра ColorOS 16 Fluid Cloud (извлечена из MediaControl.upk, Flashlight.upk, SystemUI)
     const val COLOR_BG_AMOLED = 0xFF000000.toInt()
     const val COLOR_TEXT_PRIMARY = 0xFFFFFFFF.toInt()
-    const val COLOR_TEXT_SECONDARY = 0xFF8E8E93.toInt() // iOS systemGray
-    const val COLOR_SLIDER_TRACK = 0x33FFFFFF           // iOS 20% white scrubber track
-    const val COLOR_GLASS_RIM = 0x1EFFFFFF              // Ультратонкий 1px контур iOS в тёмной теме
-    const val COLOR_IOS_BUTTON_DARK = 0xFF2C2C2E.toInt() // iOS systemGray5 (dark)
-    const val COLOR_SUPERVOOC = 0xFF30D158.toInt()      // iOS systemGreen (Charging / Battery)
-    const val COLOR_RING_ACCENT = 0xFF0A84FF.toInt()    // iOS systemBlue
-    const val COLOR_CALL_GREEN = 0xFF30D158.toInt()     // iOS systemGreen
-    const val COLOR_CALL_RED = 0xFFFF3B30.toInt()       // iOS systemRed
-    const val COLOR_TIMER_ORANGE = 0xFFFF9F0A.toInt()   // iOS systemOrange
-    const val COLOR_STOPWATCH_CYAN = 0xFF64D2FF.toInt() // iOS systemCyan
-    const val COLOR_RECORD_RED = 0xFFFF3B30.toInt()     // iOS systemRed
-    const val COLOR_NAVI_BLUE = 0xFF0A84FF.toInt()      // iOS systemBlue
-    const val COLOR_TORCH_AMBER = 0xFFFFD60A.toInt()    // iOS systemYellow
-    const val COLOR_BT_BLUE = 0xFF0A84FF.toInt()        // iOS systemBlue
-    const val COLOR_LIVE_MINT = 0xFF30D158.toInt()      // iOS systemGreen
-    const val COLOR_HOTSPOT_TEAL = 0xFF30D158.toInt()   // iOS Personal Hotspot Green
+    const val COLOR_TEXT_SECONDARY = 0x8AFFFFFF.toInt() // ColorOS 16 #8affffff (MediaControl.upk)
+    const val COLOR_SLIDER_TRACK = 0x26FFFFFF           // ColorOS 16 #26ffffff (MediaControl.upk)
+    const val COLOR_GLASS_RIM = 0x24FFFFFF              // Тонкий 1px контур ColorOS 16 Fluid Cloud
+    const val COLOR_IOS_BUTTON_DARK = 0xFF262629.toInt() // ColorOS 16 dark capsule button
+    const val COLOR_SUPERVOOC = 0xFF00D26A.toInt()      // ColorOS 16 SuperVOOC emerald green
+    const val COLOR_RING_ACCENT = 0xFF0066FF.toInt()    // ColorOS 16 accent blue (dnd_on.svg)
+    const val COLOR_CALL_GREEN = 0xFF00D26A.toInt()     // ColorOS 16 call green
+    const val COLOR_CALL_RED = 0xFFFF3B30.toInt()       // Call red
+    const val COLOR_TIMER_ORANGE = 0xFFFF9F0A.toInt()   // Timer orange
+    const val COLOR_STOPWATCH_CYAN = 0xFF38C6FF.toInt() // Stopwatch cyan
+    const val COLOR_RECORD_RED = 0xFFFF3B30.toInt()     // Recording red
+    const val COLOR_NAVI_BLUE = 0xFF0066FF.toInt()      // ColorOS 16 navigation blue
+    const val COLOR_TORCH_AMBER = 0xFFE7D38C.toInt()    // ColorOS 16 #E7D38C (Flashlight.upk)
+    const val COLOR_BT_BLUE = 0xFF0A84FF.toInt()        // Bluetooth blue
+    const val COLOR_LIVE_MINT = 0xFF00D26A.toInt()      // ColorOS 16 Fluid Cloud mint
+    const val COLOR_HOTSPOT_TEAL = 0xFF00D26A.toInt()   // ColorOS 16 Hotspot green
+
+    // Официальные ассеты ColorOS 16 Fluid Cloud (из ColorOS16_SystemUI.apk)
+    const val COS16_FONT_CHARGE = "coloros16/fonts/OPPOSans4.0Charge.ttf"
+    const val COS16_LOTTIE_VOICEPRINT = "coloros16/lottie/voiceprintDark.json"
+    const val COS16_LOTTIE_PLAY_TRANS = "coloros16/lottie/playTransitionDark.json"
+    const val COS16_LOTTIE_PAUSE_TRANS = "coloros16/lottie/pauseTransitionDark.json"
+    const val COS16_LOTTIE_NEXT = "coloros16/lottie/next_anim.json"
+    const val COS16_LOTTIE_PREV = "coloros16/lottie/previous_anim.json"
+    const val COS16_LOTTIE_RING = "coloros16/lottie/op_ring.json"
+    const val COS16_LOTTIE_SILENCE = "coloros16/lottie/op_silence.json"
+    const val COS16_LOTTIE_VIBRATE = "coloros16/lottie/op_vibrate.json"
+    const val COS16_LOTTIE_FLASHLIGHT = "coloros16/lottie/qs_flashlight_lottie.json"
+    const val COS16_LOTTIE_HOTSPOT = "coloros16/lottie/qs_hotspot_lottie.json"
+    const val COS16_ICON_FLASHLIGHT_OPEN = "coloros16/icons/flashlight_open.png"
 
     @Volatile var sansRegular: Typeface = Typeface.SANS_SERIF
     @Volatile var sansMedium: Typeface = Typeface.create(Typeface.SANS_SERIF, 500, false)
@@ -92,11 +106,47 @@ object ColorOSAssets {
             sansRegular = Typeface.create(Typeface.SANS_SERIF, 400, false)
             sansMedium = Typeface.create(Typeface.SANS_SERIF, 500, false)
             sansBold = Typeface.create(Typeface.SANS_SERIF, 600, false)
-            chargeFont = Typeface.create(Typeface.SANS_SERIF, 600, false)
+            chargeFont = runCatching {
+                Typeface.createFromAsset(assets, COS16_FONT_CHARGE)
+            }.getOrElse {
+                Typeface.create(Typeface.SANS_SERIF, 600, false)
+            }
+            preloadColorOsLotties(assets)
             preloadCamlPackages(assets)
         }.onFailure { err ->
             Log.w(TAG, "ColorOSAssets.loadFromModule failed: ${err.message}")
         }
+    }
+
+    private fun preloadColorOsLotties(assets: android.content.res.AssetManager) {
+        val paths = arrayOf(
+            COS16_LOTTIE_VOICEPRINT,
+            COS16_LOTTIE_PLAY_TRANS,
+            COS16_LOTTIE_PAUSE_TRANS,
+            COS16_LOTTIE_NEXT,
+            COS16_LOTTIE_PREV,
+            COS16_LOTTIE_RING,
+            COS16_LOTTIE_SILENCE,
+            COS16_LOTTIE_VIBRATE,
+            COS16_LOTTIE_FLASHLIGHT,
+            COS16_LOTTIE_HOTSPOT
+        )
+        for (path in paths) {
+            ColorOSLottieEngine.preload(assets, path)
+        }
+    }
+
+    /** Создаёт живой плеер официальной Lottie-анимации ColorOS 16 Fluid Cloud. */
+    fun createColorOsLottie(
+        assetPath: String,
+        loop: Boolean = false,
+        fallbackContext: Context? = null
+    ): ColorOSLottieEngine.LottiePlayer? {
+        if (moduleAssetManager == null && fallbackContext != null) {
+            loadFromModule(fallbackContext)
+        }
+        val am = moduleAssetManager ?: return null
+        return ColorOSLottieEngine.createPlayer(am, assetPath, loop)
     }
 
     private fun preloadCamlPackages(assets: android.content.res.AssetManager) {
