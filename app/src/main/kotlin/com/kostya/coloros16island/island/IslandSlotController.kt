@@ -1,12 +1,8 @@
 package com.kostya.coloros16island.island
 
 import android.content.Context
-import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
-import android.view.Gravity
-import android.view.View
-import android.widget.FrameLayout
 import com.kostya.coloros16island.FluidAction
 import com.kostya.coloros16island.FluidConfig
 import com.kostya.coloros16island.FluidEvent
@@ -14,396 +10,441 @@ import com.kostya.coloros16island.FluidMode
 import com.kostya.coloros16island.FluidType
 import com.kostya.coloros16island.TapasDeviceProfile
 import kotlin.math.min
-import kotlin.math.roundToInt
 
 /**
- * Контроллер слотов Dynamic Island (заменяет 4200-строчный монолит FluidCloudView).
+ * Контроллер слотов и пула карточек Dynamic Island.
  *
- * Управляет:
- *  - Привязкой модульных карточек ([MediaIslandCard], [CallIslandCard], [TimerIslandCard],
- *    [CamlEventCard], [LiveNotificationCard]) внутрь [IslandHostContainer.contentLayer].
- *  - Вторичной каплей [SecondaryDropletView] внутри [IslandHostContainer.dropletLayer].
- *  - Переходами HIDDEN <-> COMPACT <-> EXPANDED с расчётом габаритов через
- *    [TapasDeviceProfile.ptToPx] (без хардкода px и без раздувания в landscape).
- *  - Пробросом аудио-спектра, приватных индикаторов, состояния экрана и всех
- *    пользовательских коллбэков в [FluidWindowManager] / [ColorOSIslandModule].
+ * Управляет жизненным циклом [BaseIslandCardView], точными пропорциями под Redmi Note 12 4G (`tapas`),
+ * правилом скрытия статус-бара (idle-пилюля НИКОГДА не прячет часы и значки!),
+ * запретом раскрытия для `RINGER`/`UNLOCK`, и 1Hz-тикером живых хронометров.
  */
 class IslandSlotController(private val context: Context) {
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+    val host = IslandHostContainer(context)
+
+    // Callbacks в FluidWindowManager / ColorOSIslandModule
+    var onRequestWindowBounds: ((w: Int, h: Int, watchOutside: Boolean, touchable: Boolean) -> Unit)? = null
+    var onVisibilityActiveChanged: ((active: Boolean) -> Unit)? = null
+    var onOpenEvent: ((FluidEvent) -> Unit)? = null
+    var onTriggerAction: ((FluidEvent, FluidAction) -> Unit)? = null
+    var onDismissEvent: ((FluidEvent) -> Unit)? = null
+    var onCycleLiveActivity: ((delta: Int) -> Unit)? = null
+    var onSwapSecondary: (() -> Unit)? = null
+    var onSelectStacked: ((key: String) -> Unit)? = null
+    var onMediaControl: ((cmd: String) -> Unit)? = null
+    var onMediaSeek: ((targetMs: Long) -> Unit)? = null
+
+    private val main = Handler(Looper.getMainLooper())
+
+    private val density: Float
+        get() = context.resources.displayMetrics.density.coerceAtLeast(1f)
+
     private fun dp(v: Float): Float = v * density
 
-    private var host: IslandHostContainer? = null
-    private var cfg: FluidConfig = FluidConfig.current
-    private var mode: FluidMode = FluidMode.HIDDEN
-    private var currentEv: FluidEvent? = null
-    private var secondaryEv: FluidEvent? = null
-    private var idlePillAllowed = false
-    private var screenInteractive = true
-    private var privacyCamActive = false
-    private var privacyMicActive = false
-    private var activeCard: BaseIslandCardView? = null
-    private var lastReportedActive = false
+    private val cfg: FluidConfig
+        get() = FluidConfig.current
 
-    // Пул переиспользуемых модульных карточек (создаются лениво)
+    // Пул переиспользуемых карточек (создаются лениво 1 раз, ноль повторного инфлейта)
     private var mediaCard: MediaIslandCard? = null
     private var callCard: CallIslandCard? = null
     private var timerCard: TimerIslandCard? = null
     private var camlCard: CamlEventCard? = null
-    private var liveCard: LiveNotificationCard? = null
-    private val secondaryDroplet = SecondaryDropletView(context)
+    private var notifCard: LiveNotificationCard? = null
 
-    // Коллбэки для FluidWindowManager и ColorOSIslandModule
-    var onVisibilityActiveChanged: ((Boolean) -> Unit)? = null
-    var onOpenEvent: ((FluidEvent) -> Unit)? = null
-    var onTriggerAction: ((FluidEvent, FluidAction) -> Unit)? = null
-    var onDismissEvent: ((FluidEvent) -> Unit)? = null
-    var onCycleLiveActivity: ((Int) -> Unit)? = null
-    var onSwapSecondary: (() -> Unit)? = null
-    var onSelectStacked: ((String) -> Unit)? = null
+    // Состояние контроллера
+    private var mode: FluidMode = FluidMode.HIDDEN
+    private var activeEvent: FluidEvent? = null
+    private var secondaryEvent: FluidEvent? = null
+    private var stackedOthers: List<FluidEvent> = emptyList()
+    private var liveCount: Int = 0
+    private var idlePillAllowed: Boolean = false
+    private var screenOn: Boolean = true
+    private var visibilityReported: Boolean = false
+    private var clockRunning: Boolean = false
 
-    var onMediaPlayPause: (() -> Unit)? = null
-        set(value) {
-            field = value
-            mediaCard?.onPlayPause = value
-        }
-    var onMediaPrev: (() -> Unit)? = null
-        set(value) {
-            field = value
-            mediaCard?.onPrev = value
-        }
-    var onMediaNext: (() -> Unit)? = null
-        set(value) {
-            field = value
-            mediaCard?.onNext = value
-        }
-    var onMediaSeek: ((Long) -> Unit)? = null
-        set(value) {
-            field = value
-            mediaCard?.onSeek = value
-        }
+    private val showIdlePillNow: Boolean
+        get() = idlePillAllowed && cfg.alwaysShowIdlePill && cfg.enabled
 
-    private val autoCollapseTask = Runnable {
-        if (mode == FluidMode.EXPANDED && currentEv?.isIncomingCall != true) {
-            setExpanded(false)
+    private val clockTickTask = object : Runnable {
+        override fun run() {
+            if (!clockRunning) return
+            val ev = activeEvent
+            if (ev == null || mode == FluidMode.HIDDEN || !screenOn || !ev.chronometerEnabled || ev.isPaused) {
+                clockRunning = false
+                return
+            }
+            host.getActiveCard()?.onClockTick()
+            main.postDelayed(this, 1000L)
         }
     }
 
-    fun attachHost(newHost: IslandHostContainer) {
-        if (host === newHost) return
-        detachHost()
-        host = newHost
-        newHost.applyConfig(cfg)
-        newHost.setScreenInteractive(screenInteractive)
-
-        newHost.onExpandRequest = { setExpanded(true) }
-        newHost.onCollapseRequest = { setExpanded(false) }
-        newHost.onCycleStack = { delta -> onCycleLiveActivity?.invoke(delta) }
-        newHost.onDismissRequest = { currentEv?.let { onDismissEvent?.invoke(it) } }
-        newHost.onBodyTap = { handleBodyTap() }
-        newHost.onBodyLongPress = { handleBodyLongPress() }
-        newHost.onDropletTap = { onSwapSecondary?.invoke() }
-        newHost.onDropletLongPress = {
-            onSwapSecondary?.invoke()
+    init {
+        host.onRequestWindowBounds = { w, h, watchOutside, touchable ->
+            onRequestWindowBounds?.invoke(w, h, watchOutside, touchable)
+        }
+        host.onRequestExpand = {
             setExpanded(true)
         }
-        newHost.onGeometryChanged = { body, drop, expP, dropP ->
-            syncChildLayouts(body, drop, expP, dropP)
+        host.onRequestCollapse = {
+            setExpanded(false)
+        }
+        host.onCompactTap = {
+            val ev = activeEvent
+            if (ev != null) {
+                val hasTargetApp = ev.openIntent != null || !ev.packageName.isNullOrBlank() || ev.type == FluidType.HOTSPOT
+                if (hasTargetApp) {
+                    onOpenEvent?.invoke(ev)
+                } else if (canExpand(ev)) {
+                    setExpanded(true)
+                } else {
+                    host.playJindoBounce()
+                }
+            }
+        }
+        host.onExpandedBodyTap = {
+            val ev = activeEvent
+            if (ev != null) {
+                val hasTargetApp = ev.openIntent != null || !ev.packageName.isNullOrBlank() || ev.type == FluidType.HOTSPOT
+                if (hasTargetApp) {
+                    onOpenEvent?.invoke(ev)
+                } else {
+                    setExpanded(false)
+                }
+            } else {
+                setExpanded(false)
+            }
+        }
+        host.onHorizontalSwipe = { dir ->
+            val ev = activeEvent
+            if (liveCount > 1) {
+                onCycleLiveActivity?.invoke(dir)
+            } else if (ev != null && !ev.persistent) {
+                onDismissEvent?.invoke(ev)
+            } else if (secondaryEvent != null) {
+                onSwapSecondary?.invoke()
+            }
+        }
+        host.onTapDroplet = {
+            if (secondaryEvent != null) {
+                onSwapSecondary?.invoke()
+            }
+        }
+        host.onSettledHidden = {
+            if (mode == FluidMode.HIDDEN) {
+                host.getActiveCard()?.unbind()
+                host.setActiveCard(null)
+            }
+        }
+    }
+
+    fun currentMode(): FluidMode = mode
+    fun currentEvent(): FluidEvent? = activeEvent
+    fun recommendedWindowHeight(): Int = host.recommendedWindowHeight()
+    fun isTouchableRegionSupported(): Boolean = host.isTouchableRegionSupported()
+
+    private fun canExpand(ev: FluidEvent?): Boolean {
+        if (ev == null) return false
+        return ev.type != FluidType.RINGER && ev.type != FluidType.UNLOCK
+    }
+
+    private fun obtainCardFor(type: FluidType): BaseIslandCardView {
+        val card = when (type) {
+            FluidType.MEDIA -> mediaCard ?: MediaIslandCard(context).also { mediaCard = it }
+            FluidType.CALL -> callCard ?: CallIslandCard(context).also { callCard = it }
+            FluidType.TIMER, FluidType.RECORDING -> timerCard ?: TimerIslandCard(context).also { timerCard = it }
+            FluidType.CHARGING,
+            FluidType.LOW_BATTERY,
+            FluidType.RINGER,
+            FluidType.TORCH,
+            FluidType.UNLOCK,
+            FluidType.HOTSPOT,
+            FluidType.PRIVACY,
+            FluidType.BLUETOOTH -> camlCard ?: CamlEventCard(context).also { camlCard = it }
+            FluidType.NOTIFICATION,
+            FluidType.NAVIGATION,
+            FluidType.LIVE_UPDATE,
+            FluidType.PROGRESS -> notifCard ?: LiveNotificationCard(context).also { notifCard = it }
+        }
+        wireCardCallbacks(card)
+        return card
+    }
+
+    private fun wireCardCallbacks(card: BaseIslandCardView) {
+        card.onTriggerAction = { ev, action -> onTriggerAction?.invoke(ev, action) }
+        card.onOpenEvent = { ev -> onOpenEvent?.invoke(ev) }
+        card.onMediaControl = { cmd -> onMediaControl?.invoke(cmd) }
+        card.onMediaSeek = { targetMs -> onMediaSeek?.invoke(targetMs) }
+        card.onHapticTick = { host.playTapHaptic() }
+    }
+
+    private fun notifyVisibility(activeNow: Boolean) {
+        if (visibilityReported == activeNow) return
+        visibilityReported = activeNow
+        onVisibilityActiveChanged?.invoke(activeNow)
+    }
+
+    fun bind(event: FluidEvent?, expandImmediately: Boolean = false) {
+        val prevMode = mode
+        val prevKey = activeEvent?.key
+
+        if (event == null) {
+            activeEvent = null
+            mode = FluidMode.HIDDEN
+            stopClockTicker()
+            // КРИТИЧНО: при отсутствии события статус-бар НИКОГДА не скрывается (даже если включена idle-пилюля!)
+            notifyVisibility(false)
+            if (showIdlePillNow) {
+                host.getActiveCard()?.unbind()
+                host.setActiveCard(null)
+            }
+            applyCurrentTargets(previousMode = prevMode, impulseBounce = false)
+            return
         }
 
-        newHost.dropletLayer.removeAllViews()
-        newHost.dropletLayer.addView(
-            secondaryDroplet,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.START
-            )
+        val isSameKey = (prevKey == event.key)
+        activeEvent = event
+
+        val card = obtainCardFor(event.type)
+        val prevCard = host.getActiveCard()
+        if (prevCard != null && prevCard !== card) {
+            prevCard.unbind()
+        }
+        host.setActiveCard(card)
+        card.bind(event, isUpdateInPlace = isSameKey)
+
+        val wantExpanded = (expandImmediately || (isSameKey && prevMode == FluidMode.EXPANDED)) && canExpand(event)
+        mode = if (wantExpanded) FluidMode.EXPANDED else FluidMode.COMPACT
+
+        notifyVisibility(true)
+        syncClockTicker()
+        applyCurrentTargets(
+            previousMode = prevMode,
+            impulseBounce = (!isSameKey && mode == FluidMode.COMPACT)
         )
-
-        mountCardIntoHost(activeCard)
-        pushTargetGeometry()
     }
 
-    fun detachHost() {
-        val old = host ?: return
-        host = null
-        old.onExpandRequest = null
-        old.onCollapseRequest = null
-        old.onCycleStack = null
-        old.onDismissRequest = null
-        old.onBodyTap = null
-        old.onBodyLongPress = null
-        old.onDropletTap = null
-        old.onDropletLongPress = null
-        old.onGeometryChanged = null
-        old.contentLayer.removeAllViews()
-        old.dropletLayer.removeAllViews()
+    fun updateInPlace(event: FluidEvent) {
+        if (mode == FluidMode.HIDDEN) return
+        if (activeEvent?.key != event.key) return
+        activeEvent = event
+        host.getActiveCard()?.bind(event, isUpdateInPlace = true)
+        syncClockTicker()
     }
 
-    fun currentEvent(): FluidEvent? = currentEv
-    fun currentMode(): FluidMode = mode
+    fun setExpanded(expand: Boolean) {
+        val ev = activeEvent
+        if (ev == null || mode == FluidMode.HIDDEN) return
+        if (expand && !canExpand(ev)) return
 
-    fun recommendedWindowHeight(): Int {
-        val portraitRefW = portraitWidthPx()
-        val topMargin = TapasDeviceProfile.ptToPx(TapasDeviceProfile.IOS_TOP_INSET_PT, portraitRefW)
-        return (topMargin + dp(260f)).roundToInt().coerceAtLeast(dp(240f).roundToInt())
+        val nextMode = if (expand) FluidMode.EXPANDED else FluidMode.COMPACT
+        if (mode == nextMode) return
+
+        val prevMode = mode
+        mode = nextMode
+        syncClockTicker()
+        applyCurrentTargets(previousMode = prevMode, impulseBounce = false)
     }
 
-    fun applyConfig(newCfg: FluidConfig) {
-        cfg = newCfg
-        host?.applyConfig(newCfg)
-        pushTargetGeometry()
+    fun setStackState(sec: FluidEvent?, others: List<FluidEvent>, count: Int, index: Int) {
+        val hadDrop = (secondaryEvent != null)
+        secondaryEvent = sec
+        stackedOthers = others
+        liveCount = count
+        val extraCount = (others.size - 1).coerceAtLeast(0)
+        host.dropletView.bind(sec, extraCount)
+
+        if (mode == FluidMode.COMPACT && hadDrop != (sec != null)) {
+            applyCurrentTargets(previousMode = mode, impulseBounce = false)
+        }
     }
 
     fun setIdlePillAllowed(allowed: Boolean) {
         if (idlePillAllowed == allowed) return
         idlePillAllowed = allowed
-        if (currentEv == null) {
-            pushTargetGeometry()
+        if (mode == FluidMode.HIDDEN) {
+            // Idle-пилюля никогда не скрывает статус-бар
+            notifyVisibility(false)
+            applyCurrentTargets(previousMode = FluidMode.HIDDEN, impulseBounce = false)
         }
     }
 
-    fun setStackState(
-        secondary: FluidEvent?,
-        @Suppress("UNUSED_PARAMETER") others: List<FluidEvent>,
-        @Suppress("UNUSED_PARAMETER") totalCount: Int,
-        @Suppress("UNUSED_PARAMETER") activeLiveIndex: Int
-    ) {
-        secondaryEv = secondary
-        secondaryDroplet.bind(secondary)
-        pushTargetGeometry()
+    fun applyConfigChanged() {
+        applyCurrentTargets(previousMode = mode, impulseBounce = false)
     }
 
-    fun bind(event: FluidEvent?, expand: Boolean = false) {
-        mainHandler.removeCallbacks(autoCollapseTask)
-        currentEv = event
-        if (event == null) {
-            mode = FluidMode.HIDDEN
-            mountCardIntoHost(null)
-            pushTargetGeometry()
-            reportActive(idlePillAllowed)
-            return
+    fun setScreenOn(on: Boolean) {
+        screenOn = on
+        host.setScreenOn(on)
+        if (!on) {
+            stopClockTicker()
+        } else {
+            syncClockTicker()
         }
-
-        val card = obtainCardFor(event.type)
-        card.bind(event)
-        mountCardIntoHost(card)
-
-        mode = if (expand) FluidMode.EXPANDED else FluidMode.COMPACT
-        if (mode == FluidMode.EXPANDED) {
-            scheduleAutoCollapseIfNeeded()
-        }
-        pushTargetGeometry()
-        reportActive(true)
     }
 
-    fun updateInPlace(event: FluidEvent) {
-        currentEv = event
-        val card = activeCard
-        if (card == null) {
-            bind(event, expand = (mode == FluidMode.EXPANDED))
-            return
-        }
-        card.updateInPlace(event)
-        pushTargetGeometry()
+    fun setShadeExpansion(fraction: Float) {
+        host.setShadeExpansion(fraction)
     }
 
-    fun setExpanded(expanded: Boolean) {
-        if (currentEv == null) {
-            mode = FluidMode.HIDDEN
-            pushTargetGeometry()
-            return
-        }
-        val next = if (expanded) FluidMode.EXPANDED else FluidMode.COMPACT
-        if (mode == next) return
-        mode = next
-        mainHandler.removeCallbacks(autoCollapseTask)
-        if (next == FluidMode.EXPANDED) {
-            scheduleAutoCollapseIfNeeded()
-        }
-        pushTargetGeometry()
-    }
-
-    fun setScreenInteractive(interactive: Boolean) {
-        screenInteractive = interactive
-        if (!interactive) {
-            mainHandler.removeCallbacks(autoCollapseTask)
-        }
-        host?.setScreenInteractive(interactive)
-        activeCard?.onScreenInteractive(interactive)
-        secondaryDroplet.setScreenInteractive(interactive)
-    }
-
-    fun setPrivacyIndicators(cameraActive: Boolean, micActive: Boolean) {
-        privacyCamActive = cameraActive
-        privacyMicActive = micActive
-        camlCard?.setPrivacyIndicators(cameraActive, micActive)
-    }
-
-    fun updateAudioSpectrum(bands: FloatArray, energy: Float, beat: Float, spark: Float) {
-        if (!screenInteractive || mode == FluidMode.HIDDEN) return
-        activeCard?.updateAudioSpectrum(bands, energy, beat, spark)
-        secondaryDroplet.updateAudioSpectrum(bands)
+    fun setSpectrumLevels(levels: FloatArray) {
+        host.getActiveCard()?.setSpectrumLevels(levels)
     }
 
     fun destroy() {
-        mainHandler.removeCallbacks(autoCollapseTask)
-        detachHost()
-        currentEv = null
-        secondaryEv = null
-        activeCard = null
-        mode = FluidMode.HIDDEN
+        stopClockTicker()
+        host.getActiveCard()?.unbind()
+        host.setActiveCard(null)
+        notifyVisibility(false)
     }
 
-    private fun handleBodyTap() {
-        val ev = currentEv ?: return
-        if (mode == FluidMode.COMPACT) {
-            onOpenEvent?.invoke(ev)
-        } else if (mode == FluidMode.EXPANDED) {
-            onOpenEvent?.invoke(ev)
+    private fun syncClockTicker() {
+        val ev = activeEvent
+        val need = (ev != null && mode != FluidMode.HIDDEN && screenOn && ev.chronometerEnabled && !ev.isPaused)
+        if (need && !clockRunning) {
+            clockRunning = true
+            main.removeCallbacks(clockTickTask)
+            main.postDelayed(clockTickTask, 1000L)
+        } else if (!need && clockRunning) {
+            stopClockTicker()
         }
     }
 
-    private fun handleBodyLongPress() {
-        if (currentEv == null) return
-        setExpanded(mode != FluidMode.EXPANDED)
+    private fun stopClockTicker() {
+        clockRunning = false
+        main.removeCallbacks(clockTickTask)
     }
 
-    private fun scheduleAutoCollapseIfNeeded() {
-        mainHandler.removeCallbacks(autoCollapseTask)
-        val ev = currentEv ?: return
-        if (ev.type == FluidType.CALL && ev.isIncomingCall) return
-        val timeoutMs = 6500L
-        mainHandler.postDelayed(autoCollapseTask, timeoutMs)
-    }
+    // ── Точные пропорции Redmi Note 12 4G (tapas) из проверенного dd7df18 ──
 
-    private fun reportActive(active: Boolean) {
-        if (lastReportedActive == active) return
-        lastReportedActive = active
-        onVisibilityActiveChanged?.invoke(active)
-    }
+    private fun compactWidthFor(ev: FluidEvent?): Float {
+        val hideSb = cfg.hideStatusBarIcons
+        val hasDrop = (secondaryEvent != null)
+        val refW = host.portraitRefWidthPx
+        val screenW = host.screenWidthPx
+        val pillH = cfg.pillHeightPx.coerceIn(48, 160)
 
-    private fun obtainCardFor(type: FluidType): BaseIslandCardView {
-        val card: BaseIslandCardView = when (type) {
-            FluidType.MEDIA -> mediaCard ?: MediaIslandCard(context).also {
-                it.onPlayPause = onMediaPlayPause
-                it.onPrev = onMediaPrev
-                it.onNext = onMediaNext
-                it.onSeek = onMediaSeek
-                mediaCard = it
+        val raw = if (hideSb) {
+            when (ev?.type) {
+                FluidType.PRIVACY -> TapasDeviceProfile.ptToPx(74f, refW)
+                FluidType.UNLOCK -> TapasDeviceProfile.ptToPx(112f, refW)
+                FluidType.TORCH -> TapasDeviceProfile.ptToPx(146f, refW)
+                FluidType.MEDIA -> TapasDeviceProfile.ptToPx(160f, refW)
+                FluidType.TIMER -> TapasDeviceProfile.ptToPx(164f, refW)
+                FluidType.RECORDING -> TapasDeviceProfile.ptToPx(164f, refW)
+                FluidType.HOTSPOT -> TapasDeviceProfile.ptToPx(160f, refW)
+                FluidType.PROGRESS -> TapasDeviceProfile.ptToPx(160f, refW)
+                FluidType.BLUETOOTH -> TapasDeviceProfile.ptToPx(164f, refW)
+                FluidType.RINGER -> TapasDeviceProfile.ptToPx(170f, refW)
+                FluidType.LOW_BATTERY -> TapasDeviceProfile.ptToPx(178f, refW)
+                FluidType.CHARGING -> TapasDeviceProfile.ptToPx(178f, refW)
+                FluidType.CALL -> TapasDeviceProfile.ptToPx(180f, refW)
+                FluidType.NAVIGATION -> TapasDeviceProfile.ptToPx(176f, refW)
+                FluidType.LIVE_UPDATE -> TapasDeviceProfile.ptToPx(176f, refW)
+                FluidType.NOTIFICATION -> if (hasDrop) TapasDeviceProfile.ptToPx(182f, refW) else TapasDeviceProfile.ptToPx(206f, refW)
+                null -> host.idlePillWidthPx()
             }
-            FluidType.CALL -> callCard ?: CallIslandCard(context).also { callCard = it }
-            FluidType.TIMER, FluidType.RECORDING -> timerCard ?: TimerIslandCard(context).also { timerCard = it }
-            FluidType.CHARGING, FluidType.LOW_BATTERY, FluidType.UNLOCK,
-            FluidType.RINGER, FluidType.BLUETOOTH, FluidType.TORCH,
-            FluidType.PRIVACY, FluidType.HOTSPOT -> camlCard ?: CamlEventCard(context).also {
-                it.setPrivacyIndicators(privacyCamActive, privacyMicActive)
-                camlCard = it
-            }
-            FluidType.NOTIFICATION, FluidType.LIVE_UPDATE,
-            FluidType.NAVIGATION, FluidType.PROGRESS -> liveCard ?: LiveNotificationCard(context).also { liveCard = it }
-        }
-        card.onActionClicked = { ev, action -> onTriggerAction?.invoke(ev, action) }
-        card.onOpenClicked = { ev -> onOpenEvent?.invoke(ev) }
-        card.onScreenInteractive(screenInteractive)
-        return card
-    }
-
-    private fun mountCardIntoHost(card: BaseIslandCardView?) {
-        activeCard = card
-        val h = host ?: return
-        if (card == null) {
-            h.contentLayer.removeAllViews()
-            return
-        }
-        if (card.parent === h.contentLayer && h.contentLayer.childCount == 1) return
-        h.contentLayer.removeAllViews()
-        (card.parent as? FrameLayout)?.removeView(card)
-        h.contentLayer.addView(
-            card,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.TOP or Gravity.START
-            )
-        )
-    }
-
-    private fun portraitWidthPx(): Int =
-        min(context.resources.displayMetrics.widthPixels, context.resources.displayMetrics.heightPixels).coerceAtLeast(1)
-
-    private fun pushTargetGeometry() {
-        val h = host ?: return
-        val portraitRefW = portraitWidthPx()
-        val pillH = cfg.pillHeightPx.toFloat().coerceAtLeast(
-            TapasDeviceProfile.ptToPx(TapasDeviceProfile.IOS_COMPACT_HEIGHT_PT, portraitRefW)
-        )
-
-        if (currentEv == null) {
-            if (idlePillAllowed) {
-                val idleW = TapasDeviceProfile.ptToPx(TapasDeviceProfile.IOS_IDLE_PILL_WIDTH_PT, portraitRefW)
-                h.setTargetState(
-                    newMode = FluidMode.COMPACT,
-                    targetWidthPx = idleW,
-                    targetHeightPx = pillH,
-                    targetRadiusPx = pillH * 0.5f,
-                    showDroplet = false
-                )
-            } else {
-                val camDia = dp(24f)
-                h.setTargetState(
-                    newMode = FluidMode.HIDDEN,
-                    targetWidthPx = camDia,
-                    targetHeightPx = camDia,
-                    targetRadiusPx = camDia * 0.5f,
-                    showDroplet = false
-                )
-            }
-            return
-        }
-
-        val card = activeCard
-        if (mode == FluidMode.EXPANDED) {
-            val expW = TapasDeviceProfile.ptToPx(TapasDeviceProfile.IOS_EXPANDED_WIDTH_PT, portraitRefW)
-            val expH = card?.targetExpandedHeightPx(portraitRefW, cfg) ?: dp(132f)
-            val expRad = TapasDeviceProfile.ptToPx(TapasDeviceProfile.IOS_EXPANDED_CORNER_RADIUS_PT, portraitRefW)
-            h.setTargetState(
-                newMode = FluidMode.EXPANDED,
-                targetWidthPx = expW,
-                targetHeightPx = expH,
-                targetRadiusPx = expRad,
-                showDroplet = false
-            )
         } else {
-            val compW = card?.targetCompactWidthPx(portraitRefW, cfg)
-                ?: TapasDeviceProfile.ptToPx(TapasDeviceProfile.IOS_COMPACT_WIDTH_PT, portraitRefW)
-            h.setTargetState(
-                newMode = FluidMode.COMPACT,
-                targetWidthPx = compW,
-                targetHeightPx = pillH,
-                targetRadiusPx = pillH * 0.5f,
-                showDroplet = secondaryEv != null
-            )
+            when (ev?.type) {
+                FluidType.PRIVACY -> TapasDeviceProfile.ptToPx(70f, refW)
+                FluidType.UNLOCK -> TapasDeviceProfile.ptToPx(102f, refW)
+                FluidType.TORCH -> TapasDeviceProfile.ptToPx(138f, refW)
+                FluidType.MEDIA -> TapasDeviceProfile.ptToPx(148f, refW)
+                FluidType.TIMER -> TapasDeviceProfile.ptToPx(150f, refW)
+                FluidType.RECORDING -> TapasDeviceProfile.ptToPx(150f, refW)
+                FluidType.HOTSPOT -> TapasDeviceProfile.ptToPx(150f, refW)
+                FluidType.PROGRESS -> TapasDeviceProfile.ptToPx(150f, refW)
+                FluidType.BLUETOOTH -> TapasDeviceProfile.ptToPx(152f, refW)
+                FluidType.RINGER -> TapasDeviceProfile.ptToPx(158f, refW)
+                FluidType.LOW_BATTERY -> TapasDeviceProfile.ptToPx(164f, refW)
+                FluidType.CHARGING -> TapasDeviceProfile.ptToPx(164f, refW)
+                FluidType.CALL -> TapasDeviceProfile.ptToPx(164f, refW)
+                FluidType.NAVIGATION -> TapasDeviceProfile.ptToPx(162f, refW)
+                FluidType.LIVE_UPDATE -> TapasDeviceProfile.ptToPx(162f, refW)
+                FluidType.NOTIFICATION -> TapasDeviceProfile.ptToPx(180f, refW)
+                null -> host.idlePillWidthPx()
+            }
+        }
+        val cap = when {
+            hideSb && hasDrop -> (screenW - pillH - dp(44f)).coerceAtMost(dp(194f))
+            hideSb -> (screenW - dp(44f)).coerceAtMost(dp(228f))
+            ev?.type == FluidType.NOTIFICATION -> (screenW - dp(76f)).coerceIn(dp(160f), dp(218f))
+            else -> (screenW * 0.44f).coerceAtMost(dp(174f))
+        }
+        return raw.coerceAtMost(cap)
+    }
+
+    private fun expandedHeightFor(ev: FluidEvent?): Float = when (ev?.type) {
+        FluidType.MEDIA -> dp(172f)
+        FluidType.NOTIFICATION -> if (ev.customContentView != null) dp(156f) else dp(140f)
+        FluidType.NAVIGATION -> dp(138f)
+        FluidType.LIVE_UPDATE -> if (ev.customContentView != null) dp(160f) else dp(150f)
+        FluidType.PROGRESS -> dp(146f)
+        FluidType.HOTSPOT -> dp(86f)
+        FluidType.CALL -> dp(86f)
+        FluidType.TIMER -> dp(86f)
+        FluidType.RECORDING -> dp(86f)
+        FluidType.BLUETOOTH -> dp(84f)
+        FluidType.TORCH -> dp(86f)
+        FluidType.LOW_BATTERY -> dp(82f)
+        FluidType.UNLOCK -> dp(80f)
+        FluidType.PRIVACY -> dp(80f)
+        FluidType.CHARGING -> dp(74f)
+        else -> dp(86f)
+    }
+
+    private fun expandedRadiusFor(ev: FluidEvent?, expH: Float): Float {
+        val refW = host.portraitRefWidthPx
+        return when (ev?.type) {
+            FluidType.CALL,
+            FluidType.TIMER,
+            FluidType.RECORDING,
+            FluidType.BLUETOOTH,
+            FluidType.TORCH,
+            FluidType.HOTSPOT,
+            FluidType.LOW_BATTERY,
+            FluidType.UNLOCK,
+            FluidType.PRIVACY,
+            FluidType.CHARGING -> min(expH * 0.5f, TapasDeviceProfile.ptToPx(44f, refW))
+            else -> TapasDeviceProfile.ptToPx(TapasDeviceProfile.IOS_EXPANDED_CORNER_RADIUS_PT, refW)
         }
     }
 
-    private fun syncChildLayouts(body: RectF, drop: RectF, expandProgress: Float, dropProgress: Float) {
-        val card = activeCard
-        if (card != null && !body.isEmpty) {
-            val bw = body.width().roundToInt().coerceAtLeast(1)
-            val bh = body.height().roundToInt().coerceAtLeast(1)
-            val lp = card.layoutParams as? FrameLayout.LayoutParams
-            if (lp != null && (lp.width != bw || lp.height != bh)) {
-                lp.width = bw
-                lp.height = bh
-                card.layoutParams = lp
+    private fun applyCurrentTargets(previousMode: FluidMode, impulseBounce: Boolean) {
+        val compactH = cfg.pillHeightPx.coerceIn(48, 160).toFloat()
+        val ev = activeEvent
+        val hasDrop = (mode == FluidMode.COMPACT && secondaryEvent != null)
+
+        val targetW: Float
+        val targetH: Float
+        val targetR: Float
+        when (mode) {
+            FluidMode.HIDDEN -> {
+                targetW = host.idlePillWidthPx()
+                targetH = compactH
+                targetR = compactH * 0.5f
             }
-            card.translationX = body.left
-            card.translationY = body.top
-            card.onContainerGeometryChanged(body.width(), body.height(), expandProgress)
+            FluidMode.COMPACT -> {
+                targetW = compactWidthFor(ev)
+                targetH = compactH
+                targetR = compactH * 0.5f
+            }
+            FluidMode.EXPANDED -> {
+                targetW = host.computeExpandedWidthPx()
+                targetH = expandedHeightFor(ev)
+                targetR = expandedRadiusFor(ev, targetH)
+            }
         }
-        secondaryDroplet.syncGeometry(drop, dropProgress)
+
+        host.animateToTarget(
+            mode = mode,
+            previousMode = previousMode,
+            targetW = targetW,
+            targetH = targetH,
+            targetRadius = targetR,
+            showIdlePill = showIdlePillNow,
+            hasDroplet = hasDrop,
+            canExpand = canExpand(ev),
+            impulseBounce = impulseBounce
+        )
     }
 }

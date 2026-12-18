@@ -2,347 +2,433 @@ package com.kostya.coloros16island.island
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.RectF
-import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.RemoteViews
 import android.widget.TextView
+import com.kostya.coloros16island.AppleCamlEngine
 import com.kostya.coloros16island.ColorOSAssets
-import com.kostya.coloros16island.FluidConfig
 import com.kostya.coloros16island.FluidEvent
 import com.kostya.coloros16island.FluidSegment
 import com.kostya.coloros16island.FluidType
-import com.kostya.coloros16island.TapasDeviceProfile
-import kotlin.math.roundToInt
+import kotlin.math.max
 
 /**
- * Модульная карточка уведомлений, навигации, прогресса и Android 15/16 Live Updates
- * ([FluidType.NOTIFICATION], [FluidType.LIVE_UPDATE], [FluidType.NAVIGATION], [FluidType.PROGRESS]).
+ * Карточка уведомлений, навигации, загрузок и Android 16/17 Live Updates.
  *
- * Поддерживает:
- *  - Shared-element морфинг иконки приложения (или Navigation-D73.ca CAML для навигации).
- *  - Сегментированный / линейный прогресс-бар.
- *  - Нативные кнопки действий [FluidEvent.actions].
- *  - Встраивание системных [FluidEvent.contentRemoteViews] при их наличии.
+ * - Для навигации использует Apple `Navigation-D73.ca` (`"breathe"`, animated = true).
+ * - Сегментированный прогресс-бар для Live Updates / доставок / загрузок.
+ * - Безопасный опциональный хост для нативных `RemoteViews` (инфлейт ТОЛЬКО при смене RemoteViews,
+ *   с изоляцией через `runCatching` и ограничением высоты — никогда не роняет SystemUI!).
+ * - Кэширование кнопок действий (не перестраивает при обновлениях).
  */
 class LiveNotificationCard(context: Context) : BaseIslandCardView(context) {
 
     companion object {
-        private const val TAG = "LiveNotificationCard"
+        private const val TAG = "FluidCloud16"
     }
 
-    private val iconExpandedPx = dpInt(42f)
-    private val iconCompactPx = dp(22f)
-
-    private val iconHolder = FrameLayout(context).apply {
-        pivotX = 0f
-        pivotY = 0f
-    }
-
-    private val iconView = ImageView(context).apply {
-        scaleType = ImageView.ScaleType.CENTER_CROP
-    }
-
-    private val navCamlView = CamlAssetView(context).apply {
-        visibility = View.GONE
-    }
-
-    private val compactBadgeView = TextView(context).apply {
-        setTextColor(ColorOSAssets.COLOR_TEXT_PRIMARY)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-        typeface = ColorOSAssets.sansBold
-        maxLines = 1
-        ellipsize = TextUtils.TruncateAt.END
-        gravity = Gravity.CENTER_VERTICAL or Gravity.END
-    }
-
-    private val titleView = TextView(context).apply {
-        setTextColor(ColorOSAssets.COLOR_TEXT_PRIMARY)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-        typeface = ColorOSAssets.sansBold
-        maxLines = 1
-        ellipsize = TextUtils.TruncateAt.END
-    }
-
-    private val subtitleView = TextView(context).apply {
-        setTextColor(ColorOSAssets.COLOR_TEXT_SECONDARY)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-        typeface = ColorOSAssets.sansRegular
-        maxLines = 2
-        ellipsize = TextUtils.TruncateAt.END
-    }
-
-    private val headerColumn = LinearLayout(context).apply {
-        orientation = LinearLayout.VERTICAL
-        addView(titleView)
-        addView(subtitleView, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dpInt(2f) })
-    }
-
-    private val progressView = SegmentedProgressView(context).apply {
-        visibility = View.GONE
-    }
-
-    private val remoteViewsHost = FrameLayout(context).apply {
-        visibility = View.GONE
-    }
-
-    private val actionsRow = LinearLayout(context).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-    }
-
-    private var lastBodyW = 0f
-    private var lastBodyH = 0f
-    private var hasProgressBar = false
-    private var hasRemoteContent = false
-
-    init {
-        iconHolder.addView(iconView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        iconHolder.addView(navCamlView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        addView(iconHolder, LayoutParams(iconExpandedPx, iconExpandedPx, Gravity.TOP or Gravity.START))
-        addView(compactBadgeView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
-        addView(headerColumn, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
-        addView(progressView, LayoutParams(LayoutParams.MATCH_PARENT, dpInt(6f), Gravity.TOP or Gravity.START))
-        addView(remoteViewsHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
-        addView(actionsRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
-        setExpandProgress(0f)
-    }
-
-    override fun bind(event: FluidEvent) {
-        currentEvent = event
-        applyEventData(event)
-    }
-
-    override fun updateInPlace(event: FluidEvent) {
-        currentEvent = event
-        applyEventData(event)
-    }
-
-    private fun applyEventData(event: FluidEvent) {
-        titleView.text = event.title.ifBlank { "Уведомление" }
-        subtitleView.text = event.subtitle
-
-        val accent = if (event.accentColor != 0) event.accentColor else ColorOSAssets.COLOR_RING_ACCENT
-        compactBadgeView.setTextColor(accent)
-        compactBadgeView.text = when {
-            event.shortCriticalText.isNotBlank() -> event.shortCriticalText
-            event.badge.isNotBlank() -> event.badge
-            event.progressMax > 0 -> "${((event.progress * 100f) / event.progressMax).roundToInt().coerceIn(0, 100)}%"
-            else -> event.title.take(12)
+    /** Сегментированный прогресс-бар (Live Updates / Progress / Navigation). */
+    private inner class SegmentedProgressBar(ctx: Context) : View(ctx) {
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0x2EFFFFFF
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = ColorOSAssets.COLOR_LIVE_MINT
+        }
+        private val pointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.WHITE
         }
 
-        if (event.type == FluidType.NAVIGATION) {
-            iconView.visibility = View.GONE
-            navCamlView.visibility = View.VISIBLE
-            navCamlView.loadPackage(ColorOSAssets.CA_NAVIGATION, animated = true)
-        } else {
-            navCamlView.visibility = View.GONE
-            iconView.visibility = View.VISIBLE
-            if (event.artwork != null && !event.artwork.isRecycled) {
-                iconView.setImageBitmap(event.artwork)
-                iconView.background = null
-            } else if (event.icon != null) {
-                iconView.setImageDrawable(event.icon)
-                iconView.background = null
-            } else {
-                iconView.setImageDrawable(null)
-                iconView.background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(accent)
-                }
-            }
-        }
-
-        hasProgressBar = event.progressMax > 0
-        if (hasProgressBar) {
-            progressView.visibility = View.VISIBLE
-            progressView.setData(event.progress, event.progressMax, accent, event.progressSegments)
-        } else {
-            progressView.visibility = View.GONE
-        }
-
-        remoteViewsHost.removeAllViews()
-        val rv = event.contentRemoteViews
-        hasRemoteContent = false
-        if (rv != null) {
-            runCatching {
-                val applied = rv.apply(context, remoteViewsHost)
-                remoteViewsHost.addView(applied)
-                remoteViewsHost.visibility = View.VISIBLE
-                hasRemoteContent = true
-            }.onFailure { err ->
-                Log.w(TAG, "RemoteViews.apply failed safely: ${err.message}")
-                remoteViewsHost.visibility = View.GONE
-            }
-        } else {
-            remoteViewsHost.visibility = View.GONE
-        }
-
-        populateActionButtons(actionsRow, event, maxButtons = 3)
-    }
-
-    override fun onScreenInteractive(interactive: Boolean) {
-        super.onScreenInteractive(interactive)
-        navCamlView.setScreenInteractive(interactive)
-    }
-
-    override fun onContainerGeometryChanged(bodyWidthPx: Float, bodyHeightPx: Float, expandProgress: Float) {
-        lastBodyW = bodyWidthPx
-        lastBodyH = bodyHeightPx
-        setExpandProgress(expandProgress)
-    }
-
-    override fun setExpandProgress(progress: Float) {
-        val p = progress.coerceIn(0f, 1f)
-        currentExpandProgress = p
-        val w = if (lastBodyW > 1f) lastBodyW else width.toFloat()
-        val h = if (lastBodyH > 1f) lastBodyH else height.toFloat()
-        if (w <= 1f || h <= 1f) return
-
-        val compactScale = (iconCompactPx / iconExpandedPx.toFloat()).coerceIn(0.25f, 1f)
-        val scale = lerp(compactScale, 1f, p)
-        val expX = dp(18f)
-        val expY = dp(16f)
-
-        iconHolder.scaleX = scale
-        iconHolder.scaleY = scale
-        iconHolder.translationX = lerp(dp(10f), expX, p)
-        iconHolder.translationY = lerp((h - iconCompactPx) * 0.5f, expY, p)
-
-        val compactAlpha = 1f - smoothAlpha(p, 0.05f, 0.40f)
-        compactBadgeView.alpha = compactAlpha
-        compactBadgeView.visibility = if (compactAlpha > 0.02f && compactBadgeView.text.isNotEmpty()) View.VISIBLE else View.INVISIBLE
-        val bw = compactBadgeView.measuredWidth.takeIf { it > 0 } ?: dpInt(64f)
-        val bh = compactBadgeView.measuredHeight.takeIf { it > 0 } ?: dpInt(18f)
-        compactBadgeView.translationX = (w - bw - dp(12f)).coerceAtLeast(dp(12f))
-        compactBadgeView.translationY = (h - bh) * 0.5f
-
-        val expAlpha = smoothAlpha(p, 0.35f, 0.90f)
-        val textLeft = (expX + iconExpandedPx + dp(12f)).roundToInt()
-        val textW = (w.roundToInt() - textLeft - dpInt(18f)).coerceAtLeast(0)
-        val hLp = headerColumn.layoutParams as LayoutParams
-        if (hLp.width != textW) {
-            hLp.width = textW
-            headerColumn.layoutParams = hLp
-        }
-        headerColumn.translationX = textLeft.toFloat()
-        headerColumn.translationY = expY + (1f - p) * dp(6f)
-        headerColumn.alpha = expAlpha
-        headerColumn.visibility = if (expAlpha > 0.02f) View.VISIBLE else View.INVISIBLE
-
-        var cursorY = expY + iconExpandedPx + dp(12f)
-        val padX = dpInt(18f)
-        val fullW = (w.roundToInt() - padX * 2).coerceAtLeast(0)
-
-        if (hasProgressBar) {
-            val pLp = progressView.layoutParams as LayoutParams
-            if (pLp.width != fullW) {
-                pLp.width = fullW
-                progressView.layoutParams = pLp
-            }
-            progressView.translationX = padX.toFloat()
-            progressView.translationY = cursorY + (1f - p) * dp(6f)
-            progressView.alpha = expAlpha
-            progressView.visibility = if (expAlpha > 0.02f) View.VISIBLE else View.INVISIBLE
-            cursorY += dp(16f)
-        }
-
-        if (hasRemoteContent) {
-            val rLp = remoteViewsHost.layoutParams as LayoutParams
-            if (rLp.width != fullW) {
-                rLp.width = fullW
-                remoteViewsHost.layoutParams = rLp
-            }
-            remoteViewsHost.translationX = padX.toFloat()
-            remoteViewsHost.translationY = cursorY + (1f - p) * dp(6f)
-            remoteViewsHost.alpha = expAlpha
-            remoteViewsHost.visibility = if (expAlpha > 0.02f) View.VISIBLE else View.INVISIBLE
-            cursorY += dp(48f)
-        }
-
-        val aLp = actionsRow.layoutParams as LayoutParams
-        if (aLp.width != fullW) {
-            aLp.width = fullW
-            actionsRow.layoutParams = aLp
-        }
-        actionsRow.translationX = padX.toFloat()
-        actionsRow.translationY = cursorY + (1f - p) * dp(8f)
-        actionsRow.alpha = expAlpha
-        actionsRow.visibility = if (expAlpha > 0.02f && actionsRow.childCount > 0) View.VISIBLE else View.INVISIBLE
-    }
-
-    override fun targetCompactWidthPx(portraitRefW: Int, cfg: FluidConfig): Float =
-        pt(TapasDeviceProfile.IOS_COMPACT_WIDE_WIDTH_PT, portraitRefW)
-
-    override fun targetExpandedHeightPx(portraitRefW: Int, cfg: FluidConfig): Float {
-        var h = 92f
-        if (hasProgressBar) h += 18f
-        if (hasRemoteContent) h += 50f
-        if (currentEvent?.actions?.isNotEmpty() == true) h += 48f
-        return dp(h)
-    }
-
-    private class SegmentedProgressView(context: Context) : View(context) {
-        private val density = resources.displayMetrics.density.coerceAtLeast(1f)
-        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ColorOSAssets.COLOR_SLIDER_TRACK }
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ColorOSAssets.COLOR_LIVE_MINT }
-        private val rect = RectF()
         private var progress = 0
-        private var maxVal = 100
+        private var maxVal = 0
+        private var accent = ColorOSAssets.COLOR_LIVE_MINT
         private var segments: List<FluidSegment> = emptyList()
+        private var points: List<Int> = emptyList()
 
-        fun setData(cur: Int, max: Int, accent: Int, segs: List<FluidSegment>) {
-            progress = cur.coerceAtLeast(0)
-            maxVal = max.coerceAtLeast(1)
-            fillPaint.color = accent
+        fun update(prog: Int, maxV: Int, color: Int, segs: List<FluidSegment>, pts: List<Int>) {
+            progress = prog
+            maxVal = maxV
+            accent = color
             segments = segs
+            points = pts
             invalidate()
         }
 
         override fun onDraw(canvas: Canvas) {
             val w = width.toFloat()
             val h = height.toFloat()
-            if (w <= 1f || h <= 1f) return
-            val r = h * 0.5f
-            rect.set(0f, 0f, w, h)
-            canvas.drawRoundRect(rect, r, r, trackPaint)
+            if (w <= 4f || h <= 2f) return
+            val barH = dp(5f)
+            val top = (h - barH) * 0.5f
+            val r = barH * 0.5f
 
-            if (segments.isEmpty()) {
-                val frac = (progress.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f)
-                val fw = (w * frac).coerceAtLeast(if (frac > 0f) h else 0f)
-                if (fw > 0f) {
-                    rect.set(0f, 0f, fw, h)
-                    canvas.drawRoundRect(rect, r, r, fillPaint)
+            val total = if (segments.isNotEmpty()) {
+                segments.sumOf { it.length.coerceAtLeast(1) }.coerceAtLeast(1)
+            } else {
+                maxVal.coerceAtLeast(1)
+            }
+            val clampedProg = progress.coerceIn(0, total)
+
+            if (segments.isNotEmpty()) {
+                val gap = dp(3f)
+                val usableW = (w - gap * (segments.size - 1)).coerceAtLeast(1f)
+                var x = 0f
+                var consumed = 0
+                for (seg in segments) {
+                    val segLen = seg.length.coerceAtLeast(1)
+                    val segW = usableW * (segLen.toFloat() / total.toFloat())
+                    bgPaint.color = (seg.color and 0x00FFFFFF) or 0x38000000
+                    canvas.drawRoundRect(x, top, x + segW, top + barH, r, r, bgPaint)
+
+                    val segFill = (clampedProg - consumed).coerceIn(0, segLen)
+                    if (segFill > 0) {
+                        fillPaint.color = seg.color
+                        val fw = (segW * (segFill.toFloat() / segLen.toFloat())).coerceIn(barH, segW)
+                        canvas.drawRoundRect(x, top, x + fw, top + barH, r, r, fillPaint)
+                    }
+                    consumed += segLen
+                    x += segW + gap
                 }
-                return
+            } else {
+                bgPaint.color = 0x2EFFFFFF
+                canvas.drawRoundRect(0f, top, w, top + barH, r, r, bgPaint)
+                if (clampedProg > 0) {
+                    fillPaint.color = accent
+                    val fw = (w * (clampedProg.toFloat() / total.toFloat())).coerceIn(barH, w)
+                    canvas.drawRoundRect(0f, top, fw, top + barH, r, r, fillPaint)
+                }
             }
 
-            val totalLen = segments.sumOf { it.length.coerceAtLeast(1) }.coerceAtLeast(1)
-            val gap = 2f * density
-            var curX = 0f
-            var remaining = progress
-            for (seg in segments) {
-                val segW = (w * (seg.length.toFloat() / totalLen.toFloat()) - gap).coerceAtLeast(h)
-                val filledLen = remaining.coerceIn(0, seg.length)
-                remaining -= filledLen
-                val segFrac = filledLen.toFloat() / seg.length.coerceAtLeast(1).toFloat()
-                if (segFrac > 0f) {
-                    fillPaint.color = if (seg.color != 0) seg.color else ColorOSAssets.COLOR_LIVE_MINT
-                    rect.set(curX, 0f, (curX + segW * segFrac).coerceAtMost(w), h)
-                    canvas.drawRoundRect(rect, r, r, fillPaint)
+            if (points.isNotEmpty()) {
+                val dotR = dp(3.5f)
+                val cy = h * 0.5f
+                for (pt in points) {
+                    val frac = (pt.toFloat() / total.toFloat()).coerceIn(0.02f, 0.98f)
+                    canvas.drawCircle(w * frac, cy, dotR, pointPaint)
                 }
-                curX += segW + gap
             }
         }
+    }
+
+    private var caNavigation: AppleCamlEngine.CamlInstance? = null
+    private var lastActionSignature: String = ""
+    private var lastRemoteViews: RemoteViews? = null
+    private var lastRemoteKey: String? = null
+
+    // Компактные элементы
+    private val compactNavCaml = CamlIconView(context)
+    private val compactAppIcon = RoundedArtworkView(context).apply {
+        setCornerRadiusPx(dp(6f))
+    }
+    private val compactTrailing = TextView(context).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        typeface = ColorOSAssets.sansBold
+        setTextColor(Color.WHITE)
+        fontFeatureSettings = "tnum"
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        gravity = Gravity.END or Gravity.CENTER_VERTICAL
+    }
+
+    // Раскрытая карточка (138–150dp)
+    private val expandedRoot = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dpInt(16f), dpInt(14f), dpInt(16f), dpInt(12f))
+    }
+    private val headerRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+    private val expIconBox = FrameLayout(context)
+    private val expNavCaml = CamlIconView(context)
+    private val expAppIcon = RoundedArtworkView(context).apply {
+        setCornerRadiusPx(dp(11f))
+    }
+    private val expTitle = TextView(context).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        typeface = ColorOSAssets.sansBold
+        setTextColor(Color.WHITE)
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+    private val expBadge = TextView(context).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        typeface = ColorOSAssets.sansMedium
+        setTextColor(0xFFA0A0A8.toInt())
+        fontFeatureSettings = "tnum"
+        maxLines = 1
+        gravity = Gravity.END or Gravity.CENTER_VERTICAL
+    }
+    private val expSubtitle = TextView(context).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        typeface = ColorOSAssets.sansRegular
+        setTextColor(0xFFB8B8C0.toInt())
+        maxLines = 2
+        ellipsize = TextUtils.TruncateAt.END
+    }
+    private val progressBar = SegmentedProgressBar(context)
+    private val remoteViewsHost = FrameLayout(context).apply {
+        visibility = GONE
+    }
+    private val actionsRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+
+    init {
+        val leadSize = dpInt(22f)
+        addView(compactNavCaml, LayoutParams(leadSize, leadSize, Gravity.TOP or Gravity.START))
+        addView(compactAppIcon, LayoutParams(leadSize, leadSize, Gravity.TOP or Gravity.START))
+        addView(compactTrailing, LayoutParams(dpInt(96f), dpInt(24f), Gravity.TOP or Gravity.START))
+
+        expIconBox.addView(expNavCaml, LayoutParams(dpInt(34f), dpInt(34f), Gravity.CENTER))
+        expIconBox.addView(expAppIcon, LayoutParams(dpInt(38f), dpInt(38f), Gravity.CENTER))
+        headerRow.addView(expIconBox, LinearLayout.LayoutParams(dpInt(40f), dpInt(40f)))
+
+        val textCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            val topLine = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(expTitle, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+                addView(
+                    expBadge,
+                    LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = dpInt(8f)
+                    }
+                )
+            }
+            addView(topLine, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            addView(
+                expSubtitle,
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dpInt(2f)
+                }
+            )
+        }
+        headerRow.addView(
+            textCol,
+            LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dpInt(12f)
+            }
+        )
+
+        expandedRoot.addView(headerRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        expandedRoot.addView(
+            progressBar,
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dpInt(14f)).apply {
+                topMargin = dpInt(8f)
+            }
+        )
+        expandedRoot.addView(
+            remoteViewsHost,
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dpInt(64f)).apply {
+                topMargin = dpInt(6f)
+            }
+        )
+        expandedRoot.addView(
+            actionsRow,
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dpInt(36f)).apply {
+                topMargin = dpInt(10f)
+            }
+        )
+
+        addView(expandedRoot, LayoutParams(LayoutParams.MATCH_PARENT, dpInt(160f), Gravity.TOP or Gravity.START))
+    }
+
+    override fun bind(event: FluidEvent, isUpdateInPlace: Boolean) {
+        boundEvent = event
+
+        val isNav = event.type == FluidType.NAVIGATION
+        if (isNav) {
+            val inst = caNavigation ?: ColorOSAssets.createCamlInstance(ColorOSAssets.CA_NAVIGATION, context)?.also {
+                it.setState("breathe", animated = true)
+                caNavigation = it
+            }
+            if (inst != null) {
+                compactNavCaml.setInstance(inst)
+                expNavCaml.setInstance(inst)
+                compactNavCaml.visibility = VISIBLE
+                expNavCaml.visibility = VISIBLE
+                compactAppIcon.visibility = GONE
+                expAppIcon.visibility = GONE
+            } else {
+                showAppIcon(event)
+            }
+        } else {
+            showAppIcon(event)
+        }
+
+        val pct = if (event.progressMax > 0) {
+            ((event.progress * 100) / event.progressMax).coerceIn(0, 100)
+        } else {
+            -1
+        }
+        val compactText = when {
+            event.shortCriticalText.isNotBlank() -> event.shortCriticalText
+            event.badge.isNotBlank() -> event.badge
+            pct >= 0 -> "$pct%"
+            else -> event.title.take(10)
+        }
+        compactTrailing.text = compactText
+        compactTrailing.setTextColor(
+            if (event.type == FluidType.NOTIFICATION) Color.WHITE else event.accentColor
+        )
+
+        expTitle.text = event.title.ifBlank { "Уведомление" }
+        expBadge.text = when {
+            event.shortCriticalText.isNotBlank() -> event.shortCriticalText
+            event.badge.isNotBlank() -> event.badge
+            pct >= 0 -> "$pct%"
+            else -> ""
+        }
+        expBadge.visibility = if (expBadge.text.isNotEmpty()) VISIBLE else GONE
+        expSubtitle.text = event.subtitle
+        expSubtitle.visibility = if (event.subtitle.isNotBlank()) VISIBLE else GONE
+
+        val hasProgress = event.progressMax > 0 || event.progressSegments.isNotEmpty()
+        if (hasProgress) {
+            progressBar.update(
+                prog = event.progress,
+                maxV = event.progressMax,
+                color = event.accentColor,
+                segs = event.progressSegments,
+                pts = event.progressPoints
+            )
+            progressBar.visibility = VISIBLE
+        } else {
+            progressBar.visibility = GONE
+        }
+
+        // Опциональные RemoteViews (только если действительно пришли и изменились)
+        bindOptionalRemoteViews(event)
+
+        // Кнопки действий (с кэшированием сигнатуры)
+        val sig = buildActionSignature(event.actions)
+        if (sig != lastActionSignature || !isUpdateInPlace) {
+            lastActionSignature = sig
+            actionsRow.removeAllViews()
+            val shownActions = event.actions.take(3)
+            if (shownActions.isEmpty()) {
+                actionsRow.visibility = GONE
+            } else {
+                actionsRow.visibility = VISIBLE
+                shownActions.forEachIndexed { idx, action ->
+                    val btn = createIosPillButton(action, event, heightDp = 34f)
+                    val lp = LinearLayout.LayoutParams(0, dpInt(34f), 1f)
+                    if (idx > 0) lp.marginStart = dpInt(8f)
+                    actionsRow.addView(btn, lp)
+                }
+            }
+        }
+    }
+
+    private fun showAppIcon(ev: FluidEvent) {
+        compactNavCaml.visibility = GONE
+        expNavCaml.visibility = GONE
+        compactAppIcon.setArtwork(ev.artwork, ev.icon, ev.accentColor)
+        expAppIcon.setArtwork(ev.artwork, ev.icon, ev.accentColor)
+        compactAppIcon.visibility = VISIBLE
+        expAppIcon.visibility = VISIBLE
+    }
+
+    private fun bindOptionalRemoteViews(ev: FluidEvent) {
+        val rv = ev.customContentView
+        if (rv == null) {
+            if (lastRemoteViews != null) {
+                remoteViewsHost.removeAllViews()
+                remoteViewsHost.visibility = GONE
+                lastRemoteViews = null
+                lastRemoteKey = null
+            }
+            return
+        }
+        if (rv === lastRemoteViews && ev.key == lastRemoteKey) return
+        lastRemoteViews = rv
+        lastRemoteKey = ev.key
+
+        val inflated: View? = runCatching {
+            val targetCtx = ev.packageName?.let { pkg ->
+                runCatching { context.createPackageContext(pkg, Context.CONTEXT_IGNORE_SECURITY) }.getOrNull()
+            } ?: context
+            rv.apply(targetCtx, remoteViewsHost)
+        }.onFailure { err ->
+            Log.w(TAG, "Safe RemoteViews.apply skipped for ${ev.packageName}: ${err.message}")
+        }.getOrNull()
+
+        remoteViewsHost.removeAllViews()
+        if (inflated != null) {
+            remoteViewsHost.addView(
+                inflated,
+                LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+            )
+            remoteViewsHost.visibility = VISIBLE
+        } else {
+            remoteViewsHost.visibility = GONE
+        }
+    }
+
+    override fun onMorphFrame(
+        curW: Float,
+        curH: Float,
+        expandProgress: Float,
+        cameraClearanceHalfW: Float
+    ) {
+        lastCurW = curW
+        lastCurH = curH
+        lastExpandProgress = expandProgress
+        lastCamClearHalfW = cameraClearanceHalfW
+
+        val p = expandProgress.coerceIn(0f, 1f)
+        val bLeft = bodyLeftLocal(curW)
+        val bRight = bLeft + curW
+        val compactAlpha = (1f - p * 2.4f).coerceIn(0f, 1f)
+
+        val leadW = compactAppIcon.layoutParams.width.toFloat()
+        val padLead = max(dp(10f), (curH - leadW) * 0.5f)
+        compactAppIcon.translationX = bLeft + padLead
+        compactAppIcon.translationY = (curH - leadW) * 0.5f
+        compactAppIcon.alpha = compactAlpha
+
+        compactNavCaml.translationX = bLeft + padLead
+        compactNavCaml.translationY = (curH - leadW) * 0.5f
+        compactNavCaml.alpha = compactAlpha
+
+        val trW = compactTrailing.layoutParams.width.toFloat()
+        val trH = compactTrailing.layoutParams.height.toFloat()
+        compactTrailing.translationX = bRight - dp(12f) - trW
+        compactTrailing.translationY = (curH - trH) * 0.5f
+        compactTrailing.alpha = compactAlpha
+        setViewVisible(compactTrailing, compactAlpha > 0.02f)
+
+        val expAlpha = ((p - 0.30f) / 0.55f).coerceIn(0f, 1f)
+        expandedRoot.alpha = expAlpha
+        expandedRoot.translationY = (1f - expAlpha) * dp(8f)
+        setViewVisible(expandedRoot, expAlpha > 0.02f)
+    }
+
+    override fun setScreenOn(on: Boolean) {
+        super.setScreenOn(on)
+        compactNavCaml.setScreenOn(on)
+        expNavCaml.setScreenOn(on)
+    }
+
+    override fun unbind() {
+        remoteViewsHost.removeAllViews()
+        remoteViewsHost.visibility = GONE
+        lastRemoteViews = null
+        lastRemoteKey = null
+        super.unbind()
     }
 }

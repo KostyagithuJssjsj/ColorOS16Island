@@ -82,8 +82,8 @@ data class FluidEvent(
     val connectedDevices: Int = 0,
     // Реальные интерактивные кнопки действий в раскрытой карточке
     val actions: List<FluidAction> = emptyList(),
-    // Опциональный нативный RemoteViews уведомления для LiveNotificationCard
-    val contentRemoteViews: RemoteViews? = null
+    // Опциональный RemoteViews из уведомления (Live Updates / медиа / кастомные карточки)
+    val customContentView: RemoteViews? = null
 ) {
     override fun toString(): String =
         "FluidEvent(key=$key, type=$type, pkg=$packageName, persistent=$persistent, playing=$isPlaying)"

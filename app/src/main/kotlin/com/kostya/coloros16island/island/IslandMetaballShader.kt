@@ -1,96 +1,114 @@
 package com.kostya.coloros16island.island
 
-import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.RuntimeShader
-import android.graphics.drawable.Drawable
+import android.os.Build
 import android.util.Log
-import android.view.View
+import androidx.annotation.RequiresApi
 import com.kostya.coloros16island.TapasDeviceProfile
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
 
 /**
- * GPU-рендерер корпуса Dynamic Island, вторичной капли и их жидкого метабол-слияния
- * на базе Android 13+ AGSL RuntimeShader (minSdk = 33).
+ * GPU-ускоренный рендерер оболочки Dynamic Island на AGSL RuntimeShader (API 33+).
  *
- * Особенности:
- *  - Считает SDF superellipse/squircle для главного корпуса (d1) и SDF круга для капли (d2).
- *  - Объединяет их через полиномиальный smooth-min smin(d1, d2, uSmoothK).
- *  - Рисует чистый OLED #000000 с антиалиасингом smoothstep(0.75, -0.75, d) и единый
- *    непрерывный 1px hairline-контур (abs(d) < 1.1) по всей объединённой фигуре без швов.
- *  - 0 аллокаций на кадр (один canvas.drawRect(unionBounds, shaderPaint)).
- *  - Безопасный fallback на TapasDeviceProfile.buildIosSquirclePath при любой ошибке шейдера.
+ * Особенности реализации под Redmi Note 12 4G (Adreno 610, 120Hz AMOLED):
+ * - Безопасный суперэллипс без `pow(0.0, n)` (исключает NaN-артефакты Adreno GLSL).
+ * - Плавный переход показателя скругления от `2.0` (идеальные полукруглые торцы iOS pill)
+ *   к `4.3` (непрерывный Apple squircle при раскрытии карточки).
+ * - Полиномиальный smooth-minimum (`smin`) для жидкого метаболл-перешейка со второй каплей.
+ * - Субпиксельный антиалиасинг и тонкий 1px iOS glass rim с мягким вертикальным градиентом.
+ * - Отрисовка строго в минимальном bounding-box вокруг тела и капли (экономия GPU fillrate).
  */
-class IslandMetaballRenderer {
+class IslandMetaballShader {
 
     companion object {
-        private const val TAG = "IslandMetaballShader"
-        const val DEFAULT_SQUIRCLE_POWER = 4.5f
-        private const val EDGE_PAD_PX = 4f
+        private const val TAG = "FluidCloud16"
 
         private const val AGSL_SOURCE = """
-            uniform float4 uMainRect;     // (cx, cy, halfW, halfH)
-            uniform float  uMainRadius;   // corner radius in px
-            uniform float3 uDropCircle;   // (cx, cy, radius)
-            uniform float  uSmoothK;      // polynomial smooth-min factor
-            uniform float  uAlpha;        // overall opacity [0..1]
-            uniform float  uRimAlpha;     // 1px hairline rim opacity [0..1]
-            uniform float  uSquirclePower;// iOS continuous corner exponent (~4.2..4.8)
+            uniform float4 uBodyRect;     // left, top, right, bottom
+            uniform float uBodyRadius;    // corner radius in px
+            uniform float3 uDropCircle;   // cx, cy, radius
+            uniform float uDropActive;    // 0..1 visibility of secondary droplet
+            uniform float uSmoothK;       // metaball bridge smoothness in px
+            uniform float uAlpha;         // master alpha 0..1
+            uniform float uRimStrength;   // 1px rim intensity 0..1
+            uniform float uRimWidth;      // rim thickness in px (~1.25px)
 
-            float sdSquircleBox(float2 p, float2 halfSize, float r, float power) {
-                float cr = clamp(r, 0.0, min(halfSize.x, halfSize.y));
-                float2 inner = max(halfSize - float2(cr), float2(0.0));
-                float2 q = abs(p) - inner;
-                float2 posQ = max(q, float2(0.0));
-                float outside = 0.0;
-                if (posQ.x > 0.0 || posQ.y > 0.0) {
-                    float px = (posQ.x > 0.0) ? pow(posQ.x, power) : 0.0;
-                    float py = (posQ.y > 0.0) ? pow(posQ.y, power) : 0.0;
-                    outside = pow(px + py, 1.0 / power);
-                }
+            // Adreno-safe SDF: blends smoothly from true circle capsule (n=2.0) to Apple squircle (n=4.3)
+            float sdIosIsland(vec2 p, vec2 halfSize, float radius) {
+                float minHalf = max(min(halfSize.x, halfSize.y), 1.0);
+                float r = clamp(radius, 0.5, minHalf);
+                vec2 q = abs(p) - (halfSize - vec2(r));
                 float inside = min(max(q.x, q.y), 0.0);
-                return outside + inside - cr;
+                vec2 posQ = max(q, vec2(0.0));
+
+                float pillRatio = r / minHalf;
+                float pillFactor = smoothstep(0.84, 0.99, pillRatio);
+                float pwr = mix(4.3, 2.0, pillFactor);
+
+                float outer = 0.0;
+                if (posQ.x > 0.0 || posQ.y > 0.0) {
+                    const float eps = 1e-4;
+                    float ax = pow(posQ.x + eps, pwr);
+                    float ay = pow(posQ.y + eps, pwr);
+                    outer = pow(ax + ay, 1.0 / pwr) - eps;
+                }
+                return inside + outer - r;
             }
 
             float sminPoly(float a, float b, float k) {
-                if (k <= 0.001) {
-                    return min(a, b);
-                }
-                float h = max(k - abs(a - b), 0.0) / k;
-                return min(a, b) - h * h * k * 0.25;
+                float safeK = max(k, 0.001);
+                float h = clamp(0.5 + 0.5 * (b - a) / safeK, 0.0, 1.0);
+                return mix(b, a, h) - safeK * h * (1.0 - h);
             }
 
             half4 main(float2 fragCoord) {
-                float2 pMain = fragCoord - uMainRect.xy;
-                float d1 = sdSquircleBox(pMain, uMainRect.zw, uMainRadius, uSquirclePower);
-
-                float d = d1;
-                if (uDropCircle.z > 0.5) {
-                    float d2 = length(fragCoord - uDropCircle.xy) - uDropCircle.z;
-                    d = sminPoly(d1, d2, uSmoothK);
+                if (uAlpha <= 0.002) {
+                    return half4(0.0);
                 }
 
-                float fillMask = smoothstep(0.75, -0.75, d);
-                float rimMask = (1.0 - smoothstep(0.0, 1.1, abs(d))) * uRimAlpha;
+                vec2 bodyCenter = 0.5 * (uBodyRect.xy + uBodyRect.zw);
+                vec2 bodyHalf = max(0.5 * (uBodyRect.zw - uBodyRect.xy), vec2(0.5));
+                float dBody = sdIosIsland(fragCoord - bodyCenter, bodyHalf, uBodyRadius);
 
-                float outA = clamp(max(fillMask, rimMask) * uAlpha, 0.0, 1.0);
-                float rimPremul = clamp(rimMask * uAlpha, 0.0, outA);
-                return half4(rimPremul, rimPremul, rimPremul, outA);
+                float d = dBody;
+                if (uDropActive > 0.004 && uDropCircle.z > 0.5) {
+                    float dDrop = length(fragCoord - uDropCircle.xy) - uDropCircle.z;
+                    if (uSmoothK > 0.25) {
+                        d = sminPoly(dBody, dDrop, uSmoothK);
+                    } else {
+                        d = min(dBody, dDrop);
+                    }
+                }
+
+                // Crisp sub-pixel AA edge
+                float aa = 0.85;
+                float fillCov = clamp(0.5 - d / aa, 0.0, 1.0) * uAlpha;
+                if (fillCov <= 0.001) {
+                    return half4(0.0);
+                }
+
+                // Subtle 1px inner iOS glass rim (slightly brighter on top edge, fading toward bottom)
+                float vNorm = clamp((fragCoord.y - uBodyRect.y) / max(uBodyRect.w - uBodyRect.y, 1.0), 0.0, 1.0);
+                float topBias = mix(0.17, 0.065, vNorm);
+                float innerBand = smoothstep(-(uRimWidth + 0.85), -0.35, d) * (1.0 - smoothstep(-0.35, 0.55, d));
+                float rimLum = clamp(innerBand * topBias * uRimStrength, 0.0, 0.26);
+
+                // Pure AMOLED black body (#000000) + subtle specular rim (premultiplied alpha)
+                float rgb = rimLum * fillCov;
+                return half4(half(rgb), half(rgb), half(rgb), half(fillCov));
             }
         """
     }
 
     private var shader: RuntimeShader? = null
-    private var shaderFailed = false
+    private var shaderReady = false
+    private var shaderInitAttempted = false
 
     private val shaderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val fallbackFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -99,282 +117,195 @@ class IslandMetaballRenderer {
     }
     private val fallbackRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1f
-        color = Color.WHITE
+        color = 0x24FFFFFF
+    }
+    private val fallbackBodyPath = Path()
+    private val fallbackBridgePath = Path()
+    private val drawBounds = RectF()
+
+    val isGpuShaderActive: Boolean
+        get() = shaderReady && shader != null
+
+    private fun ensureShaderInitialized() {
+        if (shaderInitAttempted) return
+        shaderInitAttempted = true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        initShaderApi33()
     }
 
-    private val unionBounds = RectF()
-    private val fallbackPath = Path()
-
-    private fun ensureShader(): RuntimeShader? {
-        if (shaderFailed) return null
-        shader?.let { return it }
-        return runCatching {
-            RuntimeShader(AGSL_SOURCE).also {
-                shader = it
-                shaderPaint.shader = it
-            }
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun initShaderApi33() {
+        runCatching {
+            val rs = RuntimeShader(AGSL_SOURCE)
+            shader = rs
+            shaderPaint.shader = rs
+            shaderReady = true
+            Log.i(TAG, "IslandMetaballShader AGSL RuntimeShader initialized")
         }.onFailure { err ->
-            shaderFailed = true
-            Log.w(TAG, "AGSL RuntimeShader unavailable, falling back to squircle Path", err)
-        }.getOrNull()
+            shader = null
+            shaderReady = false
+            Log.w(TAG, "AGSL RuntimeShader unavailable, using Path fallback: ${err.message}")
+        }
     }
 
     /**
-     * Вычисляет ограничивающий прямоугольник (с запасом под метабол-перешеек и AA)
-     * и рисует корпус + каплю за 1 GPU draw call (0 аллокаций на кадр).
+     * Рисует чёрную AMOLED-капсулу, опциональную вторичную каплю и жидкий метаболл-перешеек.
      */
     fun draw(
         canvas: Canvas,
-        mainRect: RectF,
-        mainRadius: Float,
-        dropCx: Float = 0f,
-        dropCy: Float = 0f,
-        dropRadius: Float = 0f,
-        smoothK: Float = 0f,
-        alpha: Float = 1f,
-        rimAlpha: Float = 0.12f,
-        squirclePower: Float = DEFAULT_SQUIRCLE_POWER
-    ) {
-        val a = alpha.coerceIn(0f, 1f)
-        if (a <= 0.002f) return
-        val w = mainRect.width()
-        val h = mainRect.height()
-        if (w <= 0.5f || h <= 0.5f) return
-
-        val hasDrop = dropRadius > 0.5f && dropCx.isFinite() && dropCy.isFinite()
-        val k = if (hasDrop) smoothK.coerceAtLeast(0f) else 0f
-        val rim = rimAlpha.coerceIn(0f, 1f)
-        val power = squirclePower.coerceIn(2.0f, 8.0f)
-
-        val rtShader = if (canvas.isHardwareAccelerated) ensureShader() else null
-        if (rtShader != null) {
-            val rendered = runCatching {
-                val pad = EDGE_PAD_PX + k * 0.35f
-                var l = mainRect.left
-                var t = mainRect.top
-                var r = mainRect.right
-                var b = mainRect.bottom
-                if (hasDrop) {
-                    l = min(l, dropCx - dropRadius)
-                    t = min(t, dropCy - dropRadius)
-                    r = max(r, dropCx + dropRadius)
-                    b = max(b, dropCy + dropRadius)
-                }
-                unionBounds.set(l - pad, t - pad, r + pad, b + pad)
-
-                rtShader.setFloatUniform(
-                    "uMainRect",
-                    mainRect.centerX(),
-                    mainRect.centerY(),
-                    w * 0.5f,
-                    h * 0.5f
-                )
-                rtShader.setFloatUniform("uMainRadius", mainRadius.coerceAtLeast(0f))
-                rtShader.setFloatUniform(
-                    "uDropCircle",
-                    if (hasDrop) dropCx else -10000f,
-                    if (hasDrop) dropCy else -10000f,
-                    if (hasDrop) dropRadius else 0f
-                )
-                rtShader.setFloatUniform("uSmoothK", k)
-                rtShader.setFloatUniform("uAlpha", a)
-                rtShader.setFloatUniform("uRimAlpha", rim)
-                rtShader.setFloatUniform("uSquirclePower", power)
-
-                canvas.drawRect(unionBounds, shaderPaint)
-            }
-            if (rendered.isSuccess) return
-            shaderFailed = true
-            shader = null
-            shaderPaint.shader = null
-            Log.w(TAG, "AGSL RuntimeShader draw failed, switching to Path fallback", rendered.exceptionOrNull())
-        }
-
-        drawFallback(canvas, mainRect, mainRadius, hasDrop, dropCx, dropCy, dropRadius, a, rim)
-    }
-
-    private fun drawFallback(
-        canvas: Canvas,
-        mainRect: RectF,
-        mainRadius: Float,
-        hasDrop: Boolean,
+        bodyRect: RectF,
+        bodyRadius: Float,
         dropCx: Float,
         dropCy: Float,
         dropRadius: Float,
+        dropActive: Float,
+        smoothK: Float,
         alpha: Float,
-        rimAlpha: Float
+        rimStrength: Float,
+        density: Float
     ) {
-        val fillA = (alpha * 255f).roundToInt().coerceIn(0, 255)
-        fallbackFillPaint.alpha = fillA
-        TapasDeviceProfile.buildIosSquirclePath(
-            fallbackPath,
-            mainRect.left,
-            mainRect.top,
-            mainRect.right,
-            mainRect.bottom,
-            mainRadius
-        )
-        canvas.drawPath(fallbackPath, fallbackFillPaint)
-        if (hasDrop) {
-            canvas.drawCircle(dropCx, dropCy, dropRadius, fallbackFillPaint)
+        if (alpha <= 0.005f || bodyRect.width() <= 0.5f || bodyRect.height() <= 0.5f) return
+
+        ensureShaderInitialized()
+
+        val pad = max(8f, smoothK * 0.45f + 6f)
+        var left = bodyRect.left - pad
+        var top = bodyRect.top - pad
+        var right = bodyRect.right + pad
+        var bottom = bodyRect.bottom + pad
+        if (dropActive > 0.004f && dropRadius > 0.5f) {
+            left = min(left, dropCx - dropRadius - pad)
+            top = min(top, dropCy - dropRadius - pad)
+            right = max(right, dropCx + dropRadius + pad)
+            bottom = max(bottom, dropCy + dropRadius + pad)
         }
-        val rimA = (alpha * rimAlpha * 255f).roundToInt().coerceIn(0, 255)
-        if (rimA > 0) {
-            fallbackRimPaint.alpha = rimA
-            canvas.drawPath(fallbackPath, fallbackRimPaint)
-            if (hasDrop) {
-                canvas.drawCircle(dropCx, dropCy, dropRadius, fallbackRimPaint)
+        drawBounds.set(left, top, right, bottom)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shaderReady && canvas.isHardwareAccelerated) {
+            val rs = shader
+            if (rs != null) {
+                val drawn = drawGpuApi33(
+                    canvas = canvas,
+                    rs = rs,
+                    bodyRect = bodyRect,
+                    bodyRadius = bodyRadius,
+                    dropCx = dropCx,
+                    dropCy = dropCy,
+                    dropRadius = dropRadius,
+                    dropActive = dropActive,
+                    smoothK = smoothK,
+                    alpha = alpha,
+                    rimStrength = rimStrength,
+                    density = density
+                )
+                if (drawn) return
             }
         }
-    }
-}
 
-/**
- * Лёгкий фоновый View для GPU-корпуса острова и капли (предназначен для IslandHostContainer).
- */
-class IslandMetaballBackgroundView(context: Context) : View(context) {
-
-    private val renderer = IslandMetaballRenderer()
-    private val mainRect = RectF()
-    private var mainRadius = 0f
-    private var dropCx = 0f
-    private var dropCy = 0f
-    private var dropRadius = 0f
-    private var smoothK = 0f
-    private var bodyAlpha = 1f
-    private var rimAlpha = 0.12f
-    private var squirclePower = IslandMetaballRenderer.DEFAULT_SQUIRCLE_POWER
-
-    init {
-        isClickable = false
-        isFocusable = false
-        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-    }
-
-    fun updateGeometry(
-        left: Float,
-        top: Float,
-        right: Float,
-        bottom: Float,
-        radius: Float,
-        dropCx: Float = 0f,
-        dropCy: Float = 0f,
-        dropRadius: Float = 0f,
-        smoothK: Float = 0f,
-        alpha: Float = 1f,
-        rimAlpha: Float = 0.12f,
-        squirclePower: Float = IslandMetaballRenderer.DEFAULT_SQUIRCLE_POWER
-    ) {
-        val changed =
-            abs(mainRect.left - left) > 0.05f ||
-                abs(mainRect.top - top) > 0.05f ||
-                abs(mainRect.right - right) > 0.05f ||
-                abs(mainRect.bottom - bottom) > 0.05f ||
-                abs(mainRadius - radius) > 0.05f ||
-                abs(this.dropCx - dropCx) > 0.05f ||
-                abs(this.dropCy - dropCy) > 0.05f ||
-                abs(this.dropRadius - dropRadius) > 0.05f ||
-                abs(this.smoothK - smoothK) > 0.05f ||
-                abs(this.bodyAlpha - alpha) > 0.002f ||
-                abs(this.rimAlpha - rimAlpha) > 0.002f ||
-                abs(this.squirclePower - squirclePower) > 0.01f
-
-        mainRect.set(left, top, right, bottom)
-        mainRadius = radius
-        this.dropCx = dropCx
-        this.dropCy = dropCy
-        this.dropRadius = dropRadius
-        this.smoothK = smoothK
-        this.bodyAlpha = alpha
-        this.rimAlpha = rimAlpha
-        this.squirclePower = squirclePower
-
-        if (changed) invalidate()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        renderer.draw(
+        drawPathFallback(
             canvas = canvas,
-            mainRect = mainRect,
-            mainRadius = mainRadius,
+            bodyRect = bodyRect,
+            bodyRadius = bodyRadius,
             dropCx = dropCx,
             dropCy = dropCy,
             dropRadius = dropRadius,
+            dropActive = dropActive,
             smoothK = smoothK,
-            alpha = bodyAlpha,
-            rimAlpha = rimAlpha,
-            squirclePower = squirclePower
+            alpha = alpha,
+            rimStrength = rimStrength,
+            density = density
         )
     }
-}
 
-/**
- * Drawable-обёртка над IslandMetaballRenderer (0 аллокаций на кадр).
- */
-class IslandMetaballDrawable : Drawable() {
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun drawGpuApi33(
+        canvas: Canvas,
+        rs: RuntimeShader,
+        bodyRect: RectF,
+        bodyRadius: Float,
+        dropCx: Float,
+        dropCy: Float,
+        dropRadius: Float,
+        dropActive: Float,
+        smoothK: Float,
+        alpha: Float,
+        rimStrength: Float,
+        density: Float
+    ): Boolean {
+        return runCatching {
+            rs.setFloatUniform("uBodyRect", bodyRect.left, bodyRect.top, bodyRect.right, bodyRect.bottom)
+            rs.setFloatUniform("uBodyRadius", bodyRadius.coerceAtLeast(0.5f))
+            rs.setFloatUniform("uDropCircle", dropCx, dropCy, dropRadius.coerceAtLeast(0f))
+            rs.setFloatUniform("uDropActive", dropActive.coerceIn(0f, 1f))
+            rs.setFloatUniform("uSmoothK", smoothK.coerceAtLeast(0f))
+            rs.setFloatUniform("uAlpha", alpha.coerceIn(0f, 1f))
+            rs.setFloatUniform("uRimStrength", rimStrength.coerceIn(0f, 1f))
+            rs.setFloatUniform("uRimWidth", (density * 0.48f).coerceIn(1.0f, 2.0f))
+            canvas.drawRect(drawBounds, shaderPaint)
+            true
+        }.onFailure { err ->
+            shaderReady = false
+            shader = null
+            Log.w(TAG, "AGSL RuntimeShader draw failed, switching to Path fallback: ${err.message}")
+        }.getOrDefault(false)
+    }
 
-    private val renderer = IslandMetaballRenderer()
-    private val mainRect = RectF()
-    private var mainRadius = 0f
-    private var dropCx = 0f
-    private var dropCy = 0f
-    private var dropRadius = 0f
-    private var smoothK = 0f
-    private var bodyAlpha = 1f
-    private var rimAlpha = 0.12f
-    private var squirclePower = IslandMetaballRenderer.DEFAULT_SQUIRCLE_POWER
-
-    fun updateGeometry(
-        left: Float,
-        top: Float,
-        right: Float,
-        bottom: Float,
-        radius: Float,
-        dropCx: Float = 0f,
-        dropCy: Float = 0f,
-        dropRadius: Float = 0f,
-        smoothK: Float = 0f,
-        alpha: Float = bodyAlpha,
-        rimAlpha: Float = 0.12f,
-        squirclePower: Float = IslandMetaballRenderer.DEFAULT_SQUIRCLE_POWER
+    private fun drawPathFallback(
+        canvas: Canvas,
+        bodyRect: RectF,
+        bodyRadius: Float,
+        dropCx: Float,
+        dropCy: Float,
+        dropRadius: Float,
+        dropActive: Float,
+        smoothK: Float,
+        alpha: Float,
+        rimStrength: Float,
+        density: Float
     ) {
-        mainRect.set(left, top, right, bottom)
-        mainRadius = radius
-        this.dropCx = dropCx
-        this.dropCy = dropCy
-        this.dropRadius = dropRadius
-        this.smoothK = smoothK
-        this.bodyAlpha = alpha
-        this.rimAlpha = rimAlpha
-        this.squirclePower = squirclePower
-        invalidateSelf()
-    }
+        val aInt = (alpha * 255f).toInt().coerceIn(0, 255)
+        fallbackFillPaint.alpha = aInt
 
-    override fun draw(canvas: Canvas) {
-        renderer.draw(
-            canvas = canvas,
-            mainRect = mainRect,
-            mainRadius = mainRadius,
-            dropCx = dropCx,
-            dropCy = dropCy,
-            dropRadius = dropRadius,
-            smoothK = smoothK,
-            alpha = bodyAlpha,
-            rimAlpha = rimAlpha,
-            squirclePower = squirclePower
+        TapasDeviceProfile.buildIosSquirclePath(
+            out = fallbackBodyPath,
+            left = bodyRect.left,
+            top = bodyRect.top,
+            right = bodyRect.right,
+            bottom = bodyRect.bottom,
+            radius = bodyRadius
         )
-    }
+        canvas.drawPath(fallbackBodyPath, fallbackFillPaint)
 
-    override fun setAlpha(alpha: Int) {
-        bodyAlpha = (alpha.coerceIn(0, 255)) / 255f
-        invalidateSelf()
-    }
+        if (dropActive > 0.004f && dropRadius > 0.5f) {
+            val dropA = (alpha * dropActive * 255f).toInt().coerceIn(0, 255)
+            fallbackFillPaint.alpha = dropA
+            canvas.drawCircle(dropCx, dropCy, dropRadius, fallbackFillPaint)
 
-    override fun setColorFilter(colorFilter: ColorFilter?) {
-        // Не применяется: корпус острова всегда чистый OLED #000000 + hairline rim.
-    }
+            // Простой органичный мост при разделении капель
+            val gap = (dropCx - dropRadius) - bodyRect.right
+            if (smoothK > 1f && gap < bodyRect.height() * 0.65f) {
+                val bridgeHalfH = (dropRadius * 0.62f * (1f - (gap / (bodyRect.height() * 0.7f)).coerceIn(0f, 1f)))
+                    .coerceAtLeast(0f)
+                if (bridgeHalfH > 1f) {
+                    val x1 = bodyRect.right - bodyRadius * 0.45f
+                    val x2 = dropCx
+                    val midX = (bodyRect.right + (dropCx - dropRadius)) * 0.5f
+                    val cy = dropCy
+                    fallbackBridgePath.reset()
+                    fallbackBridgePath.moveTo(x1, cy - dropRadius * 0.78f)
+                    fallbackBridgePath.quadTo(midX, cy - bridgeHalfH * 0.45f, x2, cy - dropRadius * 0.78f)
+                    fallbackBridgePath.lineTo(x2, cy + dropRadius * 0.78f)
+                    fallbackBridgePath.quadTo(midX, cy + bridgeHalfH * 0.45f, x1, cy + dropRadius * 0.78f)
+                    fallbackBridgePath.close()
+                    canvas.drawPath(fallbackBridgePath, fallbackFillPaint)
+                }
+            }
+        }
 
-    @Deprecated("Deprecated in Java")
-    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        if (rimStrength > 0.01f) {
+            fallbackRimPaint.strokeWidth = (density * 0.45f).coerceIn(1f, 1.8f)
+            fallbackRimPaint.alpha = (alpha * rimStrength * 34f).toInt().coerceIn(0, 60)
+            canvas.drawPath(fallbackBodyPath, fallbackRimPaint)
+        }
+    }
 }

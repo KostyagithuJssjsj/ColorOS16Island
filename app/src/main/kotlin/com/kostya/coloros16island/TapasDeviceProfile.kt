@@ -80,6 +80,7 @@ object TapasDeviceProfile {
                 val pathBounds = runCatching {
                     val path = cutout.cutoutPath ?: return@runCatching null
                     val rf = RectF()
+                    @Suppress("DEPRECATION")
                     path.computeBounds(rf, true)
                     if (!rf.isEmpty && rf.top < safeScreenW * 0.20f && rf.height() in 10f..maxCutoutH.toFloat()) rf else null
                 }.getOrNull()

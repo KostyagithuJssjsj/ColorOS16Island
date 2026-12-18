@@ -1,295 +1,296 @@
 package com.kostya.coloros16island.island
 
 import android.content.Context
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.RectF
-import android.os.Handler
-import android.os.Looper
+import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.View
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.kostya.coloros16island.AppleCamlEngine
 import com.kostya.coloros16island.ColorOSAssets
-import com.kostya.coloros16island.FluidConfig
+import com.kostya.coloros16island.FluidAction
 import com.kostya.coloros16island.FluidEvent
 import com.kostya.coloros16island.FluidType
-import com.kostya.coloros16island.TapasDeviceProfile
-import kotlin.math.roundToInt
 
 /**
- * Модульная карточка таймера, секундомера и записи экрана/голоса
- * ([FluidType.TIMER], [FluidType.RECORDING]).
- *  - Живой отсчёт времени (1 раз в секунду, полностью останавливается при SCREEN_OFF / detach).
- *  - Apple CoreAnimation [ColorOSAssets.CA_AUDIO_RECORDING] для записи или кольцевой индикатор
- *    для таймера/секундомера.
- *  - Нативные кнопки Пауза / Стоп / Возобновить в EXPANDED.
+ * Карточка таймера, секундомера и записи (экран / голос).
+ *
+ * - Для голосовой записи использует оригинальный Apple `AudioRecording-D73.ca` (`"breathe"`).
+ * - Для таймера/секундомера — чистый вектор `oneui8_ic_timer` + моноширинные `tnum` цифры.
+ * - Семантический подбор кнопок Pause/Resume и Stop/Cancel (никогда не путает «+1:00» со «Стоп»).
+ * - Кэширование сигнатуры кнопок (не перестраивает View на каждый 1Hz тик).
  */
 class TimerIslandCard(context: Context) : BaseIslandCardView(context) {
 
-    private val handler = Handler(Looper.getMainLooper())
-    private val glyphExpandedPx = dpInt(42f)
-    private val glyphCompactPx = dp(24f)
+    private var caRecording: AppleCamlEngine.CamlInstance? = null
+    private var lastActionSignature: String = ""
 
-    private val glyphHolder = FrameLayout(context).apply {
-        pivotX = 0f
-        pivotY = 0f
+    // Компактные элементы
+    private val compactCaml = CamlIconView(context)
+    private val compactIcon = ImageView(context).apply {
+        scaleType = ImageView.ScaleType.FIT_CENTER
     }
-
-    private val recordingCaml = CamlAssetView(context)
-    private val timerRingView = TimerRingGlyphView(context)
-
-    private val compactTimeView = TextView(context).apply {
-        setTextColor(ColorOSAssets.COLOR_TIMER_ORANGE)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-        typeface = ColorOSAssets.chargeFont
-        maxLines = 1
-        gravity = Gravity.CENTER_VERTICAL or Gravity.END
-    }
-
-    private val titleView = TextView(context).apply {
-        setTextColor(ColorOSAssets.COLOR_TEXT_SECONDARY)
+    private val compactTime = TextView(context).apply {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        typeface = ColorOSAssets.sansBold
+        setTextColor(ColorOSAssets.COLOR_TIMER_ORANGE)
+        fontFeatureSettings = "tnum"
+        maxLines = 1
+        gravity = Gravity.END or Gravity.CENTER_VERTICAL
+    }
+
+    // Раскрытая 86dp капсула (1:1 iOS Timer / Recording capsule)
+    private val expandedRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dpInt(16f), dpInt(10f), dpInt(16f), dpInt(10f))
+    }
+    private val expIconBg = FrameLayout(context)
+    private val expCaml = CamlIconView(context)
+    private val expVectorIcon = ImageView(context).apply {
+        scaleType = ImageView.ScaleType.FIT_CENTER
+    }
+    private val expLabel = TextView(context).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         typeface = ColorOSAssets.sansMedium
+        setTextColor(0xFFB0B0B8.toInt())
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
     }
-
-    private val bigTimeView = TextView(context).apply {
+    private val expTimeBig = TextView(context).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+        typeface = ColorOSAssets.sansBold
         setTextColor(ColorOSAssets.COLOR_TIMER_ORANGE)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
-        typeface = ColorOSAssets.chargeFont
+        fontFeatureSettings = "tnum"
         maxLines = 1
     }
-
-    private val headerColumn = LinearLayout(context).apply {
-        orientation = LinearLayout.VERTICAL
-        addView(titleView)
-        addView(bigTimeView)
-    }
-
     private val actionsRow = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-    }
-
-    private var lastBodyW = 0f
-    private var lastBodyH = 0f
-    private var tickerActive = false
-
-    private val clockTicker = object : Runnable {
-        override fun run() {
-            if (!tickerActive || !screenInteractive || !isAttachedToWindow) return
-            updateClockText()
-            handler.postDelayed(this, 1000L)
-        }
+        gravity = Gravity.CENTER_VERTICAL or Gravity.END
     }
 
     init {
-        glyphHolder.addView(recordingCaml, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        glyphHolder.addView(timerRingView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        addView(glyphHolder, LayoutParams(glyphExpandedPx, glyphExpandedPx, Gravity.TOP or Gravity.START))
-        addView(compactTimeView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
-        addView(headerColumn, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
-        addView(actionsRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
-        setExpandProgress(0f)
+        val iconPx = dpInt(22f)
+        addView(compactCaml, LayoutParams(iconPx, iconPx, Gravity.TOP or Gravity.START))
+        addView(compactIcon, LayoutParams(dpInt(19f), dpInt(19f), Gravity.TOP or Gravity.START))
+        addView(compactTime, LayoutParams(dpInt(76f), dpInt(24f), Gravity.TOP or Gravity.START))
+
+        expIconBg.addView(expCaml, LayoutParams(dpInt(32f), dpInt(32f), Gravity.CENTER))
+        expIconBg.addView(expVectorIcon, LayoutParams(dpInt(24f), dpInt(24f), Gravity.CENTER))
+        expandedRow.addView(expIconBg, LinearLayout.LayoutParams(dpInt(44f), dpInt(44f)))
+
+        val textCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(expLabel, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            addView(expTimeBig, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        }
+        expandedRow.addView(
+            textCol,
+            LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dpInt(12f)
+                marginEnd = dpInt(10f)
+            }
+        )
+        expandedRow.addView(actionsRow, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        addView(expandedRow, LayoutParams(LayoutParams.MATCH_PARENT, dpInt(86f), Gravity.TOP or Gravity.START))
     }
 
-    override fun bind(event: FluidEvent) {
-        currentEvent = event
-        applyEventData(event)
-    }
+    override fun bind(event: FluidEvent, isUpdateInPlace: Boolean) {
+        boundEvent = event
 
-    override fun updateInPlace(event: FluidEvent) {
-        currentEvent = event
-        applyEventData(event)
-    }
-
-    private fun applyEventData(event: FluidEvent) {
-        val isRec = event.type == FluidType.RECORDING
         val accent = when {
-            isRec -> ColorOSAssets.COLOR_RECORD_RED
+            event.type == FluidType.RECORDING -> ColorOSAssets.COLOR_RECORD_RED
             event.isStopwatch -> ColorOSAssets.COLOR_STOPWATCH_CYAN
             else -> ColorOSAssets.COLOR_TIMER_ORANGE
         }
-        compactTimeView.setTextColor(accent)
-        bigTimeView.setTextColor(accent)
-        titleView.text = event.title.ifBlank {
-            when {
-                isRec -> if (event.isVoiceRecording) "Диктофон" else "Запись экрана"
-                event.isStopwatch -> "Секундомер"
-                else -> "Таймер"
+        compactTime.setTextColor(accent)
+        expTimeBig.setTextColor(accent)
+
+        expIconBg.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor((accent and 0x00FFFFFF) or 0x2E000000)
+        }
+
+        val useVoiceCaml = event.type == FluidType.RECORDING && event.isVoiceRecording
+        if (useVoiceCaml) {
+            val inst = caRecording ?: ColorOSAssets.createCamlInstance(ColorOSAssets.CA_AUDIO_RECORDING, context)?.also {
+                it.setState("breathe", animated = true)
+                caRecording = it
             }
-        }
-
-        if (isRec) {
-            recordingCaml.visibility = View.VISIBLE
-            timerRingView.visibility = View.GONE
-            recordingCaml.loadPackage(ColorOSAssets.CA_AUDIO_RECORDING, animated = true)
-        } else {
-            recordingCaml.visibility = View.GONE
-            timerRingView.visibility = View.VISIBLE
-            timerRingView.setAccent(accent)
-        }
-
-        populateActionButtons(actionsRow, event, maxButtons = 2)
-        updateClockText()
-        syncTicker()
-    }
-
-    private fun updateClockText() {
-        val ev = currentEvent ?: return
-        val text = if (ev.chronometerEnabled && ev.chronometerBaseEpochMs > 0L) {
-            val now = System.currentTimeMillis()
-            val delta = if (ev.chronometerCountDown) {
-                (ev.chronometerBaseEpochMs - now).coerceAtLeast(0L)
+            if (inst != null) {
+                compactCaml.setInstance(inst)
+                expCaml.setInstance(inst)
+                compactCaml.visibility = VISIBLE
+                expCaml.visibility = VISIBLE
+                compactIcon.visibility = GONE
+                expVectorIcon.visibility = GONE
             } else {
-                (now - ev.chronometerBaseEpochMs).coerceAtLeast(0L)
+                setupFallbackIcon(event, accent)
             }
-            formatDurationMs(delta)
         } else {
-            ev.badge.ifBlank { ev.subtitle.ifBlank { "0:00" } }
+            setupFallbackIcon(event, accent)
         }
-        compactTimeView.text = text
-        bigTimeView.text = text
+
+        expLabel.text = when {
+            event.title.isNotBlank() -> event.title
+            event.type == FluidType.RECORDING -> if (event.isVoiceRecording) "Диктофон" else "Запись экрана"
+            event.isStopwatch -> "Секундомер"
+            else -> "Таймер"
+        }
+        updateTimeDisplay(event)
+
+        val selected = selectTimerActions(event)
+        val sig = buildActionSignature(selected)
+        if (sig != lastActionSignature || !isUpdateInPlace) {
+            lastActionSignature = sig
+            rebuildActionButtons(selected, event)
+        }
     }
 
-    private fun syncTicker() {
-        val ev = currentEvent
-        val want = screenInteractive && isAttachedToWindow &&
-            ev != null && ev.chronometerEnabled && !ev.isPaused && ev.chronometerBaseEpochMs > 0L
-        if (want && !tickerActive) {
-            tickerActive = true
-            handler.removeCallbacks(clockTicker)
-            handler.postDelayed(clockTicker, 1000L)
-        } else if (!want && tickerActive) {
-            tickerActive = false
-            handler.removeCallbacks(clockTicker)
+    private fun setupFallbackIcon(event: FluidEvent, accent: Int) {
+        compactCaml.visibility = GONE
+        expCaml.visibility = GONE
+        compactIcon.visibility = VISIBLE
+        expVectorIcon.visibility = VISIBLE
+
+        val resName = if (event.type == FluidType.RECORDING) "oneui8_ic_smart_capture" else "oneui8_ic_timer"
+        val loaded = ColorOSAssets.getOneUi8Icon(resName, context, "timer_card_$resName")
+        val d1 = loaded?.constantState?.newDrawable(resources)?.mutate()?.also { it.setTint(accent) } ?: event.icon
+        val d2 = loaded?.constantState?.newDrawable(resources)?.mutate()?.also { it.setTint(accent) } ?: event.icon
+        compactIcon.setImageDrawable(d1)
+        expVectorIcon.setImageDrawable(d2)
+    }
+
+    private fun selectTimerActions(ev: FluidEvent): List<FluidAction> {
+        if (ev.actions.isEmpty()) return emptyList()
+        val pauseResume = ev.actions.firstOrNull { a ->
+            val l = a.label.lowercase()
+            l.contains("пауз") || l.contains("pause") || l.contains("продолж") || l.contains("resume") || l.contains("старт")
+        }
+        val stopCancel = ev.actions.firstOrNull { a ->
+            val l = a.label.lowercase()
+            a.style == 2 || l.contains("стоп") || l.contains("stop") || l.contains("отмен") || l.contains("cancel") ||
+                l.contains("удалить") || l.contains("delete") || l.contains("сброс") || l.contains("reset") ||
+                l.contains("заверш") || l.contains("finish")
+        }
+        val out = ArrayList<FluidAction>(2)
+        if (pauseResume != null) out.add(pauseResume)
+        if (stopCancel != null && stopCancel !== pauseResume) out.add(stopCancel)
+        if (out.isEmpty()) {
+            out.addAll(ev.actions.take(2))
+        }
+        return out
+    }
+
+    private fun rebuildActionButtons(actions: List<FluidAction>, ev: FluidEvent) {
+        actionsRow.removeAllViews()
+        actions.forEachIndexed { idx, action ->
+            val l = action.label.lowercase()
+            val isPause = l.contains("пауз") || l.contains("pause")
+            val isResume = l.contains("продолж") || l.contains("resume") || l.contains("старт")
+            val isStop = action.style == 2 || l.contains("стоп") || l.contains("stop") ||
+                l.contains("отмен") || l.contains("cancel") || l.contains("заверш")
+
+            val iconName = when {
+                isPause -> "oneui8_ic_media_pause"
+                isResume -> "oneui8_ic_media_play"
+                else -> null
+            }
+            val iconDrawable = iconName?.let { ColorOSAssets.getOneUi8Icon(it, context, "timer_btn_$it") }
+            val glyph = when {
+                isStop -> "✕"
+                isPause -> "Ⅱ"
+                isResume -> "▶"
+                else -> action.label.take(3)
+            }
+            val styledAction = if (isStop && action.style == 0) {
+                action.copy(style = 2)
+            } else if ((isPause || isResume) && action.style == 0) {
+                action.copy(style = 3)
+            } else {
+                action
+            }
+            val btn = createIosCircleActionButton(
+                action = styledAction,
+                ev = ev,
+                sizeDp = 42f,
+                iconDrawable = iconDrawable,
+                fallbackGlyph = glyph
+            )
+            if (idx > 0) {
+                (btn.layoutParams as? LinearLayout.LayoutParams)?.marginStart = dpInt(10f)
+            }
+            actionsRow.addView(btn)
         }
     }
 
-    override fun onScreenInteractive(interactive: Boolean) {
-        super.onScreenInteractive(interactive)
-        recordingCaml.setScreenInteractive(interactive)
-        syncTicker()
+    private fun updateTimeDisplay(ev: FluidEvent) {
+        val text = when {
+            ev.isPaused && ev.badge.isNotBlank() -> ev.badge
+            ev.chronometerEnabled -> formatChronometer(ev).ifBlank { ev.badge.ifBlank { "0:00" } }
+            ev.badge.isNotBlank() -> ev.badge
+            else -> "0:00"
+        }
+        compactTime.text = text
+        expTimeBig.text = text
     }
 
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        syncTicker()
+    override fun onClockTick() {
+        val ev = boundEvent ?: return
+        if (ev.chronometerEnabled && !ev.isPaused) {
+            updateTimeDisplay(ev)
+        }
     }
 
-    override fun onDetachedFromWindow() {
-        super.onDetachedFromWindow()
-        tickerActive = false
-        handler.removeCallbacks(clockTicker)
+    override fun onMorphFrame(
+        curW: Float,
+        curH: Float,
+        expandProgress: Float,
+        cameraClearanceHalfW: Float
+    ) {
+        lastCurW = curW
+        lastCurH = curH
+        lastExpandProgress = expandProgress
+        lastCamClearHalfW = cameraClearanceHalfW
+
+        val p = expandProgress.coerceIn(0f, 1f)
+        val bLeft = bodyLeftLocal(curW)
+        val bRight = bLeft + curW
+        val compactAlpha = (1f - p * 2.4f).coerceIn(0f, 1f)
+
+        val camlW = compactCaml.layoutParams.width.toFloat()
+        val padCaml = maxOf(dp(10f), (curH - camlW) * 0.5f)
+        compactCaml.translationX = bLeft + padCaml
+        compactCaml.translationY = (curH - camlW) * 0.5f
+        compactCaml.alpha = compactAlpha
+
+        val icoW = compactIcon.layoutParams.width.toFloat()
+        val padIco = maxOf(dp(11f), (curH - icoW) * 0.5f)
+        compactIcon.translationX = bLeft + padIco
+        compactIcon.translationY = (curH - icoW) * 0.5f
+        compactIcon.alpha = compactAlpha
+
+        val timeW = compactTime.layoutParams.width.toFloat()
+        val timeH = compactTime.layoutParams.height.toFloat()
+        compactTime.translationX = bRight - dp(12f) - timeW
+        compactTime.translationY = (curH - timeH) * 0.5f
+        compactTime.alpha = compactAlpha
+        setViewVisible(compactTime, compactAlpha > 0.02f)
+
+        val expAlpha = ((p - 0.30f) / 0.55f).coerceIn(0f, 1f)
+        expandedRow.alpha = expAlpha
+        expandedRow.translationY = (1f - expAlpha) * dp(6f)
+        setViewVisible(expandedRow, expAlpha > 0.02f)
     }
 
-    override fun onContainerGeometryChanged(bodyWidthPx: Float, bodyHeightPx: Float, expandProgress: Float) {
-        lastBodyW = bodyWidthPx
-        lastBodyH = bodyHeightPx
-        setExpandProgress(expandProgress)
-    }
-
-    override fun setExpandProgress(progress: Float) {
-        val p = progress.coerceIn(0f, 1f)
-        currentExpandProgress = p
-        val w = if (lastBodyW > 1f) lastBodyW else width.toFloat()
-        val h = if (lastBodyH > 1f) lastBodyH else height.toFloat()
-        if (w <= 1f || h <= 1f) return
-
-        val compactScale = (glyphCompactPx / glyphExpandedPx.toFloat()).coerceIn(0.25f, 1f)
-        val scale = lerp(compactScale, 1f, p)
-        val expX = dp(18f)
-        val expY = dp(18f)
-
-        glyphHolder.scaleX = scale
-        glyphHolder.scaleY = scale
-        glyphHolder.translationX = lerp(dp(10f), expX, p)
-        glyphHolder.translationY = lerp((h - glyphCompactPx) * 0.5f, expY, p)
-
-        val compactAlpha = 1f - smoothAlpha(p, 0.05f, 0.40f)
-        compactTimeView.alpha = compactAlpha
-        compactTimeView.visibility = if (compactAlpha > 0.02f) View.VISIBLE else View.INVISIBLE
-        val tw = compactTimeView.measuredWidth.takeIf { it > 0 } ?: dpInt(52f)
-        val th = compactTimeView.measuredHeight.takeIf { it > 0 } ?: dpInt(18f)
-        compactTimeView.translationX = (w - tw - dp(12f)).coerceAtLeast(dp(12f))
-        compactTimeView.translationY = (h - th) * 0.5f
-
-        val expAlpha = smoothAlpha(p, 0.35f, 0.90f)
-        val textLeft = (expX + glyphExpandedPx + dp(14f)).roundToInt()
-        val textW = (w.roundToInt() - textLeft - dpInt(18f)).coerceAtLeast(0)
-        val hLp = headerColumn.layoutParams as LayoutParams
-        if (hLp.width != textW) {
-            hLp.width = textW
-            headerColumn.layoutParams = hLp
-        }
-        headerColumn.translationX = textLeft.toFloat()
-        headerColumn.translationY = expY - dp(2f) + (1f - p) * dp(6f)
-        headerColumn.alpha = expAlpha
-        headerColumn.visibility = if (expAlpha > 0.02f) View.VISIBLE else View.INVISIBLE
-
-        val padX = dpInt(18f)
-        val actW = (w.roundToInt() - padX * 2).coerceAtLeast(0)
-        val aLp = actionsRow.layoutParams as LayoutParams
-        if (aLp.width != actW) {
-            aLp.width = actW
-            actionsRow.layoutParams = aLp
-        }
-        actionsRow.translationX = padX.toFloat()
-        actionsRow.translationY = expY + glyphExpandedPx + dp(16f) + (1f - p) * dp(8f)
-        actionsRow.alpha = expAlpha
-        actionsRow.visibility = if (expAlpha > 0.02f && actionsRow.childCount > 0) View.VISIBLE else View.INVISIBLE
-    }
-
-    override fun targetCompactWidthPx(portraitRefW: Int, cfg: FluidConfig): Float =
-        pt(TapasDeviceProfile.IOS_COMPACT_WIDTH_PT, portraitRefW)
-
-    override fun targetExpandedHeightPx(portraitRefW: Int, cfg: FluidConfig): Float {
-        val hasActions = currentEvent?.actions?.isNotEmpty() == true
-        return if (hasActions) dp(134f) else dp(86f)
-    }
-
-    private class TimerRingGlyphView(context: Context) : View(context) {
-        private val density = resources.displayMetrics.density.coerceAtLeast(1f)
-        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 3f * density
-            color = 0x33FFFFFF
-        }
-        private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeWidth = 3f * density
-            color = ColorOSAssets.COLOR_TIMER_ORANGE
-        }
-        private val handPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeWidth = 2.2f * density
-            color = Color.WHITE
-        }
-        private val rect = RectF()
-
-        fun setAccent(color: Int) {
-            arcPaint.color = color
-            invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            val pad = 3.5f * density
-            rect.set(pad, pad, width - pad, height - pad)
-            canvas.drawOval(rect, trackPaint)
-            canvas.drawArc(rect, -90f, 250f, false, arcPaint)
-            val cx = width * 0.5f
-            val cy = height * 0.5f
-            val r = (width * 0.5f - pad * 1.9f).coerceAtLeast(2f)
-            canvas.drawLine(cx, cy, cx, cy - r * 0.72f, handPaint)
-            canvas.drawLine(cx, cy, cx + r * 0.52f, cy + r * 0.25f, handPaint)
-        }
+    override fun setScreenOn(on: Boolean) {
+        super.setScreenOn(on)
+        compactCaml.setScreenOn(on)
+        expCaml.setScreenOn(on)
     }
 }

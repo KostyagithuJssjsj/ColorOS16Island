@@ -45,11 +45,7 @@ import android.service.notification.StatusBarNotification
 import android.telephony.TelephonyManager
 import android.util.Log
 import android.view.KeyEvent
-import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
-import android.widget.FrameLayout
-import com.kostya.coloros16island.island.IslandHostContainer
 import android.view.ViewTreeObserver
 import android.view.animation.DecelerateInterpolator
 import io.github.libxposed.api.XposedModule
@@ -90,14 +86,10 @@ class ColorOSIslandModule : XposedModule() {
     private var sysCtx: Context? = null
     private var windowMgr: FluidWindowManager? = null
     private var controlCenterMgr: ControlCenterWindowManager? = null
-    private var islandHostContainer: IslandHostContainer? = null
-    private var islandHostRootRef: WeakReference<ViewGroup>? = null
-    private var islandHostIsPrimaryShade: Boolean = false
-    @Volatile private var systemUiMediaKey: String? = null
-    @Volatile private var systemUiCallKey: String? = null
-    @Volatile private var systemUiPrivacyActive: Boolean = false
-    @Volatile private var flashlightControllerRef: WeakReference<Any>? = null
     @Volatile private var activityStarter: Any? = null
+    @Volatile private var flashlightControllerRef: WeakReference<Any>? = null
+    @Volatile private var systemUiCallKey: String? = null
+    @Volatile private var lastNativePrivacyMs: Long = 0L
 
     private val takenNotifKeys = LinkedHashMap<String, Long>(256, 0.75f, true)
     private val recentNotifs = HashMap<String, Long>()
@@ -253,7 +245,7 @@ class ColorOSIslandModule : XposedModule() {
 
         spectrumEngine = runCatching {
             AudioSpectrumEngine(app) { bands, energy, beat, spark ->
-                mgr.view.updateAudioSpectrum(bands, energy, beat, spark)
+                mgr.updateAudioSpectrum(bands, energy, beat, spark)
             }
         }.getOrNull()
 
@@ -287,10 +279,10 @@ class ColorOSIslandModule : XposedModule() {
             else dispatchGlobalMediaKey(app, KeyEvent.KEYCODE_MEDIA_NEXT)
         }
 
-        mgr.view.onMediaPlayPause = playPauseAction
-        mgr.view.onMediaPrev = prevAction
-        mgr.view.onMediaNext = nextAction
-        mgr.view.onMediaSeek = { posMs ->
+        mgr.onMediaPlayPause = playPauseAction
+        mgr.onMediaPrev = prevAction
+        mgr.onMediaNext = nextAction
+        mgr.onMediaSeek = { posMs ->
             runCatching { activeMediaController?.transportControls?.seekTo(posMs) }
             currentMediaEvent?.let { ev ->
                 val updated = ev.copy(positionMs = posMs)
@@ -320,9 +312,8 @@ class ColorOSIslandModule : XposedModule() {
             .onFailure { Log.w(TAG, "installStatusBarHiderHooks failed: ${it.message}") }
         runCatching { installShadeExpansionHooks(loader) }
             .onFailure { Log.w(TAG, "installShadeExpansionHooks failed: ${it.message}") }
-        mgr.scheduleFallbackAttach(2000L)
-        runCatching { installSystemUiMediaDataManagerHook(loader) }
-            .onFailure { Log.w(TAG, "installSystemUiMediaDataManagerHook failed: ${it.message}") }
+        runCatching { installMediaDataManagerWakeupHook(loader) }
+            .onFailure { Log.w(TAG, "installMediaDataManagerWakeupHook failed: ${it.message}") }
         runCatching { installOngoingCallControllerHook(loader) }
             .onFailure { Log.w(TAG, "installOngoingCallControllerHook failed: ${it.message}") }
         runCatching { installPrivacyItemControllerHook(loader) }
@@ -1155,6 +1146,8 @@ class ColorOSIslandModule : XposedModule() {
         val countDown = extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN, false)
         val badgeText = shortCrit.ifBlank { if (curVal > 0) "$pct%" else "" }
 
+        @Suppress("DEPRECATION")
+        val customRv = n.contentView
         markNotifTaken(sbn.key)
         windowMgr?.upsertLive(
             FluidEvent(
@@ -1176,7 +1169,8 @@ class ColorOSIslandModule : XposedModule() {
                 progressMax = maxVal,
                 progressSegments = segments,
                 progressPoints = points,
-                actions = extractActions(n, maxCount = 2)
+                actions = extractActions(n, maxCount = 2),
+                customContentView = customRv
             )
         )
     }
@@ -1854,10 +1848,7 @@ class ColorOSIslandModule : XposedModule() {
                         hook(m).intercept { chain ->
                             val res = chain.proceed()
                             val root = chain.thisObject as? View
-                            if (root != null) main.post {
-                                scanAndRegisterShadeHeaders(root)
-                                attachIslandHostToRoot(root, isPrimaryShade = true)
-                            }
+                            if (root != null) main.post { scanAndRegisterShadeHeaders(root) }
                             res
                         }
                         hooked++
@@ -1872,23 +1863,6 @@ class ColorOSIslandModule : XposedModule() {
             "com.android.systemui.statusbar.window.StatusBarWindowView",
             isFallback = true
         )
-        runCatching {
-            val sbWinCls = loader.loadClass("com.android.systemui.statusbar.window.StatusBarWindowView")
-            for (m in sbWinCls.declaredMethods) {
-                if (m.parameterTypes.isEmpty() && (m.name == "onFinishInflate" || m.name == "onAttachedToWindow")) {
-                    runCatching {
-                        m.isAccessible = true
-                        hook(m).intercept { chain ->
-                            val res = chain.proceed()
-                            val root = chain.thisObject as? View
-                            if (root != null) main.post { attachIslandHostToRoot(root, isPrimaryShade = false) }
-                            res
-                        }
-                        hooked++
-                    }
-                }
-            }
-        }
 
         // Дополнительный захват PhoneStatusBarView через CollapsedStatusBarFragment#onViewCreated
         val fragCls = runCatching {
@@ -1913,156 +1887,6 @@ class ColorOSIslandModule : XposedModule() {
             }
         }
         Log.i(TAG, "StatusBar & ShadeHeader hider hooks attached: $hooked")
-    }
-
-    /**
-     * Встраивает [IslandHostContainer] прямо в дерево SystemUI (NotificationShadeWindowView
-     * или StatusBarWindowView) с Z выше PhoneStatusBarView, но ниже QS / Volume / Power Menu.
-     */
-    private fun attachIslandHostToRoot(rootView: View, isPrimaryShade: Boolean) {
-        runCatching {
-            val root = rootView as? ViewGroup ?: return
-            val mgr = windowMgr ?: return
-            if (!isPrimaryShade && islandHostIsPrimaryShade && islandHostRootRef?.get()?.isAttachedToWindow == true) {
-                return
-            }
-            if (islandHostRootRef?.get() === root && islandHostContainer?.parent === root) {
-                return
-            }
-
-            val ctx = sysCtx ?: root.context
-            val host = islandHostContainer ?: IslandHostContainer(ctx).also { islandHostContainer = it }
-            (host.parent as? ViewGroup)?.removeView(host)
-
-            root.clipChildren = false
-            root.clipToPadding = false
-
-            val lp: ViewGroup.LayoutParams = if (root is FrameLayout) {
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.TOP
-                )
-            } else {
-                ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                )
-            }
-
-            // Подбираем индекс вставки: выше статус-бара, но ниже шторки/QS-оверлеев
-            var insertIdx = -1
-            var statusBarIdx = -1
-            var shadeOverlayIdx = -1
-            for (i in 0 until root.childCount) {
-                val child = root.getChildAt(i) ?: continue
-                val clsName = child.javaClass.name
-                val idName = runCatching {
-                    if (child.id != View.NO_ID) root.resources.getResourceEntryName(child.id) else ""
-                }.getOrDefault("")
-                if (clsName.contains("StatusBar") || idName.contains("status_bar")) {
-                    statusBarIdx = i
-                }
-                if (shadeOverlayIdx < 0 && (
-                        clsName.contains("QuickSettings") ||
-                        clsName.contains("NotificationPanel") ||
-                        clsName.contains("Shade") && !clsName.contains("StatusBar") ||
-                        idName.contains("notification_panel") ||
-                        idName.contains("qs_frame")
-                    )
-                ) {
-                    shadeOverlayIdx = i
-                }
-            }
-            if (statusBarIdx >= 0) {
-                insertIdx = (statusBarIdx + 1).coerceAtMost(root.childCount)
-                if (shadeOverlayIdx in (statusBarIdx + 1) until insertIdx) {
-                    insertIdx = shadeOverlayIdx
-                }
-            }
-
-            val density = ctx.resources.displayMetrics.density.coerceAtLeast(1f)
-            host.translationZ = 4f * density
-
-            if (insertIdx in 0..root.childCount) {
-                root.addView(host, insertIdx, lp)
-            } else {
-                root.addView(host, lp)
-            }
-
-            islandHostRootRef = WeakReference(root)
-            if (isPrimaryShade) islandHostIsPrimaryShade = true
-            mgr.attachToHostContainer(host)
-            Log.i(TAG, "IslandHostContainer embedded into ${root.javaClass.simpleName} (primary=$isPrimaryShade, idx=$insertIdx)")
-        }.onFailure { err ->
-            Log.w(TAG, "attachIslandHostToRoot failed: ${err.message}")
-        }
-    }
-
-    /**
-     * Синхронизация видимости острова со шторкой уведомлений / Quick Settings
-     * через ShadeExpansionStateManager и NotificationPanelViewController.
-     */
-    private fun installShadeExpansionHooks(loader: ClassLoader) {
-        var hooked = 0
-        val mgrClasses = listOf(
-            "com.android.systemui.shade.ShadeExpansionStateManager",
-            "com.android.systemui.statusbar.phone.panelstate.PanelExpansionStateManager"
-        )
-        for (clsName in mgrClasses) {
-            val cls = runCatching { loader.loadClass(clsName) }.getOrNull() ?: continue
-            for (m in cls.declaredMethods) {
-                if (m.name != "onPanelExpansionChanged" && m.name != "updateState") continue
-                val pTypes = m.parameterTypes
-                val floatIdx = pTypes.indexOfFirst { it == Float::class.javaPrimitiveType || it == Float::class.java }
-                if (floatIdx < 0) continue
-                runCatching {
-                    m.isAccessible = true
-                    hook(m).intercept { chain ->
-                        val res = chain.proceed()
-                        val frac = (chain.args.getOrNull(floatIdx) as? Number)?.toFloat()
-                        if (frac != null && frac.isFinite()) {
-                            windowMgr?.setShadeExpansion(frac)
-                        }
-                        res
-                    }
-                    hooked++
-                }
-            }
-        }
-
-        val npvcClasses = listOf(
-            "com.android.systemui.shade.NotificationPanelViewController",
-            "com.android.systemui.statusbar.phone.NotificationPanelViewController"
-        )
-        for (clsName in npvcClasses) {
-            val cls = runCatching { loader.loadClass(clsName) }.getOrNull() ?: continue
-            for (m in cls.declaredMethods) {
-                if (m.name != "setQsExpansion" && m.name != "onPanelExpansionChanged" && m.name != "setExpandedFraction") continue
-                val pTypes = m.parameterTypes
-                val floatIdx = pTypes.indexOfFirst { it == Float::class.javaPrimitiveType || it == Float::class.java }
-                if (floatIdx < 0) continue
-                runCatching {
-                    m.isAccessible = true
-                    hook(m).intercept { chain ->
-                        val res = chain.proceed()
-                        val raw = (chain.args.getOrNull(floatIdx) as? Number)?.toFloat()
-                        if (raw != null && raw.isFinite()) {
-                            val frac = if (m.name == "setQsExpansion" && raw > 1f) {
-                                // setQsExpansion может передавать высоту в пикселях — нормализуем безопасно
-                                (raw / 600f).coerceIn(0f, 1f)
-                            } else {
-                                raw.coerceIn(0f, 1f)
-                            }
-                            windowMgr?.setShadeExpansion(frac)
-                        }
-                        res
-                    }
-                    hooked++
-                }
-            }
-        }
-        Log.i(TAG, "Shade expansion sync hooks attached: $hooked")
     }
 
     private fun extractControllerView(controller: Any): View? {
@@ -2496,12 +2320,13 @@ class ColorOSIslandModule : XposedModule() {
     }
 
     private fun publishPrivacyState() {
-        if (systemUiPrivacyActive) return
+        // Не перебиваем свежие нативные события PrivacyItemController, но сохраняем живой фолбэк
+        if (SystemClock.elapsedRealtime() - lastNativePrivacyMs < 3000L) return
         val camActive = activeCameraIds.any { id -> !(torchEnabledNow && id == torchCameraId) }
         windowMgr?.setPrivacyIndicators(camActive, privacyMicActive)
     }
 
-    // ── 5в. Нативные контроллеры SystemUI (Этап 4: MediaDataManager, OngoingCall, PrivacyItem, Flashlight) ──
+    // ── 5в. Безопасные нативные хуки контроллеров SystemUI ──
 
     private fun readReflectField(obj: Any, vararg names: String): Any? {
         for (name in names) {
@@ -2531,7 +2356,38 @@ class ColorOSIslandModule : XposedModule() {
         return null
     }
 
-    private fun installSystemUiMediaDataManagerHook(loader: ClassLoader) {
+    private fun installShadeExpansionHooks(loader: ClassLoader) {
+        var hooked = 0
+        val mgrClasses = listOf(
+            "com.android.systemui.shade.ShadeExpansionStateManager",
+            "com.android.systemui.statusbar.phone.panelstate.PanelExpansionStateManager"
+        )
+        for (clsName in mgrClasses) {
+            val cls = runCatching { loader.loadClass(clsName) }.getOrNull() ?: continue
+            for (m in cls.declaredMethods) {
+                if (m.name != "onPanelExpansionChanged" && m.name != "updateState") continue
+                val floatIdx = m.parameterTypes.indexOfFirst {
+                    it == Float::class.javaPrimitiveType || it == Float::class.java
+                }
+                if (floatIdx < 0) continue
+                runCatching {
+                    m.isAccessible = true
+                    hook(m).intercept { chain ->
+                        val res = chain.proceed()
+                        val frac = (chain.args.getOrNull(floatIdx) as? Number)?.toFloat()
+                        if (frac != null && frac.isFinite() && frac in 0f..1.05f) {
+                            windowMgr?.setShadeExpansion(frac.coerceIn(0f, 1f))
+                        }
+                        res
+                    }
+                    hooked++
+                }
+            }
+        }
+        Log.i(TAG, "Shade expansion sync hooks attached: $hooked")
+    }
+
+    private fun installMediaDataManagerWakeupHook(loader: ClassLoader) {
         var hooked = 0
         val classes = listOf(
             "com.android.systemui.media.controls.domain.pipeline.MediaDataManager",
@@ -2541,33 +2397,15 @@ class ColorOSIslandModule : XposedModule() {
         for (clsName in classes) {
             val cls = runCatching { loader.loadClass(clsName) }.getOrNull() ?: continue
             for (m in cls.declaredMethods) {
-                if (m.name == "onMediaDataLoaded" || m.name == "notifyMediaDataLoaded") {
+                if (m.name == "onMediaDataLoaded" || m.name == "notifyMediaDataLoaded" ||
+                    m.name == "onMediaDataRemoved" || m.name == "notifyMediaDataRemoved"
+                ) {
                     runCatching {
                         m.isAccessible = true
                         hook(m).intercept { chain ->
                             val res = chain.proceed()
-                            runCatching { handleNativeMediaDataLoaded(chain.args) }
-                            res
-                        }
-                        hooked++
-                    }
-                } else if (m.name == "onMediaDataRemoved" || m.name == "notifyMediaDataRemoved") {
-                    runCatching {
-                        m.isAccessible = true
-                        hook(m).intercept { chain ->
-                            val res = chain.proceed()
-                            val removedKey = chain.args.firstOrNull { it is String } as? String
-                            if (removedKey != null && removedKey == systemUiMediaKey) {
-                                systemUiMediaKey = null
-                                main.post {
-                                    if (activeMediaController == null) {
-                                        currentMediaEvent = null
-                                        windowMgr?.updateMedia(null)
-                                        controlCenterMgr?.notifyMediaUpdated()
-                                        syncAudioSpectrumState()
-                                    }
-                                }
-                            }
+                            // Мгновенно пробуждаем MediaSessionManager как единый источник истины
+                            main.post { refreshActiveMediaSessions() }
                             res
                         }
                         hooked++
@@ -2575,69 +2413,7 @@ class ColorOSIslandModule : XposedModule() {
                 }
             }
         }
-        Log.i(TAG, "SystemUI MediaDataManager hooks attached: $hooked")
-    }
-
-    private fun handleNativeMediaDataLoaded(args: List<Any?>) {
-        val cfg = FluidConfig.current
-        if (!cfg.enabled || !cfg.showMedia) return
-        val key = args.firstOrNull { it is String } as? String
-        val dataObj = args.firstOrNull { arg ->
-            arg != null && arg.javaClass.name.contains("MediaData")
-        } ?: return
-
-        val active = (readReflectField(dataObj, "active") as? Boolean) ?: true
-        if (!active) return
-
-        val song = (readReflectField(dataObj, "song") as? CharSequence)?.toString()?.trim().orEmpty()
-        val artist = (readReflectField(dataObj, "artist") as? CharSequence)?.toString()?.trim().orEmpty()
-        val pkg = (readReflectField(dataObj, "packageName") as? String)?.trim()
-        val playing = (readReflectField(dataObj, "isPlaying") as? Boolean)
-            ?: (currentMediaEvent?.isPlaying == true)
-        val clickIntent = readReflectField(dataObj, "clickIntent") as? PendingIntent
-        val token = readReflectField(dataObj, "token") as? MediaSession.Token
-
-        val ctx = sysCtx
-        var artworkBmp: Bitmap? = null
-        val artObj = readReflectField(dataObj, "artwork")
-        if (artObj is Bitmap && !artObj.isRecycled) {
-            artworkBmp = artObj
-        } else if (artObj is android.graphics.drawable.Icon && ctx != null) {
-            artworkBmp = runCatching {
-                val d = artObj.loadDrawable(ctx)
-                if (d is BitmapDrawable && d.bitmap != null && !d.bitmap.isRecycled) d.bitmap else null
-            }.getOrNull()
-        }
-
-        if (song.isBlank() && artist.isBlank() && artworkBmp == null) return
-        if (key != null) systemUiMediaKey = key
-
-        main.post {
-            val prev = currentMediaEvent
-            if (token != null && ctx != null && activeMediaController?.sessionToken != token) {
-                runCatching { activeMediaController = MediaController(ctx, token) }
-            }
-            val merged = FluidEvent(
-                key = "media_active",
-                type = FluidType.MEDIA,
-                title = song.ifBlank { prev?.title ?: "Музыка" },
-                subtitle = artist.ifBlank { prev?.subtitle ?: "" },
-                packageName = pkg ?: prev?.packageName,
-                accentColor = prev?.accentColor ?: ColorOSAssets.COLOR_RING_ACCENT,
-                artwork = artworkBmp ?: prev?.artwork,
-                icon = prev?.icon,
-                isPlaying = playing,
-                positionMs = prev?.positionMs ?: 0L,
-                durationMs = prev?.durationMs ?: 0L,
-                openIntent = clickIntent ?: prev?.openIntent,
-                persistent = true
-            )
-            currentMediaEvent = merged
-            isAudioFallbackMedia = false
-            windowMgr?.updateMedia(merged)
-            controlCenterMgr?.notifyMediaUpdated()
-            syncAudioSpectrumState()
-        }
+        Log.i(TAG, "SystemUI MediaDataManager wakeup hooks attached: $hooked")
     }
 
     private fun installOngoingCallControllerHook(loader: ClassLoader) {
@@ -2655,9 +2431,7 @@ class ColorOSIslandModule : XposedModule() {
                         hook(m).intercept { chain ->
                             val res = chain.proceed()
                             val ctrl = chain.thisObject
-                            if (ctrl != null) {
-                                runCatching { handleNativeOngoingCallUpdate(ctrl) }
-                            }
+                            if (ctrl != null) runCatching { handleNativeOngoingCallUpdate(ctrl) }
                             res
                         }
                         hooked++
@@ -2698,8 +2472,6 @@ class ColorOSIslandModule : XposedModule() {
             }
             return
         }
-
-        // Если notification hook уже опубликовал этот звонок с богатыми кнопками — не затираем его
         if (windowMgr?.hasLiveKey(key) == true) return
         systemUiCallKey = key
         main.post {
@@ -2732,9 +2504,7 @@ class ColorOSIslandModule : XposedModule() {
                 hook(m).intercept { chain ->
                     val res = chain.proceed()
                     val ctrl = chain.thisObject
-                    if (ctrl != null) {
-                        runCatching { handleNativePrivacyItems(ctrl) }
-                    }
+                    if (ctrl != null) runCatching { handleNativePrivacyItems(ctrl) }
                     res
                 }
                 hooked++
@@ -2758,7 +2528,7 @@ class ColorOSIslandModule : XposedModule() {
             if (typeName.contains("CAMERA", ignoreCase = true)) camActive = true
             if (typeName.contains("MICROPHONE", ignoreCase = true)) micActive = true
         }
-        systemUiPrivacyActive = true
+        lastNativePrivacyMs = SystemClock.elapsedRealtime()
         main.post {
             windowMgr?.setPrivacyIndicators(camActive, micActive)
         }
@@ -2771,8 +2541,9 @@ class ColorOSIslandModule : XposedModule() {
         }.getOrNull() ?: return
         for (m in cls.declaredMethods) {
             if (m.name != "dispatchModeChanged" && m.name != "setFlashlight") continue
-            val pTypes = m.parameterTypes
-            val boolIdx = pTypes.indexOfFirst { it == Boolean::class.javaPrimitiveType || it == Boolean::class.java }
+            val boolIdx = m.parameterTypes.indexOfFirst {
+                it == Boolean::class.javaPrimitiveType || it == Boolean::class.java
+            }
             if (boolIdx < 0) continue
             runCatching {
                 m.isAccessible = true
@@ -3380,8 +3151,8 @@ class ColorOSIslandModule : XposedModule() {
     }
 
     private fun refreshChargingWattsIfVisible(ctx: Context, batteryIntent: Intent?) {
-        val cur = windowMgr?.view?.currentEvent() ?: return
-        if (cur.key == "charging" && windowMgr?.view?.currentMode() != FluidMode.HIDDEN) {
+        val cur = windowMgr?.currentEvent() ?: return
+        if (cur.key == "charging" && windowMgr?.currentMode() != FluidMode.HIDDEN) {
             windowMgr?.updateTransientInPlace(buildChargingEvent(ctx, batteryIntent))
         }
     }

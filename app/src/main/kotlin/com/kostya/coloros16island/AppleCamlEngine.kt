@@ -18,8 +18,6 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
-import android.graphics.RenderEffect
-import android.graphics.RenderNode
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Build
@@ -28,7 +26,6 @@ import org.xmlpull.v1.XmlPullParser
 import java.io.InputStream
 import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.ceil
 import kotlin.math.min
 
 /**
@@ -1158,10 +1155,6 @@ object AppleCamlEngine {
         val sublayers = ArrayList<LayerRuntime>(def.sublayers.size)
         val cachedPath = Path()
         var pathDirty = true
-        var cachedBlurNode: RenderNode? = null
-        var cachedGpuBlurEffect: RenderEffect? = null
-        var cachedGpuBlurRadius: Float = -1f
-        var gpuBlurActiveInPass: Boolean = false
 
         fun resetToDef() {
             boundsW = def.boundsW
@@ -1226,6 +1219,8 @@ object AppleCamlEngine {
 
         var currentState: String = ""
             private set
+
+        fun isAnimating(): Boolean = activeAnims.isNotEmpty()
 
         // Reusable zero-alloc drawing helpers
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -1917,83 +1912,6 @@ object AppleCamlEngine {
                 drawAlpha = effAlpha
             }
 
-            val useGpuGroupBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                canvas.isHardwareAccelerated &&
-                rt.gaussianBlur > 0.35f &&
-                rt.sublayers.isNotEmpty()
-
-            var renderedViaGpuNode = false
-            if (useGpuGroupBlur) {
-                renderedViaGpuNode = drawLayerContentWithGpuBlur(
-                    canvas, rt, drawAlpha, childYUp, portalDepth, saveLayerCount >= 0
-                )
-            }
-            if (!renderedViaGpuNode) {
-                drawLayerContentDirect(canvas, rt, drawAlpha, childYUp, portalDepth, saveLayerCount >= 0)
-            }
-
-            if (saveLayerCount >= 0) {
-                canvas.restoreToCount(saveLayerCount)
-            }
-            canvas.restore()
-        }
-
-        private fun drawLayerContentWithGpuBlur(
-            canvas: Canvas,
-            rt: LayerRuntime,
-            drawAlpha: Float,
-            childYUp: Boolean,
-            portalDepth: Int,
-            hasSaveLayer: Boolean
-        ): Boolean {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
-            val r = rt.gaussianBlur.coerceIn(0.5f, 40f)
-            val blurPad = ceil(r * 2.5f).coerceAtLeast(16f)
-            val contentW = rt.boundsW.coerceAtLeast(64f)
-            val contentH = rt.boundsH.coerceAtLeast(64f)
-            val nodeW = ceil(contentW + blurPad * 2f).toInt().coerceIn(2, 1024)
-            val nodeH = ceil(contentH + blurPad * 2f).toInt().coerceIn(2, 1024)
-            val originX = rt.def.boundsX - blurPad
-            val originY = rt.def.boundsY - blurPad
-
-            return runCatching {
-                val node = rt.cachedBlurNode ?: RenderNode("caml_blur_${rt.def.id}").also {
-                    rt.cachedBlurNode = it
-                }
-                if (rt.cachedGpuBlurEffect == null || abs(rt.cachedGpuBlurRadius - r) > 0.05f) {
-                    rt.cachedGpuBlurRadius = r
-                    rt.cachedGpuBlurEffect = RenderEffect.createBlurEffect(r, r, Shader.TileMode.CLAMP)
-                }
-                node.setPosition(0, 0, nodeW, nodeH)
-                node.setClipToBounds(false)
-                node.setRenderEffect(rt.cachedGpuBlurEffect)
-
-                val rec = node.beginRecording(nodeW, nodeH)
-                rt.gpuBlurActiveInPass = true
-                try {
-                    rec.translate(-originX, -originY)
-                    drawLayerContentDirect(rec, rt, drawAlpha, childYUp, portalDepth, hasSaveLayer)
-                } finally {
-                    rt.gpuBlurActiveInPass = false
-                    node.endRecording()
-                }
-
-                canvas.save()
-                canvas.translate(originX, originY)
-                canvas.drawRenderNode(node)
-                canvas.restore()
-                true
-            }.getOrDefault(false)
-        }
-
-        private fun drawLayerContentDirect(
-            canvas: Canvas,
-            rt: LayerRuntime,
-            drawAlpha: Float,
-            childYUp: Boolean,
-            portalDepth: Int,
-            hasSaveLayer: Boolean
-        ) {
             // 1. Render this layer's own content
             drawLayerSelf(canvas, rt, drawAlpha, childYUp, portalDepth)
 
@@ -2036,7 +1954,7 @@ object AppleCamlEngine {
 
             // 3. Apply <mask> via DST_IN offscreen pass
             val maskRt = rt.mask
-            if (maskRt != null && hasSaveLayer) {
+            if (maskRt != null && saveLayerCount >= 0) {
                 val pad = max(rt.boundsW, rt.boundsH).coerceAtLeast(120f) * 1.6f
                 tmpRect.set(
                     rt.def.boundsX - pad, rt.def.boundsY - pad,
@@ -2046,6 +1964,11 @@ object AppleCamlEngine {
                 drawLayerTree(canvas, maskRt, 1f, isRoot = false, yUp = childYUp, portalDepth = portalDepth)
                 canvas.restoreToCount(maskSave)
             }
+
+            if (saveLayerCount >= 0) {
+                canvas.restoreToCount(saveLayerCount)
+            }
+            canvas.restore()
         }
 
         private fun applyCompositingFilter(paint: Paint, filter: String?) {
@@ -2112,7 +2035,7 @@ object AppleCamlEngine {
             val bw = rt.boundsW
             val bh = rt.boundsH
 
-            val blurMask = if (rt.gpuBlurActiveInPass) null else getCachedBlur(rt)
+            val blurMask = getCachedBlur(rt)
             val biasFilter = getCachedBias(rt)
 
             // CAPortalLayer: mirror target sourceLayer including visibility, opacity, blur & sublayers
