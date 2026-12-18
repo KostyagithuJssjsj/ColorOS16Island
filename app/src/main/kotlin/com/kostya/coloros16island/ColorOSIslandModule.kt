@@ -45,7 +45,11 @@ import android.service.notification.StatusBarNotification
 import android.telephony.TelephonyManager
 import android.util.Log
 import android.view.KeyEvent
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import com.kostya.coloros16island.island.IslandHostContainer
 import android.view.ViewTreeObserver
 import android.view.animation.DecelerateInterpolator
 import io.github.libxposed.api.XposedModule
@@ -86,6 +90,9 @@ class ColorOSIslandModule : XposedModule() {
     private var sysCtx: Context? = null
     private var windowMgr: FluidWindowManager? = null
     private var controlCenterMgr: ControlCenterWindowManager? = null
+    private var islandHostContainer: IslandHostContainer? = null
+    private var islandHostRootRef: WeakReference<ViewGroup>? = null
+    private var islandHostIsPrimaryShade: Boolean = false
     @Volatile private var activityStarter: Any? = null
 
     private val takenNotifKeys = LinkedHashMap<String, Long>(256, 0.75f, true)
@@ -307,6 +314,9 @@ class ColorOSIslandModule : XposedModule() {
             .onFailure { Log.w(TAG, "installActivityStarterHook failed: ${it.message}") }
         runCatching { installStatusBarHiderHooks(loader) }
             .onFailure { Log.w(TAG, "installStatusBarHiderHooks failed: ${it.message}") }
+        runCatching { installShadeExpansionHooks(loader) }
+            .onFailure { Log.w(TAG, "installShadeExpansionHooks failed: ${it.message}") }
+        mgr.scheduleFallbackAttach(2000L)
         runCatching { installKeyguardUnlockHooks(loader) }
             .onFailure { Log.w(TAG, "installKeyguardUnlockHooks failed: ${it.message}") }
         runCatching { installNotificationHooks(loader) }
@@ -1820,7 +1830,10 @@ class ColorOSIslandModule : XposedModule() {
                         hook(m).intercept { chain ->
                             val res = chain.proceed()
                             val root = chain.thisObject as? View
-                            if (root != null) main.post { scanAndRegisterShadeHeaders(root) }
+                            if (root != null) main.post {
+                                scanAndRegisterShadeHeaders(root)
+                                attachIslandHostToRoot(root, isPrimaryShade = true)
+                            }
                             res
                         }
                         hooked++
@@ -1835,6 +1848,23 @@ class ColorOSIslandModule : XposedModule() {
             "com.android.systemui.statusbar.window.StatusBarWindowView",
             isFallback = true
         )
+        runCatching {
+            val sbWinCls = loader.loadClass("com.android.systemui.statusbar.window.StatusBarWindowView")
+            for (m in sbWinCls.declaredMethods) {
+                if (m.parameterTypes.isEmpty() && (m.name == "onFinishInflate" || m.name == "onAttachedToWindow")) {
+                    runCatching {
+                        m.isAccessible = true
+                        hook(m).intercept { chain ->
+                            val res = chain.proceed()
+                            val root = chain.thisObject as? View
+                            if (root != null) main.post { attachIslandHostToRoot(root, isPrimaryShade = false) }
+                            res
+                        }
+                        hooked++
+                    }
+                }
+            }
+        }
 
         // Дополнительный захват PhoneStatusBarView через CollapsedStatusBarFragment#onViewCreated
         val fragCls = runCatching {
@@ -1859,6 +1889,156 @@ class ColorOSIslandModule : XposedModule() {
             }
         }
         Log.i(TAG, "StatusBar & ShadeHeader hider hooks attached: $hooked")
+    }
+
+    /**
+     * Встраивает [IslandHostContainer] прямо в дерево SystemUI (NotificationShadeWindowView
+     * или StatusBarWindowView) с Z выше PhoneStatusBarView, но ниже QS / Volume / Power Menu.
+     */
+    private fun attachIslandHostToRoot(rootView: View, isPrimaryShade: Boolean) {
+        runCatching {
+            val root = rootView as? ViewGroup ?: return
+            val mgr = windowMgr ?: return
+            if (!isPrimaryShade && islandHostIsPrimaryShade && islandHostRootRef?.get()?.isAttachedToWindow == true) {
+                return
+            }
+            if (islandHostRootRef?.get() === root && islandHostContainer?.parent === root) {
+                return
+            }
+
+            val ctx = sysCtx ?: root.context
+            val host = islandHostContainer ?: IslandHostContainer(ctx).also { islandHostContainer = it }
+            (host.parent as? ViewGroup)?.removeView(host)
+
+            root.clipChildren = false
+            root.clipToPadding = false
+
+            val lp: ViewGroup.LayoutParams = if (root is FrameLayout) {
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP
+                )
+            } else {
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+            // Подбираем индекс вставки: выше статус-бара, но ниже шторки/QS-оверлеев
+            var insertIdx = -1
+            var statusBarIdx = -1
+            var shadeOverlayIdx = -1
+            for (i in 0 until root.childCount) {
+                val child = root.getChildAt(i) ?: continue
+                val clsName = child.javaClass.name
+                val idName = runCatching {
+                    if (child.id != View.NO_ID) root.resources.getResourceEntryName(child.id) else ""
+                }.getOrDefault("")
+                if (clsName.contains("StatusBar") || idName.contains("status_bar")) {
+                    statusBarIdx = i
+                }
+                if (shadeOverlayIdx < 0 && (
+                        clsName.contains("QuickSettings") ||
+                        clsName.contains("NotificationPanel") ||
+                        clsName.contains("Shade") && !clsName.contains("StatusBar") ||
+                        idName.contains("notification_panel") ||
+                        idName.contains("qs_frame")
+                    )
+                ) {
+                    shadeOverlayIdx = i
+                }
+            }
+            if (statusBarIdx >= 0) {
+                insertIdx = (statusBarIdx + 1).coerceAtMost(root.childCount)
+                if (shadeOverlayIdx in (statusBarIdx + 1) until insertIdx) {
+                    insertIdx = shadeOverlayIdx
+                }
+            }
+
+            val density = ctx.resources.displayMetrics.density.coerceAtLeast(1f)
+            host.translationZ = 4f * density
+
+            if (insertIdx in 0..root.childCount) {
+                root.addView(host, insertIdx, lp)
+            } else {
+                root.addView(host, lp)
+            }
+
+            islandHostRootRef = WeakReference(root)
+            if (isPrimaryShade) islandHostIsPrimaryShade = true
+            mgr.attachToHostContainer(host)
+            Log.i(TAG, "IslandHostContainer embedded into ${root.javaClass.simpleName} (primary=$isPrimaryShade, idx=$insertIdx)")
+        }.onFailure { err ->
+            Log.w(TAG, "attachIslandHostToRoot failed: ${err.message}")
+        }
+    }
+
+    /**
+     * Синхронизация видимости острова со шторкой уведомлений / Quick Settings
+     * через ShadeExpansionStateManager и NotificationPanelViewController.
+     */
+    private fun installShadeExpansionHooks(loader: ClassLoader) {
+        var hooked = 0
+        val mgrClasses = listOf(
+            "com.android.systemui.shade.ShadeExpansionStateManager",
+            "com.android.systemui.statusbar.phone.panelstate.PanelExpansionStateManager"
+        )
+        for (clsName in mgrClasses) {
+            val cls = runCatching { loader.loadClass(clsName) }.getOrNull() ?: continue
+            for (m in cls.declaredMethods) {
+                if (m.name != "onPanelExpansionChanged" && m.name != "updateState") continue
+                val pTypes = m.parameterTypes
+                val floatIdx = pTypes.indexOfFirst { it == Float::class.javaPrimitiveType || it == Float::class.java }
+                if (floatIdx < 0) continue
+                runCatching {
+                    m.isAccessible = true
+                    hook(m).intercept { chain ->
+                        val res = chain.proceed()
+                        val frac = (chain.args.getOrNull(floatIdx) as? Number)?.toFloat()
+                        if (frac != null && frac.isFinite()) {
+                            windowMgr?.setShadeExpansion(frac)
+                        }
+                        res
+                    }
+                    hooked++
+                }
+            }
+        }
+
+        val npvcClasses = listOf(
+            "com.android.systemui.shade.NotificationPanelViewController",
+            "com.android.systemui.statusbar.phone.NotificationPanelViewController"
+        )
+        for (clsName in npvcClasses) {
+            val cls = runCatching { loader.loadClass(clsName) }.getOrNull() ?: continue
+            for (m in cls.declaredMethods) {
+                if (m.name != "setQsExpansion" && m.name != "onPanelExpansionChanged" && m.name != "setExpandedFraction") continue
+                val pTypes = m.parameterTypes
+                val floatIdx = pTypes.indexOfFirst { it == Float::class.javaPrimitiveType || it == Float::class.java }
+                if (floatIdx < 0) continue
+                runCatching {
+                    m.isAccessible = true
+                    hook(m).intercept { chain ->
+                        val res = chain.proceed()
+                        val raw = (chain.args.getOrNull(floatIdx) as? Number)?.toFloat()
+                        if (raw != null && raw.isFinite()) {
+                            val frac = if (m.name == "setQsExpansion" && raw > 1f) {
+                                // setQsExpansion может передавать высоту в пикселях — нормализуем безопасно
+                                (raw / 600f).coerceIn(0f, 1f)
+                            } else {
+                                raw.coerceIn(0f, 1f)
+                            }
+                            windowMgr?.setShadeExpansion(frac)
+                        }
+                        res
+                    }
+                    hooked++
+                }
+            }
+        }
+        Log.i(TAG, "Shade expansion sync hooks attached: $hooked")
     }
 
     private fun extractControllerView(controller: Any): View? {

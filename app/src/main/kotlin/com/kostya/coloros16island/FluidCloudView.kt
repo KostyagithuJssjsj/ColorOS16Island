@@ -658,7 +658,15 @@ class FluidCloudView(context: Context) : View(context) {
         return screenInteractive && windowVisibleNow && (busy || liveAnim || fxBusy)
     }
 
-    fun isTouchableRegionSupported(): Boolean = touchableRegionSupported
+    @Volatile var embeddedInSystemUi: Boolean = false
+
+    fun copyTouchBounds(outBody: RectF, outDrop: RectF): FluidMode {
+        outBody.set(bodyRect)
+        outDrop.set(dropletRect)
+        return mode
+    }
+
+    fun isTouchableRegionSupported(): Boolean = !embeddedInSystemUi && touchableRegionSupported
 
     fun setPrivacyIndicators(cameraActive: Boolean, micActive: Boolean) {
         if (privacyCameraActive == cameraActive && privacyMicActive == micActive) return
@@ -1171,7 +1179,7 @@ class FluidCloudView(context: Context) : View(context) {
     }
 
     private fun installTouchableInsetsListener(): Boolean {
-        if (!canUseInternalInsets) return false
+        if (embeddedInSystemUi || !canUseInternalInsets) return false
         removeTouchableInsetsListener()
         return runCatching {
             val vto = viewTreeObserver

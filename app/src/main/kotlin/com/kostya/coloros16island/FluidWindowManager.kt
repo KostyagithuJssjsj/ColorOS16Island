@@ -15,6 +15,7 @@ import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import com.kostya.coloros16island.island.IslandHostContainer
 import java.util.concurrent.ConcurrentHashMap
 
 class FluidWindowManager(private val context: Context) {
@@ -47,6 +48,10 @@ class FluidWindowManager(private val context: Context) {
 
     private var params: WindowManager.LayoutParams? = null
     private var attached = false
+    private var embeddedMode = false
+    private var hostContainer: IslandHostContainer? = null
+    private var fallbackAttachTask: Runnable? = null
+    private var shadeExpanded = false
     private var fullscreenHidden = false
     private var keyguardLocked = false
     private var controlCenterOpen = false
@@ -307,7 +312,7 @@ class FluidWindowManager(private val context: Context) {
 
     private fun renderTopEventInternal(allowExpandIncoming: Boolean, keepExpanded: Boolean) {
         val cfg = FluidConfig.current
-        if (!cfg.enabled || controlCenterOpen) {
+        if (!cfg.enabled || controlCenterOpen || shadeExpanded) {
             view.setIdlePillAllowed(false)
             view.setStackState(null, emptyList(), 0, 0)
             view.bind(null)
@@ -530,8 +535,54 @@ class FluidWindowManager(private val context: Context) {
         }
     }
 
+    fun attachToHostContainer(host: IslandHostContainer) {
+        main.post {
+            fallbackAttachTask?.let { main.removeCallbacks(it) }
+            fallbackAttachTask = null
+            if (hostContainer === host && embeddedMode && host.hasLegacyFluidView()) return@post
+            detachWindowInternal()
+            hostContainer = host
+            embeddedMode = true
+            attached = true
+            host.applyConfig(FluidConfig.current)
+            host.attachLegacyFluidView(view)
+            host.setPanelHidden(controlCenterOpen)
+            if (shadeExpanded) host.setShadeExpansion(1f)
+            Log.i(TAG, "FluidCloud attached natively inside IslandHostContainer (zero WindowManager)")
+            renderTopEvent(allowExpandIncoming = false)
+        }
+    }
+
+    fun scheduleFallbackAttach(delayMs: Long = 2000L) {
+        main.post {
+            if (embeddedMode || fallbackAttachTask != null) return@post
+            val task = Runnable {
+                fallbackAttachTask = null
+                if (!embeddedMode && FluidConfig.current.enabled) {
+                    Log.w(TAG, "NotificationShadeWindowView not found within ${delayMs}ms — falling back to WindowManager")
+                    renderTopEvent(allowExpandIncoming = false)
+                }
+            }
+            fallbackAttachTask = task
+            main.postDelayed(task, delayMs.coerceAtLeast(500L))
+        }
+    }
+
+    fun isEmbeddedInSystemUi(): Boolean = embeddedMode
+
+    fun setShadeExpansion(expansion: Float) {
+        main.post {
+            hostContainer?.setShadeExpansion(expansion)
+            val hidden = expansion > IslandHostContainer.SHADE_HIDE_THRESHOLD
+            if (shadeExpanded == hidden) return@post
+            shadeExpanded = hidden
+            renderTopEvent(allowExpandIncoming = false)
+        }
+    }
+
     fun setControlCenterOpen(open: Boolean) {
         main.post {
+            hostContainer?.setPanelHidden(open)
             if (controlCenterOpen == open) return@post
             controlCenterOpen = open
             renderTopEvent(allowExpandIncoming = false)
@@ -540,6 +591,7 @@ class FluidWindowManager(private val context: Context) {
 
     fun setScreenInteractive(interactive: Boolean) {
         main.post {
+            hostContainer?.setScreenInteractive(interactive)
             view.setScreenInteractive(interactive)
         }
     }
@@ -717,6 +769,8 @@ class FluidWindowManager(private val context: Context) {
     fun destroy() {
         main.post {
             main.removeCallbacks(initRenderTask)
+            fallbackAttachTask?.let { main.removeCallbacks(it) }
+            fallbackAttachTask = null
             pendingFullscreenTask?.let { main.removeCallbacks(it) }
             pendingFullscreenTask = null
             pendingBoundsTask?.let { main.removeCallbacks(it) }
@@ -727,6 +781,10 @@ class FluidWindowManager(private val context: Context) {
     }
 
     private fun detachWindowInternal() {
+        if (embeddedMode) {
+            view.visibility = View.INVISIBLE
+            return
+        }
         if (!attached && !view.isAttachedToWindow) return
         runCatching { wm?.removeViewImmediate(view) }
             .onFailure { runCatching { wm?.removeView(view) } }
@@ -754,6 +812,10 @@ class FluidWindowManager(private val context: Context) {
     }
 
     private fun ensureAttached() {
+        if (embeddedMode) {
+            hostContainer?.syncLegacyChildHeight()
+            return
+        }
         if (attached && view.isAttachedToWindow) return
         attached = false
         val wmSvc = wm ?: return
@@ -818,6 +880,10 @@ class FluidWindowManager(private val context: Context) {
     }
 
     private fun updateWindowBounds(w: Int, h: Int, watchOutside: Boolean, touchable: Boolean) {
+        if (embeddedMode) {
+            hostContainer?.syncLegacyChildHeight()
+            return
+        }
         if (!attached || !view.isAttachedToWindow) {
             if (!touchable || !FluidConfig.current.enabled) return
             ensureAttached()
