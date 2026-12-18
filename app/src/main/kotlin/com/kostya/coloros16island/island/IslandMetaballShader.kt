@@ -8,7 +8,6 @@ import android.graphics.RectF
 import android.graphics.RuntimeShader
 import android.os.Build
 import android.util.Log
-import androidx.annotation.RequiresApi
 import com.kostya.coloros16island.TapasDeviceProfile
 import kotlin.math.max
 import kotlin.math.min
@@ -133,7 +132,6 @@ class IslandMetaballShader {
         initShaderApi33()
     }
 
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     private fun initShaderApi33() {
         runCatching {
             val rs = RuntimeShader(AGSL_SOURCE)
@@ -217,7 +215,6 @@ class IslandMetaballShader {
         )
     }
 
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     private fun drawGpuApi33(
         canvas: Canvas,
         rs: RuntimeShader,
