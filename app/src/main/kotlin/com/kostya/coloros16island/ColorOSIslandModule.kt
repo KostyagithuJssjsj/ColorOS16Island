@@ -93,6 +93,10 @@ class ColorOSIslandModule : XposedModule() {
     private var islandHostContainer: IslandHostContainer? = null
     private var islandHostRootRef: WeakReference<ViewGroup>? = null
     private var islandHostIsPrimaryShade: Boolean = false
+    @Volatile private var systemUiMediaKey: String? = null
+    @Volatile private var systemUiCallKey: String? = null
+    @Volatile private var systemUiPrivacyActive: Boolean = false
+    @Volatile private var flashlightControllerRef: WeakReference<Any>? = null
     @Volatile private var activityStarter: Any? = null
 
     private val takenNotifKeys = LinkedHashMap<String, Long>(256, 0.75f, true)
@@ -317,6 +321,14 @@ class ColorOSIslandModule : XposedModule() {
         runCatching { installShadeExpansionHooks(loader) }
             .onFailure { Log.w(TAG, "installShadeExpansionHooks failed: ${it.message}") }
         mgr.scheduleFallbackAttach(2000L)
+        runCatching { installSystemUiMediaDataManagerHook(loader) }
+            .onFailure { Log.w(TAG, "installSystemUiMediaDataManagerHook failed: ${it.message}") }
+        runCatching { installOngoingCallControllerHook(loader) }
+            .onFailure { Log.w(TAG, "installOngoingCallControllerHook failed: ${it.message}") }
+        runCatching { installPrivacyItemControllerHook(loader) }
+            .onFailure { Log.w(TAG, "installPrivacyItemControllerHook failed: ${it.message}") }
+        runCatching { installFlashlightControllerHook(loader) }
+            .onFailure { Log.w(TAG, "installFlashlightControllerHook failed: ${it.message}") }
         runCatching { installKeyguardUnlockHooks(loader) }
             .onFailure { Log.w(TAG, "installKeyguardUnlockHooks failed: ${it.message}") }
         runCatching { installNotificationHooks(loader) }
@@ -366,11 +378,23 @@ class ColorOSIslandModule : XposedModule() {
     private fun handleCustomAction(ctx: Context, actionId: String, ev: FluidEvent) {
         when (actionId) {
             "torch_off" -> {
-                val camId = torchCameraId
-                val cm = ctx.getSystemService(CameraManager::class.java)
-                if (cm != null && camId != null) {
-                    runCatching { cm.setTorchMode(camId, false) }
-                        .onFailure { Log.w(TAG, "setTorchMode(false) failed: ${it.message}") }
+                val toggledNative = runCatching {
+                    val ctrl = flashlightControllerRef?.get() ?: return@runCatching false
+                    val m = ctrl.javaClass.methods.firstOrNull {
+                        it.name == "setFlashlight" && it.parameterTypes.size == 1 &&
+                            (it.parameterTypes[0] == Boolean::class.javaPrimitiveType || it.parameterTypes[0] == Boolean::class.java)
+                    } ?: return@runCatching false
+                    m.isAccessible = true
+                    m.invoke(ctrl, false)
+                    true
+                }.getOrDefault(false)
+                if (!toggledNative) {
+                    val camId = torchCameraId
+                    val cm = ctx.getSystemService(CameraManager::class.java)
+                    if (cm != null && camId != null) {
+                        runCatching { cm.setTorchMode(camId, false) }
+                            .onFailure { Log.w(TAG, "setTorchMode(false) failed: ${it.message}") }
+                    }
                 }
                 windowMgr?.removeByKey(KEY_TORCH)
             }
@@ -2472,8 +2496,332 @@ class ColorOSIslandModule : XposedModule() {
     }
 
     private fun publishPrivacyState() {
+        if (systemUiPrivacyActive) return
         val camActive = activeCameraIds.any { id -> !(torchEnabledNow && id == torchCameraId) }
         windowMgr?.setPrivacyIndicators(camActive, privacyMicActive)
+    }
+
+    // ── 5в. Нативные контроллеры SystemUI (Этап 4: MediaDataManager, OngoingCall, PrivacyItem, Flashlight) ──
+
+    private fun readReflectField(obj: Any, vararg names: String): Any? {
+        for (name in names) {
+            var c: Class<*>? = obj.javaClass
+            while (c != null) {
+                val f = runCatching { c.getDeclaredField(name) }.getOrNull()
+                if (f != null) {
+                    val v = runCatching {
+                        f.isAccessible = true
+                        f.get(obj)
+                    }.getOrNull()
+                    if (v != null) return v
+                    break
+                }
+                c = c.superclass
+            }
+        }
+        return null
+    }
+
+    private fun invokeZeroArgMethod(obj: Any, vararg names: String): Any? {
+        for (name in names) {
+            val m = runCatching { obj.javaClass.getMethod(name) }.getOrNull() ?: continue
+            val v = runCatching { m.invoke(obj) }.getOrNull()
+            if (v != null) return v
+        }
+        return null
+    }
+
+    private fun installSystemUiMediaDataManagerHook(loader: ClassLoader) {
+        var hooked = 0
+        val classes = listOf(
+            "com.android.systemui.media.controls.domain.pipeline.MediaDataManager",
+            "com.android.systemui.media.controls.pipeline.MediaDataManager",
+            "com.android.systemui.media.MediaDataManager"
+        )
+        for (clsName in classes) {
+            val cls = runCatching { loader.loadClass(clsName) }.getOrNull() ?: continue
+            for (m in cls.declaredMethods) {
+                if (m.name == "onMediaDataLoaded" || m.name == "notifyMediaDataLoaded") {
+                    runCatching {
+                        m.isAccessible = true
+                        hook(m).intercept { chain ->
+                            val res = chain.proceed()
+                            runCatching { handleNativeMediaDataLoaded(chain.args) }
+                            res
+                        }
+                        hooked++
+                    }
+                } else if (m.name == "onMediaDataRemoved" || m.name == "notifyMediaDataRemoved") {
+                    runCatching {
+                        m.isAccessible = true
+                        hook(m).intercept { chain ->
+                            val res = chain.proceed()
+                            val removedKey = chain.args.firstOrNull { it is String } as? String
+                            if (removedKey != null && removedKey == systemUiMediaKey) {
+                                systemUiMediaKey = null
+                                main.post {
+                                    if (activeMediaController == null) {
+                                        currentMediaEvent = null
+                                        windowMgr?.updateMedia(null)
+                                        controlCenterMgr?.notifyMediaUpdated()
+                                        syncAudioSpectrumState()
+                                    }
+                                }
+                            }
+                            res
+                        }
+                        hooked++
+                    }
+                }
+            }
+        }
+        Log.i(TAG, "SystemUI MediaDataManager hooks attached: $hooked")
+    }
+
+    private fun handleNativeMediaDataLoaded(args: List<Any?>) {
+        val cfg = FluidConfig.current
+        if (!cfg.enabled || !cfg.showMedia) return
+        val key = args.firstOrNull { it is String } as? String
+        val dataObj = args.firstOrNull { arg ->
+            arg != null && arg.javaClass.name.contains("MediaData")
+        } ?: return
+
+        val active = (readReflectField(dataObj, "active") as? Boolean) ?: true
+        if (!active) return
+
+        val song = (readReflectField(dataObj, "song") as? CharSequence)?.toString()?.trim().orEmpty()
+        val artist = (readReflectField(dataObj, "artist") as? CharSequence)?.toString()?.trim().orEmpty()
+        val pkg = (readReflectField(dataObj, "packageName") as? String)?.trim()
+        val playing = (readReflectField(dataObj, "isPlaying") as? Boolean)
+            ?: (currentMediaEvent?.isPlaying == true)
+        val clickIntent = readReflectField(dataObj, "clickIntent") as? PendingIntent
+        val token = readReflectField(dataObj, "token") as? MediaSession.Token
+
+        val ctx = sysCtx
+        var artworkBmp: Bitmap? = null
+        val artObj = readReflectField(dataObj, "artwork")
+        if (artObj is Bitmap && !artObj.isRecycled) {
+            artworkBmp = artObj
+        } else if (artObj is android.graphics.drawable.Icon && ctx != null) {
+            artworkBmp = runCatching {
+                val d = artObj.loadDrawable(ctx)
+                if (d is BitmapDrawable && d.bitmap != null && !d.bitmap.isRecycled) d.bitmap else null
+            }.getOrNull()
+        }
+
+        if (song.isBlank() && artist.isBlank() && artworkBmp == null) return
+        if (key != null) systemUiMediaKey = key
+
+        main.post {
+            val prev = currentMediaEvent
+            if (token != null && ctx != null && activeMediaController?.sessionToken != token) {
+                runCatching { activeMediaController = MediaController(ctx, token) }
+            }
+            val merged = FluidEvent(
+                key = "media_active",
+                type = FluidType.MEDIA,
+                title = song.ifBlank { prev?.title ?: "Музыка" },
+                subtitle = artist.ifBlank { prev?.subtitle ?: "" },
+                packageName = pkg ?: prev?.packageName,
+                accentColor = prev?.accentColor ?: ColorOSAssets.COLOR_RING_ACCENT,
+                artwork = artworkBmp ?: prev?.artwork,
+                icon = prev?.icon,
+                isPlaying = playing,
+                positionMs = prev?.positionMs ?: 0L,
+                durationMs = prev?.durationMs ?: 0L,
+                openIntent = clickIntent ?: prev?.openIntent,
+                persistent = true
+            )
+            currentMediaEvent = merged
+            isAudioFallbackMedia = false
+            windowMgr?.updateMedia(merged)
+            controlCenterMgr?.notifyMediaUpdated()
+            syncAudioSpectrumState()
+        }
+    }
+
+    private fun installOngoingCallControllerHook(loader: ClassLoader) {
+        var hooked = 0
+        val classes = listOf(
+            "com.android.systemui.statusbar.phone.ongoingcall.OngoingCallController",
+            "com.android.systemui.statusbar.phone.OngoingCallController"
+        )
+        for (clsName in classes) {
+            val cls = runCatching { loader.loadClass(clsName) }.getOrNull() ?: continue
+            for (m in cls.declaredMethods) {
+                if (m.name == "updateChip" || m.name == "setCallNotificationInfo") {
+                    runCatching {
+                        m.isAccessible = true
+                        hook(m).intercept { chain ->
+                            val res = chain.proceed()
+                            val ctrl = chain.thisObject
+                            if (ctrl != null) {
+                                runCatching { handleNativeOngoingCallUpdate(ctrl) }
+                            }
+                            res
+                        }
+                        hooked++
+                    }
+                } else if (m.name == "removeChip" || m.name == "tearDownChipView") {
+                    runCatching {
+                        m.isAccessible = true
+                        hook(m).intercept { chain ->
+                            val res = chain.proceed()
+                            val key = systemUiCallKey
+                            if (key != null) {
+                                systemUiCallKey = null
+                                main.post { windowMgr?.removeByKey(key) }
+                            }
+                            res
+                        }
+                        hooked++
+                    }
+                }
+            }
+        }
+        Log.i(TAG, "SystemUI OngoingCallController hooks attached: $hooked")
+    }
+
+    private fun handleNativeOngoingCallUpdate(controller: Any) {
+        val cfg = FluidConfig.current
+        if (!cfg.enabled || !cfg.showCalls) return
+        val info = readReflectField(controller, "callNotificationInfo", "mCallNotificationInfo") ?: return
+        val isOngoing = (readReflectField(info, "isOngoing") as? Boolean) ?: true
+        val key = (readReflectField(info, "key") as? String)?.takeIf { it.isNotBlank() } ?: "sysui_ongoing_call"
+        val callStartTime = (readReflectField(info, "callStartTime") as? Number)?.toLong() ?: System.currentTimeMillis()
+        val intent = readReflectField(info, "intent") as? PendingIntent
+
+        if (!isOngoing) {
+            if (systemUiCallKey == key) {
+                systemUiCallKey = null
+                main.post { windowMgr?.removeByKey(key) }
+            }
+            return
+        }
+
+        // Если notification hook уже опубликовал этот звонок с богатыми кнопками — не затираем его
+        if (windowMgr?.hasLiveKey(key) == true) return
+        systemUiCallKey = key
+        main.post {
+            windowMgr?.upsertLive(
+                FluidEvent(
+                    key = key,
+                    type = FluidType.CALL,
+                    title = "Активный вызов",
+                    subtitle = "Нажмите чтобы вернуться",
+                    accentColor = ColorOSAssets.COLOR_CALL_GREEN,
+                    openIntent = intent,
+                    persistent = true,
+                    chronometerEnabled = callStartTime > 0L,
+                    chronometerBaseEpochMs = callStartTime,
+                    isIncomingCall = false
+                )
+            )
+        }
+    }
+
+    private fun installPrivacyItemControllerHook(loader: ClassLoader) {
+        var hooked = 0
+        val cls = runCatching {
+            loader.loadClass("com.android.systemui.privacy.PrivacyItemController")
+        }.getOrNull() ?: return
+        for (m in cls.declaredMethods) {
+            if (m.name != "updateListAndNotifyChanges" && m.name != "notifyChanges") continue
+            runCatching {
+                m.isAccessible = true
+                hook(m).intercept { chain ->
+                    val res = chain.proceed()
+                    val ctrl = chain.thisObject
+                    if (ctrl != null) {
+                        runCatching { handleNativePrivacyItems(ctrl) }
+                    }
+                    res
+                }
+                hooked++
+            }
+        }
+        Log.i(TAG, "SystemUI PrivacyItemController hooks attached: $hooked")
+    }
+
+    private fun handleNativePrivacyItems(controller: Any) {
+        val list = (invokeZeroArgMethod(controller, "getPrivacyList") as? List<*>)
+            ?: (readReflectField(controller, "privacyList", "mPrivacyList") as? List<*>)
+            ?: return
+        var camActive = false
+        var micActive = false
+        for (item in list) {
+            if (item == null) continue
+            val pType = readReflectField(item, "privacyType")
+                ?: invokeZeroArgMethod(item, "getPrivacyType")
+                ?: continue
+            val typeName = pType.toString()
+            if (typeName.contains("CAMERA", ignoreCase = true)) camActive = true
+            if (typeName.contains("MICROPHONE", ignoreCase = true)) micActive = true
+        }
+        systemUiPrivacyActive = true
+        main.post {
+            windowMgr?.setPrivacyIndicators(camActive, micActive)
+        }
+    }
+
+    private fun installFlashlightControllerHook(loader: ClassLoader) {
+        var hooked = 0
+        val cls = runCatching {
+            loader.loadClass("com.android.systemui.statusbar.policy.FlashlightControllerImpl")
+        }.getOrNull() ?: return
+        for (m in cls.declaredMethods) {
+            if (m.name != "dispatchModeChanged" && m.name != "setFlashlight") continue
+            val pTypes = m.parameterTypes
+            val boolIdx = pTypes.indexOfFirst { it == Boolean::class.javaPrimitiveType || it == Boolean::class.java }
+            if (boolIdx < 0) continue
+            runCatching {
+                m.isAccessible = true
+                hook(m).intercept { chain ->
+                    val ctrl = chain.thisObject
+                    if (ctrl != null) flashlightControllerRef = WeakReference(ctrl)
+                    val res = chain.proceed()
+                    if (m.name == "dispatchModeChanged") {
+                        val enabled = chain.args.getOrNull(boolIdx) as? Boolean
+                        if (enabled != null) {
+                            main.post { handleNativeFlashlightState(enabled) }
+                        }
+                    }
+                    res
+                }
+                hooked++
+            }
+        }
+        Log.i(TAG, "SystemUI FlashlightControllerImpl hooks attached: $hooked")
+    }
+
+    private fun handleNativeFlashlightState(enabled: Boolean) {
+        if (torchEnabledNow == enabled && (enabled == (windowMgr?.hasLiveKey(KEY_TORCH) == true))) return
+        torchEnabledNow = enabled
+        controlCenterMgr?.updateTorchState(torchCameraId ?: "0", enabled)
+        publishPrivacyState()
+        if (enabled) {
+            if (!FluidConfig.current.enabled || !FluidConfig.current.showTorch) return
+            windowMgr?.upsertLive(
+                FluidEvent(
+                    key = KEY_TORCH,
+                    type = FluidType.TORCH,
+                    title = "Фонарик",
+                    subtitle = "Включён · нажмите чтобы выключить",
+                    badge = "Вкл",
+                    accentColor = ColorOSAssets.COLOR_TORCH_AMBER,
+                    persistent = true,
+                    actions = listOf(
+                        FluidAction(
+                            label = "Выключить фонарик",
+                            style = 3,
+                            customActionId = "torch_off"
+                        )
+                    )
+                )
+            )
+        } else {
+            windowMgr?.removeByKey(KEY_TORCH)
+        }
     }
 
     // ── 5.5. Ранние хуки экрана блокировки (замок ДО разблокировки + открытие в момент анлока) ──
