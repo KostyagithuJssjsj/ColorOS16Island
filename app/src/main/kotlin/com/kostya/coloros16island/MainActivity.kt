@@ -525,9 +525,10 @@ class MainActivity : Activity() {
     private fun runSuCommand(cmd: String): Boolean {
         var proc: Process? = null
         return runCatching {
+            val devNull = java.io.File("/dev/null")
             val p = ProcessBuilder("su", "-c", cmd)
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .redirectErrorStream(true)
+                .redirectOutput(devNull)
                 .start()
             proc = p
             runCatching { p.outputStream.close() }
