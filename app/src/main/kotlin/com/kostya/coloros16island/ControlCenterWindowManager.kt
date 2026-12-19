@@ -102,6 +102,7 @@ class ControlCenterWindowManager(private val context: Context) {
         view.visibility = View.GONE
         view.onBlurProgressChanged = { p -> applyBlurProgress(p) }
         view.onClosing = {
+            edgeView?.clearPullFlagOnly()
             setPanelTouchable(false)
             updateEdgeTriggerVisibility()
             onPanelVisibilityChanged?.invoke(false)
@@ -301,9 +302,14 @@ class ControlCenterWindowManager(private val context: Context) {
         private var startY = 0f
         private var pulling = false
 
+        fun clearPullFlagOnly() {
+            pulling = false
+        }
+
         fun cancelActivePull() {
             if (pulling) {
                 pulling = false
+                setPanelTouchable(false)
                 view.finishInteractivePull(false)
                 updateEdgeTriggerVisibility()
             }
@@ -342,7 +348,6 @@ class ControlCenterWindowManager(private val context: Context) {
                             if (!panelAttached) return true
                             pulling = true
                             refreshSystemState()
-                            setPanelTouchable(true)
                             onPanelVisibilityChanged?.invoke(true)
                         }
                         if (pulling) {
@@ -356,6 +361,7 @@ class ControlCenterWindowManager(private val context: Context) {
                             val dy = event.rawY - startY
                             pulling = false
                             val open = dy > dp(52f)
+                            setPanelTouchable(open)
                             view.finishInteractivePull(open)
                             updateEdgeTriggerVisibility()
                         }

@@ -137,11 +137,24 @@ class AudioSpectrumEngine(
         }
     }
 
+    @Volatile private var desiredActive = false
+    @Volatile private var desiredDemoMode = false
+    private val applyActiveRunnable = Runnable {
+        applyActiveOnMain(desiredActive, desiredDemoMode)
+    }
+
     fun setActive(enabled: Boolean, demoMode: Boolean = false) {
+        desiredActive = enabled
+        desiredDemoMode = demoMode
+        main.removeCallbacks(applyActiveRunnable)
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            main.post { setActive(enabled, demoMode) }
+            main.post(applyActiveRunnable)
             return
         }
+        applyActiveOnMain(enabled, demoMode)
+    }
+
+    private fun applyActiveOnMain(enabled: Boolean, demoMode: Boolean) {
         val demoChanged = (demoPreview != demoMode)
         demoPreview = demoMode
         if (active == enabled) {

@@ -89,6 +89,7 @@ class ColorOSIslandModule : XposedModule() {
     @Volatile private var activityStarter: Any? = null
     @Volatile private var flashlightControllerRef: WeakReference<Any>? = null
     @Volatile private var systemUiCallKey: String? = null
+    @Volatile private var nativePrivacyActive: Boolean = false
     @Volatile private var lastNativePrivacyMs: Long = 0L
 
     private val takenNotifKeys = LinkedHashMap<String, Long>(256, 0.75f, true)
@@ -320,6 +321,8 @@ class ColorOSIslandModule : XposedModule() {
             .onFailure { Log.w(TAG, "installPrivacyItemControllerHook failed: ${it.message}") }
         runCatching { installFlashlightControllerHook(loader) }
             .onFailure { Log.w(TAG, "installFlashlightControllerHook failed: ${it.message}") }
+        runCatching { installScreenRecordControllerHook(loader) }
+            .onFailure { Log.w(TAG, "installScreenRecordControllerHook failed: ${it.message}") }
         runCatching { installKeyguardUnlockHooks(loader) }
             .onFailure { Log.w(TAG, "installKeyguardUnlockHooks failed: ${it.message}") }
         runCatching { installNotificationHooks(loader) }
@@ -450,21 +453,37 @@ class ColorOSIslandModule : XposedModule() {
 
     // ── 1. Уведомления + Живые активности (Звонки, Таймеры, Секундомер, Запись, Навигация, Загрузки) ──
     private fun installNotificationHooks(loader: ClassLoader) {
-        val primaryCls = runCatching {
+        val candidateClasses = LinkedHashSet<Class<*>>()
+        val notifCollectionCls = runCatching {
             loader.loadClass("com.android.systemui.statusbar.notification.collection.NotifCollection")
         }.getOrNull()
-        val fallbackCls = runCatching {
-            loader.loadClass("com.android.systemui.statusbar.notification.collection.NotifCollection\$1")
-        }.getOrNull()
+        if (notifCollectionCls != null) {
+            candidateClasses.add(notifCollectionCls)
+            runCatching {
+                for (inner in notifCollectionCls.declaredClasses) {
+                    candidateClasses.add(inner)
+                }
+            }
+        }
+        for (idx in 1..8) {
+            runCatching {
+                loader.loadClass("com.android.systemui.statusbar.notification.collection.NotifCollection\$$idx")
+            }.getOrNull()?.let { candidateClasses.add(it) }
+        }
+        runCatching {
+            loader.loadClass("com.android.systemui.statusbar.NotificationListener")
+        }.getOrNull()?.let { candidateClasses.add(it) }
 
         var postCount = 0
         var remCount = 0
 
-        fun hookTarget(c: Class<*>) {
+        fun hookTarget(c: Class<*>, wantPost: Boolean, wantRemove: Boolean) {
             for (m in c.declaredMethods) {
+                if (m.isSynthetic || m.isBridge) continue
                 if (!m.parameterTypes.any { it == StatusBarNotification::class.java }) continue
                 when (m.name) {
-                    "onNotificationPosted" -> {
+                    "onNotificationPosted", "postNotification" -> {
+                        if (!wantPost) continue
                         runCatching {
                             m.isAccessible = true
                             hook(m).intercept { chain ->
@@ -487,6 +506,7 @@ class ColorOSIslandModule : XposedModule() {
                         }
                     }
                     "onNotificationRemoved" -> {
+                        if (!wantRemove) continue
                         runCatching {
                             m.isAccessible = true
                             hook(m).intercept { chain ->
@@ -505,9 +525,67 @@ class ColorOSIslandModule : XposedModule() {
             }
         }
 
-        if (primaryCls != null) hookTarget(primaryCls)
-        if (postCount == 0 && fallbackCls != null) hookTarget(fallbackCls)
+        // Хукаем post и remove независимо: если NotifCollection имеет onNotificationPosted,
+        // но onNotificationRemoved находится в NotifCollection$1 / NotificationListener (частый кейс R8 на Android 15-17),
+        // мы всё равно надёжно подцепим remove без дублирования post.
+        for (cls in candidateClasses) {
+            val needPost = (postCount == 0)
+            val needRem = (remCount == 0)
+            if (!needPost && !needRem) break
+            hookTarget(cls, wantPost = needPost, wantRemove = needRem)
+        }
+
+        // Фолбэк для onNotificationRemoved через NotificationEntry (tryRemoveNotification / internalRemoveNotification)
+        if (remCount == 0 && notifCollectionCls != null) {
+            for (m in notifCollectionCls.declaredMethods) {
+                if (m.isSynthetic || m.isBridge) continue
+                if (m.name != "tryRemoveNotification" && m.name != "onNotificationRemoved") continue
+                if (m.parameterTypes.isEmpty()) continue
+                runCatching {
+                    m.isAccessible = true
+                    hook(m).intercept { chain ->
+                        val res = chain.proceed()
+                        val arg0 = chain.args.firstOrNull()
+                        val sbn = (arg0 as? StatusBarNotification) ?: extractSbnFromEntry(arg0)
+                        if (sbn != null) {
+                            main.post {
+                                runCatching { handleNotificationRemoved(sbn) }
+                                    .onFailure { Log.w(TAG, "handleNotificationRemoved(entry) caught: ${it.message}") }
+                            }
+                        } else {
+                            val key = extractEntryKey(arg0)
+                            if (key != null) {
+                                main.post {
+                                    runCatching { handleNotificationRemovedByKey(key) }
+                                        .onFailure { Log.w(TAG, "handleNotificationRemovedByKey caught: ${it.message}") }
+                                }
+                            }
+                        }
+                        res
+                    }
+                    remCount++
+                }
+            }
+        }
         Log.i(TAG, "Notif hooks attached: post=$postCount, remove=$remCount")
+    }
+
+    private fun extractSbnFromEntry(entry: Any?): StatusBarNotification? {
+        if (entry == null) return null
+        if (entry is StatusBarNotification) return entry
+        runCatching {
+            (entry.javaClass.getMethod("getSbn").invoke(entry) as? StatusBarNotification)?.let { return it }
+        }
+        var c: Class<*>? = entry.javaClass
+        while (c != null) {
+            for (fName in listOf("mSbn", "sbn")) {
+                val f = runCatching { c.getDeclaredField(fName) }.getOrNull() ?: continue
+                val v = runCatching { f.isAccessible = true; f.get(entry) }.getOrNull()
+                if (v is StatusBarNotification) return v
+            }
+            c = c.superclass
+        }
+        return null
     }
 
     private fun shouldMarkTakenSync(sbn: StatusBarNotification): Boolean {
@@ -560,34 +638,69 @@ class ColorOSIslandModule : XposedModule() {
     private fun isFinishedRecordingText(combinedLower: String): Boolean =
         combinedLower.contains("сохранен") ||
             combinedLower.contains("сохранён") ||
+            combinedLower.contains("сохранение") ||
+            combinedLower.contains("сохраняет") ||
+            combinedLower.contains("saving") ||
             combinedLower.contains("saved") ||
+            combinedLower.contains("обработк") ||
+            combinedLower.contains("processing") ||
             combinedLower.contains("завершен") ||
             combinedLower.contains("завершён") ||
             combinedLower.contains("finished") ||
             combinedLower.contains("completed") ||
+            combinedLower.contains("остановлен") ||
+            combinedLower.contains("stopped") ||
+            combinedLower.contains("отменен") ||
+            combinedLower.contains("отменён") ||
+            combinedLower.contains("canceled") ||
+            combinedLower.contains("cancelled") ||
+            combinedLower.contains("удален") ||
+            combinedLower.contains("удалён") ||
+            combinedLower.contains("deleted") ||
+            combinedLower.contains("экран записан") ||
+            combinedLower.contains("screen recorded") ||
+            combinedLower.contains("нажмите, чтобы посмотреть") ||
+            combinedLower.contains("tap to view") ||
+            combinedLower.contains("готово") ||
+            combinedLower.contains("ready") ||
             combinedLower.contains("поделиться") ||
             combinedLower.contains("share") ||
             combinedLower.contains("ошибка") ||
             combinedLower.contains("error")
 
+    private fun isRecordingCountdownText(combinedLower: String): Boolean =
+        combinedLower.contains("начнется через") ||
+            combinedLower.contains("начнётся через") ||
+            combinedLower.contains("will start in") ||
+            combinedLower.contains("starting in")
+
     private fun isFinishedRecordingNotification(sbn: StatusBarNotification, n: Notification): Boolean {
-        if (isOngoingNotif(n)) return false
         val extras = n.extras
         val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
         val body = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
         val combined = "$title $body ${sbn.tag ?: ""} ${n.channelId ?: ""}".lowercase(Locale.ROOT)
+        val pkgLower = (sbn.packageName ?: "").lowercase(Locale.ROOT)
         val isRecContext = combined.contains("screenrecord") ||
             combined.contains("screen_record") ||
             combined.contains("screen_recording") ||
+            combined.contains("recordingservice") ||
             combined.contains("видео с экрана") ||
             combined.contains("запись экрана") ||
+            combined.contains("экран записан") ||
+            combined.contains("запись остановлена") ||
+            combined.contains("запись сохранена") ||
             combined.contains("screen record") ||
-            sbn.packageName.lowercase(Locale.ROOT).contains("recorder")
-        return isRecContext && (isFinishedRecordingText(combined) || sbn.packageName == SYSTEMUI_PKG)
+            pkgLower.contains("recorder")
+        if (!isRecContext) return false
+        // Даже если промежуточное уведомление «Сохранение записи...» / «Saving...» помечено ongoing,
+        // сама запись уже завершена — немедленно гасим капсулу!
+        if (isFinishedRecordingText(combined)) return true
+        if (isOngoingNotif(n)) return false
+        return sbn.packageName == SYSTEMUI_PKG
     }
 
     private fun isRecordingNotification(sbn: StatusBarNotification, n: Notification): Boolean {
-        // Живая запись ВСЕГДА ongoing — завершённые уведомления «Видео сохранено» строго отсекаем!
+        // Живая запись ВСЕГДА ongoing — завершённые уведомления «Видео сохранено» / «Сохранение...» строго отсекаем!
         if (!isOngoingNotif(n)) return false
         val extras = n.extras
         val pkg = sbn.packageName.lowercase(Locale.ROOT)
@@ -599,6 +712,7 @@ class ColorOSIslandModule : XposedModule() {
         if (sbn.packageName == SYSTEMUI_PKG) {
             return combined.contains("screenrecord") ||
                 combined.contains("screen_record") ||
+                combined.contains("recordingservice") ||
                 combined.contains("запись экрана") ||
                 combined.contains("screen record") ||
                 combined.contains("screen_recording") ||
@@ -918,6 +1032,8 @@ class ColorOSIslandModule : XposedModule() {
                 windowMgr?.removeByKey(k)
             }
         }
+        // Гарантированно подчищаем все живые RECORDING-события этого пакета, даже если ключ сменился
+        windowMgr?.removeLiveByType(FluidType.RECORDING, pkg)
         syncAudioSpectrumState()
     }
 
@@ -927,10 +1043,14 @@ class ColorOSIslandModule : XposedModule() {
             ?: if (sbn.packageName == SYSTEMUI_PKG) "Запись экрана" else "Диктофон"
         val body = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
         val lower = "$title $body".lowercase(Locale.ROOT)
+        val isCountdown = isRecordingCountdownText(lower)
         val isPaused = lower.contains("пауз") || lower.contains("paused")
         val showChrono = extras?.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false) == true
         val timeBadge = TIME_PATTERN.find("$title $body")?.value ?: ""
-        val baseMs = if (n.`when` > 0L) {
+        val baseMs = if (isCountdown) {
+            liveStartTimeByKey.remove(sbn.key)
+            0L
+        } else if (n.`when` > 0L) {
             liveStartTimeByKey.getOrPut(sbn.key) { n.`when` }
         } else {
             liveStartTimeByKey.getOrPut(sbn.key) { System.currentTimeMillis() }
@@ -956,7 +1076,7 @@ class ColorOSIslandModule : XposedModule() {
                 icon = if (sbn.packageName == SYSTEMUI_PKG) null else loadNotifIcon(ctx, sbn, n),
                 openIntent = n.contentIntent,
                 persistent = true,
-                chronometerEnabled = !isPaused && (showChrono || timeBadge.isEmpty()),
+                chronometerEnabled = !isPaused && !isCountdown && (showChrono || timeBadge.isEmpty()),
                 chronometerCountDown = false,
                 chronometerBaseEpochMs = baseMs,
                 isVoiceRecording = isVoiceRec,
@@ -1200,6 +1320,18 @@ class ColorOSIslandModule : XposedModule() {
         )
     }
 
+    private fun handleNotificationRemovedByKey(key: String) {
+        synchronized(takenNotifKeys) { takenNotifKeys.remove(key) }
+        recentNotifs.remove(key)
+        activeCallNotifKeys.remove(key)
+        liveStartTimeByKey.remove(key)
+        for (set in activeRecordingKeysByPkg.values) {
+            set.remove(key)
+        }
+        windowMgr?.removeByKey(key)
+        syncAudioSpectrumState()
+    }
+
     private fun handleNotificationRemoved(sbn: StatusBarNotification) {
         val key = runCatching { sbn.key }.getOrNull() ?: return
         val pkg = runCatching { sbn.packageName }.getOrNull()
@@ -1207,7 +1339,10 @@ class ColorOSIslandModule : XposedModule() {
         recentNotifs.remove(key)
         activeCallNotifKeys.remove(key)
         liveStartTimeByKey.remove(key)
-        if (pkg != null) activeRecordingKeysByPkg[pkg]?.remove(key)
+        val wasRecordingKey = (pkg != null && activeRecordingKeysByPkg[pkg]?.remove(key) == true)
+        if (wasRecordingKey && pkg != null && activeRecordingKeysByPkg[pkg].isNullOrEmpty()) {
+            activeRecordingKeysByPkg.remove(pkg)
+        }
         windowMgr?.removeByKey(key)
         val curMediaPkg = runCatching { activeMediaController?.packageName }.getOrNull()
         val wasMediaNotif = runCatching {
@@ -2317,7 +2452,8 @@ class ColorOSIslandModule : XposedModule() {
     }
 
     private fun publishPrivacyState() {
-        if (SystemClock.elapsedRealtime() - lastNativePrivacyMs < 3000L) return
+        // Если нативный PrivacyItemController уже подключён и отдавал события, не перетираем его фолбэком
+        if (nativePrivacyActive) return
         val camActive = activeCameraIds.any { id -> !(torchEnabledNow && id == torchCameraId) }
         windowMgr?.setPrivacyIndicators(camActive, privacyMicActive)
     }
@@ -2523,10 +2659,58 @@ class ColorOSIslandModule : XposedModule() {
             if (typeName.contains("CAMERA", ignoreCase = true)) camActive = true
             if (typeName.contains("MICROPHONE", ignoreCase = true)) micActive = true
         }
+        nativePrivacyActive = true
         lastNativePrivacyMs = SystemClock.elapsedRealtime()
         main.post {
             windowMgr?.setPrivacyIndicators(camActive, micActive)
         }
+    }
+
+    private fun installScreenRecordControllerHook(loader: ClassLoader) {
+        var hooked = 0
+        val classes = listOf(
+            "com.android.systemui.screenrecord.RecordingController",
+            "com.android.systemui.screenrecord.ScreenRecordController",
+            "com.android.systemui.screenrecord.service.ScreenRecordingService"
+        )
+        for (clsName in classes) {
+            val cls = runCatching { loader.loadClass(clsName) }.getOrNull() ?: continue
+            for (m in cls.declaredMethods) {
+                if (m.isSynthetic || m.isBridge) continue
+                when (m.name) {
+                    "updateState" -> {
+                        val boolIdx = m.parameterTypes.indexOfFirst {
+                            it == Boolean::class.javaPrimitiveType || it == Boolean::class.java
+                        }
+                        if (boolIdx < 0) continue
+                        runCatching {
+                            m.isAccessible = true
+                            hook(m).intercept { chain ->
+                                val res = chain.proceed()
+                                val isRecording = chain.args.getOrNull(boolIdx) as? Boolean
+                                if (isRecording == false) {
+                                    main.post { clearRecordingsForPackage(SYSTEMUI_PKG) }
+                                }
+                                res
+                            }
+                            hooked++
+                        }
+                    }
+                    "stopRecording", "cancelCountdown" -> {
+                        runCatching {
+                            m.isAccessible = true
+                            hook(m).intercept { chain ->
+                                val res = chain.proceed()
+                                main.post { clearRecordingsForPackage(SYSTEMUI_PKG) }
+                                res
+                            }
+                            hooked++
+                        }
+                    }
+                }
+            }
+        }
+        Log.i(TAG, "SystemUI RecordingController hooks attached: $hooked")
     }
 
     private fun installFlashlightControllerHook(loader: ClassLoader) {

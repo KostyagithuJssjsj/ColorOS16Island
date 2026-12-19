@@ -527,7 +527,11 @@ class FluidWindowManager(private val context: Context) {
         main.post {
             if (keyguardLocked == locked) return@post
             keyguardLocked = locked
-            // На экране блокировки (keyguardLocked=true) шторка всегда 1.0 — не скрываем остров!
+            // При разблокировке сбрасываем shadeExpansion=0 (на экране блокировки шторка SystemUI=1.0,
+            // иначе сразу после анлока остров мгновенно скрылся бы с alpha=0)
+            if (!locked) {
+                shadeExpansion = 0f
+            }
             view.setShadeExpansion(if (locked) 0f else shadeExpansion)
             renderTopEvent(allowExpandIncoming = false)
         }
@@ -706,6 +710,29 @@ class FluidWindowManager(private val context: Context) {
     fun removeByKey(key: String) {
         main.post {
             dismissByKeyInternal(key)
+        }
+    }
+
+    fun removeLiveByType(type: FluidType, packageName: String? = null) {
+        main.post {
+            var changed = false
+            val it = liveActivities.entries.iterator()
+            while (it.hasNext()) {
+                val (k, ev) = it.next()
+                if (ev.type == type && (packageName == null || ev.packageName == packageName)) {
+                    it.remove()
+                    liveKeyIndex.remove(k)
+                    if (pinnedLiveKey == k) pinnedLiveKey = null
+                    changed = true
+                }
+            }
+            if (transientStack.removeAll { it.event.type == type && (packageName == null || it.event.packageName == packageName) }) {
+                rescheduleTransientTicker()
+                changed = true
+            }
+            if (changed) {
+                renderTopEvent(allowExpandIncoming = false)
+            }
         }
     }
 

@@ -75,14 +75,24 @@ object TapasDeviceProfile {
         val maxCutoutH = (safeScreenW * 0.22f).toInt().coerceAtLeast(180)
 
         if (cutout != null) {
-            // API 31+: cutoutPath gives the actual physical hole without top bezel padding
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val topRect: Rect? = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cutout.boundingRectTop
+                } else {
+                    cutout.boundingRects.firstOrNull { it.top <= 4 && !it.isEmpty }
+                }
+            }.getOrNull()
+
+            // API 31+: cutoutPath gives the actual physical hole without top bezel padding,
+            // но используем его только если действительно есть верхний вырез (иначе в landscape боковой вырез сбивает centerY)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && topRect != null && !topRect.isEmpty) {
+                val topRectF = RectF(topRect)
                 val pathBounds = runCatching {
                     val path = cutout.cutoutPath ?: return@runCatching null
                     val rf = RectF()
                     @Suppress("DEPRECATION")
                     path.computeBounds(rf, true)
-                    if (!rf.isEmpty && rf.top < safeScreenW * 0.20f && rf.height() in 10f..maxCutoutH.toFloat()) rf else null
+                    if (!rf.isEmpty && RectF.intersects(rf, topRectF) && rf.top < safeScreenW * 0.20f && rf.height() in 10f..maxCutoutH.toFloat()) rf else null
                 }.getOrNull()
                 if (pathBounds != null) {
                     val safeCy = pathBounds.centerY().coerceIn(minCy, maxCy)
@@ -100,14 +110,6 @@ object TapasDeviceProfile {
                     )
                 }
             }
-
-            val topRect: Rect? = runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    cutout.boundingRectTop
-                } else {
-                    cutout.boundingRects.firstOrNull { it.top <= 4 && !it.isEmpty }
-                }
-            }.getOrNull()
 
             if (topRect != null && !topRect.isEmpty && topRect.height() in 12..maxCutoutH) {
                 val rectH = topRect.height().toFloat()

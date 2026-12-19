@@ -525,10 +525,12 @@ class MainActivity : Activity() {
     private fun runSuCommand(cmd: String): Boolean {
         var proc: Process? = null
         return runCatching {
-            val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+            val p = ProcessBuilder("su", "-c", cmd)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
             proc = p
             runCatching { p.outputStream.close() }
-            runCatching { p.inputStream.bufferedReader().use { it.readText() } }
             val finished = p.waitFor(3, TimeUnit.SECONDS)
             if (!finished) {
                 p.destroyForcibly()
@@ -578,7 +580,7 @@ class MainActivity : Activity() {
     private fun restartSystemUiRoot() {
         val appCtx = applicationContext
         suExecutor.execute {
-            val ok = runSuCommand("pkill -x com.android.systemui || killall com.android.systemui")
+            val ok = runSuCommand("pkill -xf com.android.systemui || killall com.android.systemui")
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 Toast.makeText(
                     appCtx,

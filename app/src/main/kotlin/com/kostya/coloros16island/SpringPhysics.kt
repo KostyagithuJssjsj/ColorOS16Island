@@ -184,14 +184,22 @@ class SpringDriver(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var running = false
     private var frameScheduled = false
+    private var wokenInTick = false
     private var lastFrameNs = 0L
     private var startNs = 0L
+    private val wakeRunnable = Runnable { wake() }
+    private val stopRunnable = Runnable { stop() }
 
     fun wake() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { wake() }
+            mainHandler.removeCallbacks(stopRunnable)
+            mainHandler.removeCallbacks(wakeRunnable)
+            mainHandler.post(wakeRunnable)
             return
         }
+        mainHandler.removeCallbacks(stopRunnable)
+        mainHandler.removeCallbacks(wakeRunnable)
+        wokenInTick = true
         if (running && frameScheduled) return
         running = true
         lastFrameNs = 0L
@@ -203,10 +211,15 @@ class SpringDriver(
 
     fun stop() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { stop() }
+            mainHandler.removeCallbacks(wakeRunnable)
+            mainHandler.removeCallbacks(stopRunnable)
+            mainHandler.post(stopRunnable)
             return
         }
+        mainHandler.removeCallbacks(wakeRunnable)
+        mainHandler.removeCallbacks(stopRunnable)
         running = false
+        wokenInTick = false
         if (frameScheduled) {
             frameScheduled = false
             Choreographer.getInstance().removeFrameCallback(this)
@@ -242,18 +255,24 @@ class SpringDriver(
     }
 
     private fun dispatchTick(dt: Float, elapsed: Float) {
+        wokenInTick = false
         val keepGoing = try {
             onTick(dt, elapsed)
         } catch (t: Throwable) {
             Log.e(TAG, "SpringDriver tick failed", t)
             running = false
+            wokenInTick = false
             lastFrameNs = 0L
             false
         }
-        if (keepGoing && running) {
+        if ((keepGoing || wokenInTick) && running) {
             scheduleNextIfRunning()
-        } else if (!keepGoing) {
+        } else if (!keepGoing && !wokenInTick) {
             running = false
+            if (frameScheduled) {
+                frameScheduled = false
+                Choreographer.getInstance().removeFrameCallback(this)
+            }
             lastFrameNs = 0L
         }
     }

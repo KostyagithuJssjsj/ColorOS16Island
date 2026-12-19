@@ -193,6 +193,7 @@ class ControlCenterView(context: Context) : View(context) {
     private val clockRefreshRunnable = object : Runnable {
         override fun run() {
             if (visibility == View.VISIBLE && isOpenOrOpening()) {
+                syncDateTimeFormatters()
                 invalidate()
                 scheduleMinuteClockTick()
             }
@@ -665,7 +666,6 @@ class ControlCenterView(context: Context) : View(context) {
     }
 
     private fun drawHeader(canvas: Canvas, alphaF: Float, alpha: Int) {
-        syncDateTimeFormatters()
         nowDate.time = System.currentTimeMillis()
         val timeStr = timeFmt.format(nowDate)
         val dateStr = dateFmt.format(nowDate).replaceFirstChar { it.uppercase() }
@@ -714,15 +714,18 @@ class ControlCenterView(context: Context) : View(context) {
             fillPaint
         )
 
+        val batFm = tpBatPct.fontMetrics
+        val batTextBaseline = cy - (batFm.ascent + batFm.descent) * 0.5f
         if (state.charging) {
-            drawOneUi8Icon(canvas, "oneui8_ic_battery_bolt", batLeft + dp(8.5f), cy, dp(11f), 0xFF0B140E.toInt(), alpha)
+            val boltSize = min(dp(11f), batH * 0.68f)
+            drawOneUi8Icon(canvas, "oneui8_ic_battery_bolt", batLeft + dp(8.5f), cy, boltSize, 0xFF0B140E.toInt(), alpha)
             tpBatPct.color = 0xFF0B140E.toInt()
             tpBatPct.alpha = alpha
-            canvas.drawText("${state.batteryPct}", batLeft + batW * 0.62f, cy + dp(3.8f), tpBatPct)
+            canvas.drawText("${state.batteryPct}", batLeft + batW * 0.62f, batTextBaseline, tpBatPct)
         } else {
             tpBatPct.color = if (state.batteryPct <= 15) Color.WHITE else 0xFF101216.toInt()
             tpBatPct.alpha = alpha
-            canvas.drawText("${state.batteryPct}", tmpRect.centerX(), cy + dp(3.8f), tpBatPct)
+            canvas.drawText("${state.batteryPct}", tmpRect.centerX(), batTextBaseline, tpBatPct)
         }
 
         // Кнопка Питание (Samsung ic_settings_power)
@@ -742,7 +745,8 @@ class ControlCenterView(context: Context) : View(context) {
         val bg = if (pressed) 0x4DFFFFFF else 0x1EFFFFFF
         fillPaint.color = mulAlpha(bg, alphaF)
         canvas.drawCircle(rect.centerX(), rect.centerY(), rect.width() * 0.5f, fillPaint)
-        drawOneUi8Icon(canvas, iconRes, rect.centerX(), rect.centerY(), dp(20f), Color.WHITE, alpha)
+        val iconSz = min(dp(20f), rect.height() * 0.58f)
+        drawOneUi8Icon(canvas, iconRes, rect.centerX(), rect.centerY(), iconSz, Color.WHITE, alpha)
     }
 
     private fun drawTopConnectivityPills(canvas: Canvas, alphaF: Float, alpha: Int) {
@@ -786,25 +790,34 @@ class ControlCenterView(context: Context) : View(context) {
         val bg = if (active) ONEUI_BLUE else ONEUI_CARD_BG
         drawOneUiCard(canvas, rect, bg, alphaF, customRadius = rect.height() * 0.5f)
 
-        val badgeR = dp(20f)
-        val badgeCx = rect.left + dp(14f) + badgeR
+        val badgeR = min(dp(20f), rect.height() * 0.36f)
+        val badgeCx = rect.left + vdp(14f).coerceAtLeast(dp(8f)) + badgeR
         val badgeCy = rect.centerY()
         fillPaint.color = mulAlpha(if (active) 0x33FFFFFF else ONEUI_TILE_OFF_BG, alphaF)
         canvas.drawCircle(badgeCx, badgeCy, badgeR, fillPaint)
 
         // Оригинальная 42dp Samsung One UI 8 иконка Wi-Fi / Bluetooth
-        drawOneUi8Icon(canvas, iconRes, badgeCx, badgeCy, dp(26f), Color.WHITE, alpha)
+        val iconSz = min(dp(26f), badgeR * 1.35f)
+        drawOneUi8Icon(canvas, iconRes, badgeCx, badgeCy, iconSz, Color.WHITE, alpha)
 
         val textLeft = badgeCx + badgeR + dp(10f)
-        val maxTextW = (rect.right - dp(14f) - textLeft).coerceAtLeast(dp(40f))
+        val maxTextW = (rect.right - dp(12f) - textLeft).coerceAtLeast(dp(40f))
+
+        val tFm = tpPillTitle.fontMetrics
+        val sFm = tpPillSub.fontMetrics
+        val tH = tFm.descent - tFm.ascent
+        val sH = sFm.descent - sFm.ascent
+        val lineGap = vdp(2f)
+        val totalH = tH + lineGap + sH
+        val blockTop = badgeCy - totalH * 0.5f
 
         tpPillTitle.color = mulAlpha(Color.WHITE, alphaF)
         val tEllip = TextUtils.ellipsize(title, tpPillTitle, maxTextW, TextUtils.TruncateAt.END).toString()
-        canvas.drawText(tEllip, textLeft, badgeCy - vdp(2f), tpPillTitle)
+        canvas.drawText(tEllip, textLeft, blockTop - tFm.ascent, tpPillTitle)
 
         tpPillSub.color = mulAlpha(if (active) 0xE6FFFFFF.toInt() else 0xA6FFFFFF.toInt(), alphaF)
         val sEllip = TextUtils.ellipsize(subtitle, tpPillSub, maxTextW, TextUtils.TruncateAt.END).toString()
-        canvas.drawText(sEllip, textLeft, badgeCy + vdp(14f), tpPillSub)
+        canvas.drawText(sEllip, textLeft, blockTop + tH + lineGap - sFm.ascent, tpPillSub)
 
         canvas.restore()
     }
@@ -865,9 +878,12 @@ class ControlCenterView(context: Context) : View(context) {
                 else -> "oneui8_ic_camera"
             }
             val is42Viewport = i in listOf(0, 1, 7, 8, 10, 11)
-            val iconSize = if (is42Viewport) dp(28f) else dp(23f)
-
             val circle = tileCircles[i]
+            val iconSize = if (is42Viewport) {
+                min(dp(28f), circle.width() * 0.58f)
+            } else {
+                min(dp(23f), circle.width() * 0.48f)
+            }
             val pressed = pressedHit == HIT_TILE_BASE + i
             val scale = if (pressed) 0.90f else 1f
             canvas.save()
@@ -927,7 +943,11 @@ class ControlCenterView(context: Context) : View(context) {
             v <= 0.01f -> "oneui8_ic_volume_mute"
             else -> "oneui8_ic_volume"
         }
-        val iconSize = if (isBrightness) dp(26f) else dp(21f)
+        val iconSize = if (isBrightness) {
+            min(dp(26f), rect.height() * 0.64f)
+        } else {
+            min(dp(21f), rect.height() * 0.54f)
+        }
         drawOneUi8Icon(canvas, iconRes, iconCx, iconCy, iconSize, ONEUI_TILE_ON_ICON, alpha)
 
         // Процент справа
@@ -958,16 +978,18 @@ class ControlCenterView(context: Context) : View(context) {
         if (scale != 1f) canvas.scale(scale, scale, rect.centerX(), rect.centerY())
 
         drawOneUiCard(canvas, rect, ONEUI_CARD_BG, alphaF, customRadius = rect.height() * 0.5f)
-        val iconCx = rect.left + dp(28f)
+        val iconSz = min(dp(26f), rect.height() * 0.52f)
+        val iconCx = rect.left + vdp(28f).coerceAtLeast(iconSz * 0.75f)
         val iconCy = rect.centerY()
-        drawOneUi8Icon(canvas, iconRes, iconCx, iconCy, dp(26f), Color.WHITE, alpha)
+        drawOneUi8Icon(canvas, iconRes, iconCx, iconCy, iconSz, Color.WHITE, alpha)
 
         tpPillTitle.color = Color.WHITE
         tpPillTitle.alpha = alpha
-        val textL = iconCx + dp(18f)
-        val maxW = (rect.right - dp(14f) - textL).coerceAtLeast(dp(40f))
+        val textL = iconCx + iconSz * 0.5f + dp(8f)
+        val maxW = (rect.right - dp(12f) - textL).coerceAtLeast(dp(40f))
         val ellip = TextUtils.ellipsize(title, tpPillTitle, maxW, TextUtils.TruncateAt.END).toString()
-        canvas.drawText(ellip, textL, iconCy + dp(5f), tpPillTitle)
+        val fm = tpPillTitle.fontMetrics
+        canvas.drawText(ellip, textL, iconCy - (fm.ascent + fm.descent) * 0.5f, tpPillTitle)
 
         canvas.restore()
     }
@@ -1100,7 +1122,7 @@ class ControlCenterView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (visibility != View.VISIBLE || (!openTarget && !interactivePull)) return false
+        if (visibility != View.VISIBLE || !openTarget || interactivePull) return false
         return try {
             handleTouchEvent(event)
         } catch (t: Throwable) {

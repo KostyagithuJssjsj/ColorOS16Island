@@ -1,15 +1,21 @@
 package com.kostya.coloros16island
 
 import android.content.res.AssetManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.ColorFilter
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
 import android.graphics.RectF
+import android.graphics.drawable.Drawable
+import android.util.Base64
 import android.util.Log
+import com.airbnb.lottie.ImageAssetDelegate
 import com.airbnb.lottie.LottieComposition
 import com.airbnb.lottie.LottieCompositionFactory
 import com.airbnb.lottie.LottieDrawable
+import com.airbnb.lottie.LottieImageAsset
 import com.airbnb.lottie.LottieProperty
 import com.airbnb.lottie.model.KeyPath
 import com.airbnb.lottie.value.LottieValueCallback
@@ -29,18 +35,56 @@ object ColorOSLottieEngine {
 
     private val compositionCache = ConcurrentHashMap<String, LottieComposition>()
     private val failedKeys = ConcurrentHashMap.newKeySet<String>()
+    private val embeddedImageCache = ConcurrentHashMap<String, Bitmap>()
+
+    private val noopDrawableCallback = object : Drawable.Callback {
+        override fun invalidateDrawable(who: Drawable) = Unit
+        override fun scheduleDrawable(who: Drawable, what: Runnable, `when`: Long) = Unit
+        override fun unscheduleDrawable(who: Drawable, what: Runnable) = Unit
+    }
+
+    fun clearFailed() {
+        failedKeys.clear()
+    }
+
+    private fun decodeEmbeddedDataUri(asset: LottieImageAsset): Bitmap? {
+        val fileName = asset.fileName ?: return null
+        if (!fileName.startsWith("data:") || !fileName.contains("base64,")) return null
+        val cacheKey = "${asset.id}_${fileName.hashCode()}"
+        embeddedImageCache[cacheKey]?.let { if (!it.isRecycled) return it }
+        val bmp = runCatching {
+            val base64Part = fileName.substringAfter("base64,")
+            val bytes = Base64.decode(base64Part, Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }.onFailure {
+            Log.w(TAG, "ColorOSLottie base64 decode failed (${asset.id}): ${it.message}")
+        }.getOrNull()
+        if (bmp != null) {
+            embeddedImageCache[cacheKey] = bmp
+        }
+        return bmp
+    }
 
     fun preload(assets: AssetManager, assetPath: String): LottieComposition? {
         compositionCache[assetPath]?.let { return it }
         if (failedKeys.contains(assetPath)) return null
         val comp = runCatching {
             assets.open(assetPath).use { stream ->
-                LottieCompositionFactory.fromJsonInputStreamSync(stream, assetPath).value
+                val result = LottieCompositionFactory.fromJsonInputStreamSync(stream, assetPath)
+                if (result.exception != null) {
+                    Log.w(TAG, "ColorOSLottie parse error ($assetPath): ${result.exception?.message}")
+                }
+                result.value
             }
         }.onFailure { err ->
             Log.w(TAG, "ColorOSLottie preload failed ($assetPath): ${err.message}")
         }.getOrNull()
         if (comp != null) {
+            for (img in comp.images.values) {
+                decodeEmbeddedDataUri(img)?.let { bmp ->
+                    img.bitmap = bmp
+                }
+            }
             compositionCache.putIfAbsent(assetPath, comp)
         } else {
             failedKeys.add(assetPath)
@@ -61,6 +105,11 @@ object ColorOSLottieEngine {
         var loop: Boolean = false
     ) {
         private val drawable = LottieDrawable().apply {
+            // Без Callback LottieDrawable.getImageAssetManager() возвращает null и не рисует base64-слои (op_vibrate.json)
+            callback = noopDrawableCallback
+            setImageAssetDelegate(ImageAssetDelegate { asset ->
+                asset.bitmap ?: decodeEmbeddedDataUri(asset)
+            })
             setComposition(composition)
             setApplyingOpacityToLayersEnabled(true)
         }
@@ -98,8 +147,6 @@ object ColorOSLottieEngine {
 
         fun setTint(color: Int) {
             if (tintApplied && lastTint == color) return
-            lastTint = color
-            tintApplied = true
             runCatching {
                 val filter: ColorFilter = PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN)
                 drawable.addValueCallback(
@@ -107,6 +154,8 @@ object ColorOSLottieEngine {
                     LottieProperty.COLOR_FILTER,
                     LottieValueCallback(filter)
                 )
+                lastTint = color
+                tintApplied = true
             }
         }
 

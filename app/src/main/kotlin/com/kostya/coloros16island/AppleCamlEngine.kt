@@ -136,7 +136,7 @@ object AppleCamlEngine {
                             }
                         }
                     } else {
-                        tok.toFloatOrNull()?.let { nums.add(it) }
+                        tok.toFiniteFloatOrNull()?.let { nums.add(it) }
                     }
                 }
                 return if (out.isEmpty()) null else ParsedPath(out)
@@ -485,10 +485,11 @@ object AppleCamlEngine {
     private fun parseLayer(
         parser: XmlPullParser,
         outStates: MutableMap<String, StateDef>,
-        outTransitions: MutableList<TransitionDef>
+        outTransitions: MutableList<TransitionDef>,
+        kindOverride: LayerKind? = null
     ): LayerDef {
         val tag = parser.name
-        val kind = when (tag) {
+        val kind = kindOverride ?: when (tag) {
             "CAShapeLayer" -> LayerKind.SHAPE
             "CAGradientLayer" -> LayerKind.GRADIENT
             "CATextLayer" -> LayerKind.TEXT
@@ -577,17 +578,25 @@ object AppleCamlEngine {
 
             when (parser.name) {
                 "backgroundColor" -> {
-                    parseColor(
-                        parser.getAttributeValue(null, "value"),
-                        parser.getAttributeValue(null, "opacity")
-                    )?.let { bgColor = it }
+                    if (parser.getAttributeValue(null, "type") == "nil") {
+                        bgColor = null
+                    } else {
+                        parseColor(
+                            parser.getAttributeValue(null, "value"),
+                            parser.getAttributeValue(null, "opacity")
+                        )?.let { bgColor = it }
+                    }
                     skipElement(parser)
                 }
                 "borderColor" -> {
-                    parseColor(
-                        parser.getAttributeValue(null, "value"),
-                        parser.getAttributeValue(null, "opacity")
-                    )?.let { borderColor = it }
+                    if (parser.getAttributeValue(null, "type") == "nil") {
+                        borderColor = null
+                    } else {
+                        parseColor(
+                            parser.getAttributeValue(null, "value"),
+                            parser.getAttributeValue(null, "opacity")
+                        )?.let { borderColor = it }
+                    }
                     skipElement(parser)
                 }
                 "fillColor" -> {
@@ -613,10 +622,14 @@ object AppleCamlEngine {
                     skipElement(parser)
                 }
                 "foregroundColor" -> {
-                    parseColor(
-                        parser.getAttributeValue(null, "value"),
-                        parser.getAttributeValue(null, "opacity")
-                    )?.let { foregroundColor = it }
+                    if (parser.getAttributeValue(null, "type") == "nil") {
+                        foregroundColor = null
+                    } else {
+                        parseColor(
+                            parser.getAttributeValue(null, "value"),
+                            parser.getAttributeValue(null, "opacity")
+                        )?.let { foregroundColor = it }
+                    }
                     skipElement(parser)
                 }
                 "string" -> {
@@ -753,19 +766,13 @@ object AppleCamlEngine {
         outTransitions: MutableList<TransitionDef>
     ): LayerDef {
         val maskType = parser.getAttributeValue(null, "type") ?: "CALayer"
-        val layer = parseLayer(parser, outStates, outTransitions)
         val kind = when (maskType) {
             "CAShapeLayer" -> LayerKind.SHAPE
             "CAGradientLayer" -> LayerKind.GRADIENT
             "CATextLayer" -> LayerKind.TEXT
             else -> LayerKind.CALAYER
         }
-        val fixedFill = if (kind == LayerKind.SHAPE && layer.fillColor == null && layer.strokeColor == null) {
-            Color.BLACK
-        } else {
-            layer.fillColor
-        }
-        return layer.copy(kind = kind, fillColor = fixedFill)
+        return parseLayer(parser, outStates, outTransitions, kindOverride = kind)
     }
 
     private fun parseColorsBlock(parser: XmlPullParser, out: MutableList<Int>) {
@@ -922,7 +929,7 @@ object AppleCamlEngine {
                         val ke = parser.next()
                         if (ke == XmlPullParser.END_DOCUMENT || (ke == XmlPullParser.END_TAG && parser.depth == kd)) break
                         if (ke == XmlPullParser.START_TAG) {
-                            parser.getAttributeValue(null, "value")?.toFloatOrNull()?.let { list.add(it) }
+                            parser.getAttributeValue(null, "value").toFiniteFloatOrNull()?.let { list.add(it) }
                             skipElement(parser)
                         }
                     }
@@ -1193,7 +1200,9 @@ object AppleCamlEngine {
         var cachedBiasFilter: ColorMatrixColorFilter? = null
         var cachedMulColor: Int = 0
         var cachedMulFilter: PorterDuffColorFilter? = null
-        var cachedGradKey: Long = 0L
+        var cachedGradW: Float = Float.NaN
+        var cachedGradH: Float = Float.NaN
+        var cachedGradColors: IntArray? = null
         var cachedGradShader: LinearGradient? = null
     }
 
@@ -1348,7 +1357,7 @@ object AppleCamlEngine {
 
             for (k in allModifiedKeys) {
                 val rt = byId[k.first] ?: continue
-                val fromV = prevSnapshot[k] ?: readProperty(rt, k.second)
+                val fromV = if (prevSnapshot.containsKey(k)) prevSnapshot[k] else readProperty(rt, k.second)
                 val toV = if (resolvedTargets.containsKey(k)) {
                     resolvedTargets[k]
                 } else {
@@ -1637,8 +1646,8 @@ object AppleCamlEngine {
             when {
                 fromV is Float && toV is Float -> writeProperty(rt, keyPath, fromV + (toV - fromV) * t)
                 fromV is Int && toV is Int -> writeProperty(rt, keyPath, ColorSpring.lerpColor(fromV, toV, t))
-                fromV is Int && toV == null -> writeProperty(rt, keyPath, ColorSpring.lerpColor(fromV, fromV and 0x00FFFFFF, t))
-                fromV == null && toV is Int -> writeProperty(rt, keyPath, ColorSpring.lerpColor(toV and 0x00FFFFFF, toV, t))
+                fromV is Int && toV == null -> writeProperty(rt, keyPath, if (t >= 1f) null else ColorSpring.lerpColor(fromV, fromV and 0x00FFFFFF, t))
+                fromV == null && toV is Int -> writeProperty(rt, keyPath, if (t <= 0f) null else ColorSpring.lerpColor(toV and 0x00FFFFFF, toV, t))
                 fromV is FloatArray && toV is FloatArray && fromV.size >= 2 && toV.size >= 2 -> {
                     writeProperty(
                         rt,
@@ -1671,10 +1680,10 @@ object AppleCamlEngine {
             "cornerRadius" -> rt.cornerRadius
             "borderWidth" -> rt.borderWidth
             "backgroundColor" -> rt.backgroundColor
-            "borderColor" -> rt.borderColor ?: Color.TRANSPARENT
-            "fillColor" -> rt.fillColor ?: Color.TRANSPARENT
-            "strokeColor" -> rt.strokeColor ?: Color.TRANSPARENT
-            "foregroundColor" -> rt.foregroundColor ?: Color.WHITE
+            "borderColor" -> rt.borderColor
+            "fillColor" -> rt.fillColor
+            "strokeColor" -> rt.strokeColor
+            "foregroundColor" -> rt.foregroundColor
             "transform.scale.x" -> rt.scaleX
             "transform.scale.y" -> rt.scaleY
             "transform.scale.xy" -> rt.scaleX
@@ -1831,6 +1840,9 @@ object AppleCamlEngine {
             }
 
             // Apply 3D or 2D layer transform around anchorPoint
+            if (rt.def.transform.tx != 0f || rt.def.transform.ty != 0f) {
+                canvas.translate(rt.def.transform.tx, rt.def.transform.ty)
+            }
             if (abs(rt.rotXRad) > 0.001f || abs(rt.rotYRad) > 0.001f) {
                 camera3d.save()
                 camera3d.rotateX(Math.toDegrees(rt.rotXRad.toDouble()).toFloat())
@@ -1919,31 +1931,27 @@ object AppleCamlEngine {
                 val itf = rt.def.instanceTransform
                 val rcx = rt.def.boundsX + rt.boundsW * rt.def.anchorX
                 val rcy = rt.def.boundsY + rt.boundsH * rt.def.anchorY
+                val stepDeg = if (itf != null && abs(itf.rotZRad) > 0.0005f) {
+                    Math.toDegrees(itf.rotZRad.toDouble()).toFloat()
+                } else 0f
+                val hasStepScale = itf != null && (itf.scaleX != 1f || itf.scaleY != 1f) &&
+                    itf.scaleX.isFinite() && itf.scaleY.isFinite()
+                val hasStepTrans = itf != null && (itf.tx != 0f || itf.ty != 0f)
+                val outerSave = canvas.save()
                 for (inst in 0 until count) {
-                    val rSave = canvas.save()
                     if (inst > 0 && itf != null) {
-                        if (itf.tx != 0f || itf.ty != 0f) {
-                            canvas.translate(itf.tx * inst, itf.ty * inst)
-                        }
+                        // CoreAnimation применяет instanceTransform итеративно (M^inst)
                         canvas.translate(rcx, rcy)
-                        if (abs(itf.rotZRad) > 0.0005f) {
-                            val deg = Math.toDegrees((itf.rotZRad * inst).toDouble()).toFloat()
-                            canvas.rotate(deg)
-                        }
-                        if (itf.scaleX != 1f || itf.scaleY != 1f) {
-                            val sx = Math.pow(itf.scaleX.toDouble(), inst.toDouble()).toFloat()
-                            val sy = Math.pow(itf.scaleY.toDouble(), inst.toDouble()).toFloat()
-                            if (sx.isFinite() && sy.isFinite() && abs(sx) < 100f && abs(sy) < 100f) {
-                                canvas.scale(sx, sy)
-                            }
-                        }
+                        if (hasStepTrans) canvas.translate(itf.tx, itf.ty)
+                        if (stepDeg != 0f) canvas.rotate(stepDeg)
+                        if (hasStepScale) canvas.scale(itf.scaleX, itf.scaleY)
                         canvas.translate(-rcx, -rcy)
                     }
                     for (child in rt.sublayers) {
                         drawLayerTree(canvas, child, drawAlpha, isRoot = false, yUp = childYUp, portalDepth = portalDepth)
                     }
-                    canvas.restoreToCount(rSave)
                 }
+                canvas.restoreToCount(outerSave)
             } else {
                 for (child in rt.sublayers) {
                     drawLayerTree(canvas, child, drawAlpha, isRoot = false, yUp = childYUp, portalDepth = portalDepth)
@@ -2183,12 +2191,12 @@ object AppleCamlEngine {
                 val y0 = by + bh * rt.def.startY
                 val x1 = bx + bw * rt.def.endX
                 val y1 = by + bh * rt.def.endY
-                val gKey = (bw.toBits().toLong() shl 32) xor
-                    (bh.toBits().toLong() and 0xFFFFFFFFL) xor
-                    (rt.gradientColors[0].toLong() shl 16) xor
-                    rt.gradientColors[rt.gradientColors.lastIndex].toLong()
-                if (rt.cachedGradShader == null || rt.cachedGradKey != gKey) {
-                    rt.cachedGradKey = gKey
+                if (rt.cachedGradShader == null || rt.cachedGradW != bw || rt.cachedGradH != bh ||
+                    rt.cachedGradColors == null || !rt.gradientColors.contentEquals(rt.cachedGradColors)
+                ) {
+                    rt.cachedGradW = bw
+                    rt.cachedGradH = bh
+                    rt.cachedGradColors = rt.gradientColors.copyOf()
                     rt.cachedGradShader = LinearGradient(x0, y0, x1, y1, rt.gradientColors, null, Shader.TileMode.CLAMP)
                 }
                 fillPaint.shader = rt.cachedGradShader

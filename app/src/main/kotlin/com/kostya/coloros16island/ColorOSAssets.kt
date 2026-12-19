@@ -78,6 +78,10 @@ object ColorOSAssets {
 
     private val camlCache = ConcurrentHashMap<String, AppleCamlEngine.CamlPackageDef>()
     private val missingCamlKeys = ConcurrentHashMap.newKeySet<String>()
+    private val moduleLoadLock = Any()
+    private val preloadExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "FluidAssetsPreload").apply { isDaemon = true }
+    }
     @Volatile private var moduleAssetManager: android.content.res.AssetManager? = null
     @Volatile private var moduleContext: Context? = null
     @Volatile private var lastModuleLoadAttemptMs = 0L
@@ -87,34 +91,46 @@ object ColorOSAssets {
 
     fun loadFromModule(sysuiContext: Context) {
         if (moduleContext != null && moduleAssetManager != null) return
-        val now = SystemClock.elapsedRealtime()
-        if (lastModuleLoadAttemptMs != 0L && now - lastModuleLoadAttemptMs < MODULE_LOAD_RETRY_MS) return
-        lastModuleLoadAttemptMs = now
+        val assetsToPreload: android.content.res.AssetManager? = synchronized(moduleLoadLock) {
+            if (moduleContext != null && moduleAssetManager != null) return@synchronized null
+            val now = SystemClock.elapsedRealtime()
+            if (lastModuleLoadAttemptMs != 0L && now - lastModuleLoadAttemptMs < MODULE_LOAD_RETRY_MS) {
+                return@synchronized null
+            }
+            lastModuleLoadAttemptMs = now
 
-        runCatching {
-            val baseCtx = sysuiContext.applicationContext ?: sysuiContext
-            val modCtx = if (baseCtx.packageName == MODULE_PKG) {
-                baseCtx
-            } else {
-                baseCtx.createPackageContext(MODULE_PKG, Context.CONTEXT_IGNORE_SECURITY)
+            runCatching {
+                val baseCtx = sysuiContext.applicationContext ?: sysuiContext
+                val modCtx = if (baseCtx.packageName == MODULE_PKG) {
+                    baseCtx
+                } else {
+                    baseCtx.createPackageContext(MODULE_PKG, Context.CONTEXT_IGNORE_SECURITY)
+                }
+                val assets = modCtx.assets
+                missingCamlKeys.clear()
+                missingOneUiIcons.clear()
+                ColorOSLottieEngine.clearFailed()
+                sansRegular = Typeface.create(Typeface.SANS_SERIF, 400, false)
+                sansMedium = Typeface.create(Typeface.SANS_SERIF, 500, false)
+                sansBold = Typeface.create(Typeface.SANS_SERIF, 600, false)
+                chargeFont = runCatching {
+                    Typeface.createFromAsset(assets, COS16_FONT_CHARGE)
+                }.getOrElse {
+                    Typeface.create(Typeface.SANS_SERIF, 600, false)
+                }
+                // Публикуем moduleContext/moduleAssetManager только ПОСЛЕ загрузки шрифтов
+                moduleAssetManager = assets
+                moduleContext = modCtx
+                assets
+            }.onFailure { err ->
+                Log.w(TAG, "ColorOSAssets.loadFromModule failed: ${err.message}")
+            }.getOrNull()
+        }
+        if (assetsToPreload != null) {
+            preloadExecutor.execute {
+                runCatching { preloadColorOsLotties(assetsToPreload) }
+                runCatching { preloadCamlPackages(assetsToPreload) }
             }
-            val assets = modCtx.assets
-            moduleAssetManager = assets
-            moduleContext = modCtx
-            missingCamlKeys.clear()
-            missingOneUiIcons.clear()
-            sansRegular = Typeface.create(Typeface.SANS_SERIF, 400, false)
-            sansMedium = Typeface.create(Typeface.SANS_SERIF, 500, false)
-            sansBold = Typeface.create(Typeface.SANS_SERIF, 600, false)
-            chargeFont = runCatching {
-                Typeface.createFromAsset(assets, COS16_FONT_CHARGE)
-            }.getOrElse {
-                Typeface.create(Typeface.SANS_SERIF, 600, false)
-            }
-            preloadColorOsLotties(assets)
-            preloadCamlPackages(assets)
-        }.onFailure { err ->
-            Log.w(TAG, "ColorOSAssets.loadFromModule failed: ${err.message}")
         }
     }
 
@@ -316,7 +332,8 @@ object ColorOSAssets {
      * [slotKey] изолирует mutable VectorDrawable по слоту отрисовки (без перерастеризации при разных tint/bounds).
      */
     fun getOneUi8Icon(resName: String, fallbackContext: Context, slotKey: String = resName): Drawable? {
-        oneUiDrawableCache[slotKey]?.let { return it }
+        val cacheKey = "$resName|$slotKey"
+        oneUiDrawableCache[cacheKey]?.let { return it }
         if (missingOneUiIcons.contains(resName)) return null
         val ctx = moduleContext ?: run {
             loadFromModule(fallbackContext)
@@ -326,9 +343,8 @@ object ColorOSAssets {
         val cachedState = oneUiStateCache[resName]
         if (cachedState != null) {
             return runCatching {
-                cachedState.newDrawable(ctx.resources).mutate().also {
-                    oneUiDrawableCache.putIfAbsent(slotKey, it)
-                }
+                val created = cachedState.newDrawable(ctx.resources, ctx.theme).mutate()
+                oneUiDrawableCache.putIfAbsent(cacheKey, created) ?: created
             }.getOrNull()
         }
 
@@ -339,9 +355,16 @@ object ColorOSAssets {
                 missingOneUiIcons.add(resName)
                 return null
             }
-            val loaded = res.getDrawable(id, ctx.theme)?.mutate() ?: return null
-            loaded.constantState?.let { oneUiStateCache.putIfAbsent(resName, it) }
-            oneUiDrawableCache.putIfAbsent(slotKey, loaded) ?: loaded
+            val raw = res.getDrawable(id, ctx.theme) ?: return null
+            // Сохраняем чистый constantState ДО mutate(), чтобы tint/alpha слота не утекали в другие слоты
+            val state = raw.constantState
+            val created = if (state != null) {
+                oneUiStateCache.putIfAbsent(resName, state)
+                state.newDrawable(res, ctx.theme).mutate()
+            } else {
+                raw.mutate()
+            }
+            oneUiDrawableCache.putIfAbsent(cacheKey, created) ?: created
         }.getOrNull()
     }
 }
